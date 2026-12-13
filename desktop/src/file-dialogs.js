@@ -1,0 +1,33 @@
+function choose(dialog) {
+  dialog.returnValue = "cancel";
+  dialog.showModal();
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true });
+  });
+}
+
+export function confirmDocument(path) {
+  const dialog = document.getElementById("unsaved");
+  dialog.querySelector("p").textContent = path;
+  return choose(dialog);
+}
+
+export async function saveWithConflict(path, text, commit) {
+  let reviewed = null;
+  let loadDisk = false;
+  while (true) {
+    const result = await commit({ text, reviewed, loadDisk }).catch((error) => {
+      throw new Error(`Cannot save ${path}. ${error}`);
+    });
+    if (result.event === "saved") return result;
+
+    const dialog = document.getElementById("file-conflict");
+    dialog.querySelector(".conflict-path").textContent = path;
+    dialog.querySelector(".editor-version").textContent = text;
+    dialog.querySelector(".disk-version").textContent = result.disk;
+    const decision = await choose(dialog);
+    if (decision === "cancel") return null;
+    reviewed = result.disk;
+    loadDisk = decision === "disk";
+  }
+}

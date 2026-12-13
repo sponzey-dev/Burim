@@ -1,0 +1,220 @@
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_and_saves_the_selected_workspace_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a/api");
+        let b = tmp.path().join("b/api");
+        for folder in [&a, &b] {
+            std::fs::create_dir_all(folder.join("docs")).unwrap();
+        }
+        let a = a.canonicalize().unwrap();
+        let b = b.canonicalize().unwrap();
+        let file = std::path::Path::new("docs/README.md");
+        std::fs::write(a.join(file), "첫 줄\r\n둘째 줄\r\n").unwrap();
+        std::fs::write(b.join(file), "B\n").unwrap();
+        let mut left = Editor::default();
+        let mut right = Editor::default();
+        let old = left.open(&a, file).unwrap();
+        assert_eq!(right.open(&b, file).unwrap().text, "B\n");
+        assert!(
+            left.open(&a, std::path::Path::new("../../b/api/docs/README.md"))
+                .is_err()
+        );
+        std::fs::write(a.join("binary"), b"\0").unwrap();
+        assert!(left.open(&a, std::path::Path::new("binary")).is_err());
+        let current = left.open(&a, file).unwrap();
+        assert!(left.save(old.id, "stale", None, false).is_err());
+        assert!(matches!(
+            left.save(current.id, "첫 줄\n새 줄\n", None, false)
+                .unwrap(),
+            Change::Saved { .. }
+        ));
+        assert_eq!(
+            std::fs::read_to_string(a.join(file)).unwrap(),
+            "첫 줄\r\n새 줄\r\n"
+        );
+        assert_eq!(std::fs::read_to_string(b.join(file)).unwrap(), "B\n");
+    }
+
+    #[test]
+    fn reviews_the_latest_disk_version_and_can_retry_a_failed_save() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().canonicalize().unwrap();
+        let file = std::path::Path::new("README.md");
+        let path = folder.join(file);
+        std::fs::write(&path, "original\n").unwrap();
+        let mut editor = Editor::default();
+        let opened = editor.open(&folder, file).unwrap();
+        std::fs::write(&path, "external\n").unwrap();
+        let save = |editor: &mut Editor, reviewed, disk| {
+            editor.save(opened.id, "edited\n", reviewed, disk)
+        };
+        assert!(
+            matches!(save(&mut editor, None, false).unwrap(), Change::Conflict { disk } if disk == "external\n")
+        );
+        std::fs::write(&path, "latest\n").unwrap();
+        assert!(
+            matches!(save(&mut editor, Some("external\n"), false).unwrap(), Change::Conflict { disk } if disk == "latest\n")
+        );
+        assert!(
+            matches!(save(&mut editor, Some("latest\n"), true).unwrap(), Change::Saved { text } if text == "latest\n")
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(save(&mut editor, None, false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "latest\n");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            matches!(save(&mut editor, None, false).unwrap(), Change::Saved { text } if text == "edited\n")
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "edited\n");
+    }
+}
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use tauri::State;
+
+use super::{Desktop, message};
+
+// The terminal editor also uses cursor operations from this shared module.
+#[allow(dead_code)]
+#[path = "../../../src/workspace/editor/document.rs"]
+pub(super) mod document;
+use document::{Document, SaveResult};
+
+#[derive(Default)]
+pub(super) struct Editor {
+    next_id: u32,
+    current: Option<Document>,
+}
+
+#[derive(Serialize)]
+pub(super) struct Opened {
+    pub(super) id: u32,
+    path: PathBuf,
+    pub(super) text: String,
+}
+
+#[derive(Serialize)]
+pub(super) struct Entry {
+    path: PathBuf,
+    directory: bool,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "camelCase")]
+pub(super) enum Change {
+    Saved { text: String },
+    Conflict { disk: String },
+}
+
+impl Editor {
+    pub(super) fn open(&mut self, folder: &Path, path: &Path) -> Result<Opened, String> {
+        let document = Document::open(folder, path).map_err(message)?;
+        self.next_id += 1;
+        let result = Opened {
+            id: self.next_id,
+            path: document.relative.clone(),
+            text: document.text.replace("\r\n", "\n"),
+        };
+        self.current = Some(document);
+        Ok(result)
+    }
+
+    pub(super) fn save(
+        &mut self,
+        document_id: u32,
+        text: &str,
+        reviewed: Option<&str>,
+        load_disk: bool,
+    ) -> Result<Change, String> {
+        let current = self
+            .current
+            .as_mut()
+            .filter(|_| document_id == self.next_id)
+            .ok_or("This file is no longer open.")?;
+        let result = if load_disk {
+            current.use_disk(reviewed.ok_or("Review the disk version first.")?)
+        } else {
+            current.replace_text(text);
+            current.save(reviewed)
+        };
+        Ok(match result.map_err(message)? {
+            SaveResult::Saved => Change::Saved {
+                text: current.text.replace("\r\n", "\n"),
+            },
+            SaveResult::Conflict(disk) => Change::Conflict { disk },
+        })
+    }
+}
+
+#[tauri::command]
+pub(super) fn editor_list(
+    desktop: State<'_, Desktop>,
+    id: u32,
+    path: PathBuf,
+) -> Result<Vec<Entry>, String> {
+    let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+    let folder = &workspaces.folder_mut(id)?.path;
+    document::files(folder, &path)
+        .map_err(message)?
+        .into_iter()
+        .filter(|path| path.to_str().is_some())
+        .map(|path| {
+            let directory = folder
+                .join(&path)
+                .symlink_metadata()
+                .map_err(message)?
+                .is_dir();
+            Ok(Entry { path, directory })
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub(super) fn editor_open(
+    desktop: State<'_, Desktop>,
+    id: u32,
+    path: PathBuf,
+) -> Result<Opened, String> {
+    let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+    let folder = workspaces.folder_mut(id)?;
+    folder.editor.open(&folder.path, &path)
+}
+
+#[tauri::command]
+pub(super) fn editor_save(
+    desktop: State<'_, Desktop>,
+    id: u32,
+    document_id: u32,
+    text: String,
+    reviewed: Option<String>,
+    load_disk: bool,
+) -> Result<Change, String> {
+    desktop
+        .workspaces
+        .lock()
+        .map_err(message)?
+        .folder_mut(id)?
+        .editor
+        .save(document_id, &text, reviewed.as_deref(), load_disk)
+}
+
+#[tauri::command]
+pub(super) fn editor_close(
+    desktop: State<'_, Desktop>,
+    id: u32,
+    document_id: u32,
+) -> Result<(), String> {
+    let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+    let editor = &mut workspaces.folder_mut(id)?.editor;
+    if editor.next_id == document_id {
+        editor.current = None;
+    }
+    Ok(())
+}

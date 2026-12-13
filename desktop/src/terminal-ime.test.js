@@ -1,0 +1,72 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { bindTerminalIme } from "./terminal-ime.js";
+
+function fixture() {
+  const area = {};
+  const handlers = new Map();
+  const sent = [];
+  let draft = "";
+  const dispose = bindTerminalIme({
+    textarea: area,
+    element: {
+      addEventListener(type, handler) { handlers.set(type, handler); },
+      removeEventListener(type) { handlers.delete(type); },
+    },
+    input: (text) => sent.push(text),
+  }, (text) => { draft = text; });
+  function emit(type, values = {}) {
+    let stopped = false;
+    handlers.get(type)?.({ target: area, ...values, stopPropagation() { stopped = true; } });
+    return stopped;
+  }
+  return { emit, sent, draft: () => draft, dispose };
+}
+
+test("WebKit Korean replacements reach the shell as two syllables before Enter", () => {
+  const { emit, sent, draft } = fixture();
+  const input = (inputType, data) => emit("input", { inputType, data });
+  assert.ok(emit("keydown", { keyCode: 82, key: "ㄱ" }));
+  assert.ok(emit("keypress", { key: "ㄱ" }));
+  assert.ok(input("insertText", "ㅎ"));
+  assert.ok(emit("keydown", { keyCode: 229 }));
+  assert.ok(input("insertReplacementText", "하"));
+  assert.ok(input("insertReplacementText", "한"));
+  assert.equal(draft(), "한");
+  assert.deepEqual(sent, []);
+  assert.ok(input("insertText", "ㄱ"));
+  assert.ok(input("insertReplacementText", "그"));
+  assert.ok(input("insertReplacementText", "글"));
+  assert.deepEqual(sent, ["한"]);
+  assert.equal(emit("keydown", { keyCode: 13 }), false);
+  assert.deepEqual(sent, ["한", "글"]);
+  assert.equal(draft(), "");
+});
+
+test("native deletion and blur clear the draft without writing an intermediate character", () => {
+  const { emit, sent, draft, dispose } = fixture();
+  emit("input", { inputType: "insertText", data: "ㄱ" });
+  emit("input", { inputType: "insertReplacementText", data: "간" });
+  emit("input", { inputType: "insertReplacementText", data: "가" });
+  assert.equal(draft(), "가");
+  assert.ok(emit("input", { inputType: "deleteContentBackward" }));
+  assert.ok(emit("keydown", { keyCode: 229 }));
+  assert.equal(draft(), "");
+  emit("input", { inputType: "insertText", data: "ㅇ" });
+  emit("blur");
+  emit("keydown", { keyCode: 13 });
+  assert.deepEqual(sent, []);
+  dispose();
+  assert.equal(emit("input", { inputType: "insertText", data: "ㅎ" }), false);
+});
+
+test("composition events and plain text remain available to xterm", () => {
+  const { emit, sent } = fixture();
+  emit("compositionstart");
+  assert.equal(emit("input", { inputType: "insertText", data: "ㅎ", isComposing: true }), false);
+  assert.equal(emit("input", { inputType: "insertCompositionText", data: "に" }), false);
+  assert.equal(emit("keydown", { keyCode: 229 }), false);
+  emit("compositionend");
+  assert.equal(emit("input", { inputType: "insertText", data: "A" }), false);
+  assert.deepEqual(sent, []);
+});

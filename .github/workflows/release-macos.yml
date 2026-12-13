@@ -1,0 +1,117 @@
+name: Release Burim for macOS
+
+on:
+  push:
+    tags:
+      - 'v.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: burim-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: ${{ !github.event.deleted }}
+    runs-on: macos-15
+    timeout-minutes: 40
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify tag and source
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          version=$(python3 scripts/release_version.py "$RELEASE_TAG")
+          git ls-files -z | python3 scripts/check_public_tree.py --tracked
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-darwin
+          echo "RUSTUP_TOOLCHAIN=1.98.0" >> "$GITHUB_ENV"
+      - name: Run locked builds and regression tests
+        run: |
+          node --version
+          npm --version
+          rustc --version
+          npm --prefix desktop ci
+          cargo test --locked
+          cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+          node --test desktop/src/*.test.js
+          cargo build --locked --manifest-path plugins/project-tags/Cargo.toml
+          git diff --exit-code
+      - name: Assemble and verify the Apple Silicon DMG
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          bash scripts/package_macos.sh "$VERSION" "$RUNNER_TEMP/burim-release"
+          git diff --exit-code
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: burim-macos-arm64
+          path: |
+            ${{ runner.temp }}/burim-release/*.dmg
+            ${{ runner.temp }}/burim-release/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 5
+          compression-level: 0
+
+  publish:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.package.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: burim-macos-arm64
+          path: ${{ runner.temp }}/burim-release
+      - name: Upload and publish the verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_COMMIT: ${{ needs.package.outputs.commit }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: bash scripts/publish_macos.sh "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$RELEASE_COMMIT" "$VERSION" "$RUNNER_TEMP/burim-release"
+
+  verify-download:
+    needs: [package, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify anonymous download and release state
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG"
+          curl -fsSL --retry 4 --retry-all-errors -O "$url/SHA256SUMS"
+          asset="Burim_${VERSION}_macos_arm64.dmg"
+          curl -fsSL --retry 4 --retry-all-errors -O "$url/$asset"
+          [[ "$(cat SHA256SUMS)" == "$(sha256sum "$asset")" ]]
+          curl -fsSL --retry 4 --retry-all-errors "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/latest" |
+            jq -e --arg tag "$RELEASE_TAG" --arg dmg "$asset" \
+              '.tag_name == $tag and (.draft | not) and (.prerelease | not) and
+              ([.assets[].name] | sort) == ([$dmg, "SHA256SUMS"] | sort)'

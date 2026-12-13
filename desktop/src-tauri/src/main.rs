@@ -1,0 +1,774 @@
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use serde::Serialize;
+use skills::Repository;
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{Sender, SyncSender, sync_channel},
+};
+use tauri::{AppHandle, Emitter, Manager, State, ipc::Channel};
+
+mod codex;
+mod editor;
+mod external_cli;
+mod plugin_alerts;
+mod project_skills;
+// Share the on-disk Skills Manager implementation with the terminal dashboard.
+#[path = "../../../src/local.rs"]
+mod local;
+#[allow(dead_code)]
+#[path = "../../../src/plugins.rs"]
+mod plugins;
+#[path = "../../../src/project_path.rs"]
+mod project_path;
+#[allow(dead_code)]
+#[path = "../../../src/session.rs"]
+mod session;
+#[allow(dead_code, unused_imports)]
+#[path = "../../../src/skills/mod.rs"]
+mod skills;
+#[allow(dead_code)]
+#[path = "../../../src/watch.rs"]
+mod watch;
+
+#[derive(Default)]
+struct Desktop {
+    workspaces: Mutex<Workspaces>,
+    quitting: AtomicBool,
+    external_stop: Mutex<Option<Sender<()>>>,
+    plugin_stop: Mutex<Option<Sender<()>>>,
+}
+
+#[derive(Default)]
+struct Workspaces {
+    next_id: u32,
+    next_session: u32,
+    next_skill_change: u32,
+    skill_repository_revision: u32,
+    skills_profile: project_skills::ActiveProfile,
+    global_skills: project_skills::SkillView,
+    skill_source_editor: editor::Editor,
+    skill_source_target: Option<project_skills::SkillSourceTarget>,
+    github_skill_lookup: Option<project_skills::GithubLookup>,
+    folders: BTreeMap<u32, Workspace>,
+    external_cli: external_cli::ExternalCli,
+    plugin_alerts: plugin_alerts::PluginAlerts,
+}
+
+struct Workspace {
+    path: PathBuf,
+    shell: Option<Shell>,
+    codex: Option<codex::ManagedCodex>,
+    editor: editor::Editor,
+    skills: project_skills::SkillView,
+}
+
+struct Shell {
+    pty: Box<dyn MasterPty + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    input: SyncSender<String>,
+}
+
+#[derive(Serialize)]
+struct Folder {
+    id: u32,
+    path: String,
+    history_error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RecentFolders {
+    profile: &'static str,
+    revision: u32,
+    paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "event", content = "data", rename_all = "camelCase")]
+enum TerminalEvent {
+    Output(Vec<u8>),
+    Ended(Option<String>),
+}
+
+fn message(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+impl Workspaces {
+    fn internal_terminals(&self) -> impl Iterator<Item = String> + '_ {
+        self.folders.values().filter_map(|folder| {
+            let tty = folder.shell.as_ref()?.pty.tty_name()?;
+            Some(tty.file_name()?.to_str()?.to_owned())
+        })
+    }
+
+    fn folder_mut(&mut self, id: u32) -> Result<&mut Workspace, String> {
+        self.folders
+            .get_mut(&id)
+            .ok_or_else(|| "Workspace is closed.".into())
+    }
+
+    fn shell_mut(&mut self, id: u32) -> Result<&mut Shell, String> {
+        self.folder_mut(id)?
+            .shell
+            .as_mut()
+            .ok_or_else(|| "Terminal has not started.".into())
+    }
+}
+
+#[tauri::command]
+fn external_activity(desktop: State<'_, Desktop>) -> Result<external_cli::Activity, String> {
+    let workspaces = desktop.workspaces.lock().map_err(message)?;
+    Ok(workspaces.external_cli.folders(
+        workspaces
+            .folders
+            .iter()
+            .map(|(&id, folder)| (id, folder.path.as_path())),
+    ))
+}
+
+fn observe_external(app: AppHandle) -> Sender<()> {
+    watch::observe(move || {
+        let desktop = app.state::<Desktop>();
+        let Ok(workspaces) = desktop.workspaces.lock() else {
+            return false;
+        };
+        let mut internal = workspaces.internal_terminals().collect::<Vec<_>>();
+        drop(workspaces);
+
+        let snapshot = watch::snapshot();
+
+        let Ok(mut workspaces) = desktop.workspaces.lock() else {
+            return false;
+        };
+        // The set of open PTYs can change while ps is reading process information.
+        internal.extend(workspaces.internal_terminals());
+        let changed = workspaces.external_cli.update(snapshot, &internal);
+        drop(workspaces);
+        if changed {
+            let _ = app.emit("external-activity-changed", ());
+        }
+        true
+    })
+}
+
+#[tauri::command]
+fn recent_folders(desktop: State<'_, Desktop>) -> Result<RecentFolders, String> {
+    desktop
+        .workspaces
+        .lock()
+        .map_err(message)?
+        .recent_folders(&Repository::skills_home()?)
+}
+
+#[tauri::command]
+fn forget_recent_folder(
+    desktop: State<'_, Desktop>,
+    path: PathBuf,
+    revision: u32,
+) -> Result<RecentFolders, String> {
+    desktop
+        .workspaces
+        .lock()
+        .map_err(message)?
+        .forget_recent_folder(&Repository::skills_home()?, &path, revision)
+}
+
+#[tauri::command]
+fn register_folder(
+    desktop: State<'_, Desktop>,
+    path: PathBuf,
+    revision: Option<u32>,
+) -> Result<Folder, String> {
+    desktop.workspaces.lock().map_err(message)?.open_folder(
+        &path,
+        Repository::skills_home(),
+        revision,
+    )
+}
+
+impl Workspaces {
+    fn check_recent_revision(&self, revision: u32) -> Result<(), String> {
+        if revision != self.skill_repository_revision {
+            return Err(
+                "The profile context changed. Reopen Recent folders to choose again.".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn forget_recent_folder(
+        &self,
+        home: &Path,
+        path: &Path,
+        revision: u32,
+    ) -> Result<RecentFolders, String> {
+        self.check_recent_revision(revision)?;
+        let profile = self.profile()?;
+        let paths = profile.forget_folder(home, path).map_err(message)?;
+        Ok(RecentFolders {
+            profile: profile.label(),
+            revision,
+            paths,
+        })
+    }
+
+    fn recent_folders(&self, home: &Path) -> Result<RecentFolders, String> {
+        let profile = self.profile()?;
+        Ok(RecentFolders {
+            profile: profile.label(),
+            revision: self.skill_repository_revision,
+            paths: profile.recent_folders(home)?,
+        })
+    }
+
+    fn open_folder(
+        &mut self,
+        requested: &Path,
+        home: Result<PathBuf, String>,
+        revision: Option<u32>,
+    ) -> Result<Folder, String> {
+        if let Some(revision) = revision {
+            self.check_recent_revision(revision)?;
+        }
+        let canonical = project_path::project_directory(requested)?;
+        let path = canonical
+            .to_str()
+            .ok_or("The folder path is not valid UTF-8.")?
+            .to_owned();
+        let id = if let Some((&id, _)) = self.folders.iter().find(|(_, f)| f.path == canonical) {
+            id
+        } else {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.folders.insert(
+                id,
+                Workspace {
+                    path: canonical.clone(),
+                    shell: None,
+                    codex: None,
+                    editor: editor::Editor::default(),
+                    skills: Default::default(),
+                },
+            );
+            id
+        };
+        let history_error = home
+            .and_then(|home| {
+                self.profile()?
+                    .remember_folder(&home, &canonical)
+                    .map_err(message)
+            })
+            .err();
+        Ok(Folder {
+            id,
+            path,
+            history_error,
+        })
+    }
+}
+
+#[cfg(test)]
+mod recent_folder_tests {
+    use super::*;
+    use crate::skills::profiles::Profile;
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+
+    #[test]
+    fn forgetting_a_moved_path_preserves_other_profiles_and_latest_order() {
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path().canonicalize().unwrap();
+        let a = base.join("client-a/api");
+        let b = base.join("client-b/api");
+        let c = base.join("third");
+        let d = base.join("new");
+        for path in [&a, &b, &c, &d] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let mut desktop = Workspaces::default();
+        desktop.switch_profile(Profile::Work, |_| Ok(())).unwrap();
+        for path in [&c, &b, &a] {
+            Profile::Work.remember_folder(&base, path).unwrap();
+        }
+        Profile::Personal.remember_folder(&base, &b).unwrap();
+        let snapshot = desktop.recent_folders(&base).unwrap();
+        fs::rename(&b, base.join("moved")).unwrap();
+        let result = desktop
+            .forget_recent_folder(&base, &b, snapshot.revision)
+            .unwrap();
+        assert_eq!(result.paths, vec![a.clone(), c.clone()]);
+        assert_eq!(
+            Profile::Personal.recent_folders(&base).unwrap(),
+            vec![b.clone()]
+        );
+        assert_eq!(Profile::Work.recent_folders(&base).unwrap(), result.paths);
+
+        Profile::Work.remember_folder(&base, &b).unwrap();
+        let mut other = Workspaces::default();
+        other.switch_profile(Profile::Work, |_| Ok(())).unwrap();
+        other.open_folder(&d, Ok(base.clone()), None).unwrap();
+        let expected = vec![d, a, c];
+        assert_eq!(
+            desktop
+                .forget_recent_folder(&base, &b, snapshot.revision)
+                .unwrap()
+                .paths,
+            expected
+        );
+        Profile::Work.remember_folder(&base, &b).unwrap();
+        let other_snapshot = other.recent_folders(&base).unwrap();
+        other
+            .forget_recent_folder(&base, &b, other_snapshot.revision)
+            .unwrap();
+        assert_eq!(
+            desktop
+                .forget_recent_folder(&base, &b, snapshot.revision)
+                .unwrap()
+                .paths,
+            expected
+        );
+
+        desktop
+            .switch_profile(Profile::Personal, |_| Ok(()))
+            .unwrap();
+        assert!(
+            desktop
+                .forget_recent_folder(&base, &b, snapshot.revision)
+                .is_err()
+        );
+        assert_eq!(Profile::Personal.recent_folders(&base).unwrap(), vec![b]);
+        assert_eq!(Profile::Work.recent_folders(&base).unwrap(), expected);
+    }
+
+    #[test]
+    fn failed_recent_removal_can_retry_without_closing_the_workspace() {
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path().canonicalize().unwrap();
+        let b = base.join("open-project");
+        fs::create_dir(&b).unwrap();
+        let source = b.join("README.md");
+        fs::write(&source, "original").unwrap();
+        let mut desktop = Workspaces::default();
+        let opened = desktop.open_folder(&b, Ok(base.clone()), None).unwrap();
+        let snapshot = desktop.recent_folders(&base).unwrap();
+        let settings = base.join("Library/Application Support/Burim");
+        let permissions = fs::metadata(&settings).unwrap().permissions();
+        fs::set_permissions(&settings, fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = desktop.forget_recent_folder(&base, &b, snapshot.revision);
+        fs::set_permissions(settings, permissions).unwrap();
+        assert!(failed.is_err());
+        assert_eq!(
+            desktop.recent_folders(&base).unwrap().paths,
+            vec![b.clone()]
+        );
+        assert!(
+            desktop
+                .forget_recent_folder(&base, &b, snapshot.revision)
+                .unwrap()
+                .paths
+                .is_empty()
+        );
+        assert_eq!(desktop.folder_mut(opened.id).unwrap().path, b);
+        assert_eq!(fs::read_to_string(source).unwrap(), "original");
+    }
+
+    #[test]
+    fn registered_folders_update_the_shared_recent_order() {
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path().canonicalize().unwrap();
+        let a = base.join("client-a/api");
+        let b = base.join("client-b/api");
+        let c = base.join("personal");
+        let alias = base.join("alias");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::create_dir(&c).unwrap();
+        symlink(&a, &alias).unwrap();
+        Profile::Work.remember_folder(&base, &b).unwrap();
+        let mut desktop = Workspaces::default();
+        desktop.switch_profile(Profile::Work, |_| Ok(())).unwrap();
+        assert_eq!(
+            desktop.recent_folders(&base).unwrap().paths,
+            vec![b.clone()]
+        );
+        let first = desktop.open_folder(&a, Ok(base.clone()), None).unwrap();
+        desktop.open_folder(&b, Ok(base.clone()), None).unwrap();
+        let recent = desktop.recent_folders(&base).unwrap();
+        assert_eq!(
+            desktop
+                .open_folder(&alias, Ok(base.clone()), Some(recent.revision))
+                .unwrap()
+                .id,
+            first.id
+        );
+        assert_eq!(desktop.folders.len(), 2);
+        assert_eq!(
+            Profile::Work.recent_folders(&base).unwrap(),
+            vec![a.clone(), b.clone()]
+        );
+        desktop
+            .switch_profile(Profile::Personal, |_| Ok(()))
+            .unwrap();
+        assert!(
+            desktop
+                .open_folder(&a, Ok(base.clone()), Some(recent.revision))
+                .is_err()
+        );
+        assert!(desktop.recent_folders(&base).unwrap().paths.is_empty());
+        desktop.open_folder(&c, Ok(base.clone()), None).unwrap();
+        assert_eq!(desktop.recent_folders(&base).unwrap().paths, vec![c]);
+        assert_eq!(Profile::Work.recent_folders(&base).unwrap(), vec![a, b]);
+    }
+
+    #[test]
+    fn invalid_folders_and_history_write_failures_preserve_the_last_record() {
+        let home = tempfile::tempdir().unwrap();
+        let base = home.path().canonicalize().unwrap();
+        let a = base.join("first");
+        let b = base.join("second");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let mut desktop = Workspaces::default();
+        desktop.open_folder(&a, Ok(base.clone()), None).unwrap();
+        let missing = base.join("missing");
+        let error = desktop
+            .open_folder(&missing, Ok(base.clone()), None)
+            .err()
+            .unwrap();
+        assert!(error.contains(missing.to_str().unwrap()));
+        assert_eq!(desktop.folders.len(), 1);
+
+        let settings = base.join("Library/Application Support/Burim");
+        let permissions = fs::metadata(&settings).unwrap().permissions();
+        fs::set_permissions(&settings, fs::Permissions::from_mode(0o500)).unwrap();
+        let opened = desktop.open_folder(&b, Ok(base.clone()), None);
+        fs::set_permissions(&settings, permissions).unwrap();
+        let opened = opened.unwrap();
+        assert!(opened.history_error.is_some());
+        assert_eq!(desktop.folder_mut(opened.id).unwrap().path, b);
+        assert_eq!(
+            desktop.recent_folders(&base).unwrap().paths,
+            vec![a.clone()]
+        );
+        let retried = desktop.open_folder(&b, Ok(base.clone()), None).unwrap();
+        assert_eq!(retried.id, opened.id);
+        assert!(retried.history_error.is_none());
+        assert_eq!(desktop.recent_folders(&base).unwrap().paths, vec![b, a]);
+    }
+}
+
+fn pty_size(cols: u16, rows: u16) -> Result<PtySize, String> {
+    if cols == 0 || rows == 0 {
+        return Err("Terminal dimensions must be positive.".into());
+    }
+    Ok(PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    })
+}
+
+fn spawn_shell(
+    path: &Path,
+    size: PtySize,
+    output: Channel<TerminalEvent>,
+) -> Result<Shell, String> {
+    let executable = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
+    let mut command = CommandBuilder::new(executable);
+    command.args(["-l", "-i"]);
+    command.cwd(path);
+    command.env("TERM", "xterm-256color");
+    command.env("COLORTERM", "truecolor");
+    let native = native_pty_system();
+    let pair = native.openpty(size).map_err(message)?;
+    let mut reader = pair.master.try_clone_reader().map_err(message)?;
+    let mut writer = pair.master.take_writer().map_err(message)?;
+    let child = pair.slave.spawn_command(command).map_err(message)?;
+    drop(pair.slave);
+    let (input, writes) = sync_channel::<String>(64);
+    std::thread::spawn(move || {
+        for text in writes {
+            if writer.write_all(text.as_bytes()).is_err() {
+                break;
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        let mut bytes = [0; 8192];
+        loop {
+            match reader.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if output
+                        .send(TerminalEvent::Output(bytes[..n].to_vec()))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                // The master can report EIO after the slave side closes.
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+                Err(e) => {
+                    let _ = output.send(TerminalEvent::Ended(Some(e.to_string())));
+                    return;
+                }
+            }
+        }
+        let _ = output.send(TerminalEvent::Ended(None));
+    });
+    Ok(Shell {
+        pty: pair.master,
+        child,
+        input,
+    })
+}
+
+impl Shell {
+    fn running(&mut self) -> Result<bool, String> {
+        Ok(self.child.try_wait().map_err(message)?.is_none())
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return;
+        }
+        if let Some(group) = self.pty.process_group_leader().filter(|group| *group > 1) {
+            // This is the foreground group from this session's own PTY.
+            unsafe { libc::killpg(group, libc::SIGHUP) };
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[tauri::command]
+fn start_terminal(
+    desktop: State<'_, Desktop>,
+    id: u32,
+    cols: u16,
+    rows: u16,
+    output: Channel<TerminalEvent>,
+) -> Result<(), String> {
+    let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+    let folder = workspaces.folder_mut(id)?;
+    if let Some(shell) = &mut folder.shell {
+        if shell.running()? {
+            return Err("Terminal is already running.".into());
+        }
+    }
+    let size = pty_size(cols, rows)?;
+    let path = project_path::project_directory(&folder.path)?;
+    folder.shell = Some(spawn_shell(&path, size, output)?);
+    Ok(())
+}
+
+#[tauri::command]
+fn write_terminal(desktop: State<'_, Desktop>, id: u32, data: String) -> Result<(), String> {
+    let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+    workspaces
+        .shell_mut(id)?
+        .input
+        .try_send(data)
+        .map_err(message)
+}
+
+#[tauri::command]
+fn resize_terminal(
+    desktop: State<'_, Desktop>,
+    id: u32,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+    workspaces
+        .shell_mut(id)?
+        .pty
+        .resize(pty_size(cols, rows)?)
+        .map_err(message)
+}
+
+#[tauri::command]
+fn terminal_running(desktop: State<'_, Desktop>, id: u32) -> Result<bool, String> {
+    let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+    let folder = workspaces.folder_mut(id)?;
+    if folder
+        .codex
+        .as_ref()
+        .is_some_and(codex::ManagedCodex::running)
+    {
+        return Ok(true);
+    }
+    folder.shell.as_mut().map_or(Ok(false), Shell::running)
+}
+
+#[tauri::command]
+fn close_workspace(desktop: State<'_, Desktop>, id: u32) -> Result<(), String> {
+    let folder = desktop
+        .workspaces
+        .lock()
+        .map_err(message)?
+        .folders
+        .remove(&id);
+    drop(folder);
+    Ok(())
+}
+
+#[tauri::command]
+fn quit(app: AppHandle, desktop: State<'_, Desktop>) -> Result<(), String> {
+    let folders = std::mem::take(&mut desktop.workspaces.lock().map_err(message)?.folders);
+    drop(folders);
+    desktop.quitting.store(true, Ordering::Relaxed);
+    app.exit(0);
+    Ok(())
+}
+
+fn main() {
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .menu(|app| {
+            use tauri::menu::{Menu, MenuItem};
+
+            let menu = Menu::default(app)?;
+            let items = menu.items()?;
+            let application = items[0].as_submenu_unchecked();
+            // The default macOS Quit item terminates before Tauri can ask the editor.
+            let position = application.items()?.len() - 1;
+            application.remove_at(position)?;
+            application.append(&MenuItem::with_id(
+                app,
+                "quit-burim",
+                "Quit Burim",
+                true,
+                Some("Cmd+Q"),
+            )?)?;
+            Ok(menu)
+        })
+        .on_menu_event(|app, event| {
+            if event.id() == "quit-burim" {
+                let _ = app.emit("quit-requested", ());
+            }
+        });
+
+    builder
+        .plugin(tauri_plugin_dialog::init())
+        .manage(Desktop {
+            workspaces: Mutex::new(Workspaces {
+                skills_profile: project_skills::ActiveProfile::load(),
+                ..Workspaces::default()
+            }),
+            ..Desktop::default()
+        })
+        .setup(|app| {
+            let desktop = app.state::<Desktop>();
+            let mut stop = desktop.external_stop.lock().map_err(message)?;
+            *stop = Some(observe_external(app.handle().clone()));
+            *desktop.plugin_stop.lock().map_err(message)? =
+                Some(plugin_alerts::observe(app.handle().clone()));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            external_activity,
+            recent_folders,
+            forget_recent_folder,
+            register_folder,
+            start_terminal,
+            write_terminal,
+            resize_terminal,
+            terminal_running,
+            close_workspace,
+            quit,
+            codex::start_codex,
+            codex::send_codex_message,
+            codex::answer_codex_request,
+            codex::stop_codex,
+            plugin_alerts::plugin_activity,
+            plugin_alerts::refresh_plugins,
+            plugin_alerts::register_plugin,
+            plugin_alerts::unregister_plugin,
+            plugin_alerts::set_plugin_enabled,
+            editor::editor_list,
+            editor::editor_open,
+            editor::editor_save,
+            editor::editor_close,
+            project_skills::skills_list,
+            project_skills::skills_preview_target_registration,
+            project_skills::skills_preview_target_unregistration,
+            project_skills::skills_repository,
+            project_skills::skills_switch_profile,
+            project_skills::skills_choose_repository,
+            project_skills::skills_create,
+            project_skills::skills_import_folder,
+            project_skills::skills_archive_name,
+            project_skills::skills_import_archive,
+            project_skills::skills_export_archive,
+            project_skills::skills_lookup_github,
+            project_skills::skills_cancel_github,
+            project_skills::skills_import_github,
+            project_skills::skills_source_files,
+            project_skills::skills_source_diagnostics,
+            project_skills::skills_installation_diagnostics,
+            project_skills::skills_copy_codex_invocation,
+            project_skills::skills_source_open,
+            project_skills::skills_source_save,
+            project_skills::skills_prepare,
+            project_skills::skills_prepare_installation_copy,
+            project_skills::skills_copy_installation_to_source,
+            project_skills::skills_preview_installation_move,
+            project_skills::skills_preview_backup,
+            project_skills::skills_list_backups,
+            project_skills::skills_recovery_backups,
+            project_skills::skills_preview_recovery,
+            project_skills::skills_preview_backup_deletion,
+            project_skills::skills_compare_backup,
+            project_skills::skills_promote_backup,
+            project_skills::skills_preview_restore,
+            project_skills::skills_preview_rename,
+            project_skills::skills_preview_source_deletion,
+            project_skills::skills_commit,
+            project_skills::skills_cancel,
+            project_skills::skills_leave,
+        ])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if !window.state::<Desktop>().quitting.load(Ordering::Relaxed) {
+                    api.prevent_close();
+                    let _ = window.emit("quit-requested", ());
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("could not launch Burim")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Ok(mut stop) = app.state::<Desktop>().plugin_stop.lock() {
+                    stop.take();
+                }
+                if let Ok(mut stop) = app.state::<Desktop>().external_stop.lock() {
+                    stop.take();
+                }
+                if let Ok(mut workspaces) = app.state::<Desktop>().workspaces.lock() {
+                    workspaces.plugin_alerts.profile_changed();
+                    let folders = std::mem::take(&mut workspaces.folders);
+                    drop(workspaces);
+                    drop(folders);
+                }
+            }
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                if !app.state::<Desktop>().quitting.load(Ordering::Relaxed) {
+                    api.prevent_exit();
+                    let _ = app.emit("quit-requested", ());
+                }
+            }
+        });
+}

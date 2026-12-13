@@ -1,0 +1,22 @@
+# Cargo build output for the CLI, desktop app, and plugins
+/target/
+/desktop/src-tauri/target/
+/plugins/*/target/
+
+# Desktop frontend dependencies, Vite output, and local settings
+/desktop/node_modules/
+/desktop/dist/
+/desktop/npm-debug.log*
+/desktop/.env
+/desktop/.env.local
+/desktop/.env.*.local
+
+# Tauri-generated files
+/desktop/src-tauri/gen/
+
+# macOS Finder metadata
+.DS_Store
+
+# Python test caches
+__pycache__/
+*.pyc

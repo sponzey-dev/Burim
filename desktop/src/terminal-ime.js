@@ -1,0 +1,106 @@
+const hangul = /^[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]$/u;
+
+export function bindTerminalIme(terminal, preview) {
+  const { element, textarea } = terminal;
+  let draft = "";
+  let nativeReplacement = false;
+  let composing = false;
+
+  function show(text) {
+    draft = text;
+    preview(draft);
+  }
+
+  function commit() {
+    if (draft) terminal.input(draft, true);
+    show("");
+    nativeReplacement = false;
+  }
+
+  function onInput(event) {
+    if (composing || event.isComposing) return;
+    const text = event.data ?? "";
+    if (event.inputType === "insertText" && hangul.test(text)) {
+      commit();
+      nativeReplacement = true;
+      show(text);
+    } else if (nativeReplacement && event.inputType === "insertReplacementText") {
+      show(text);
+    } else if (nativeReplacement && event.inputType === "deleteContentBackward") {
+      show("");
+    } else {
+      if (draft) commit();
+      return;
+    }
+    // WebKit has already edited the textarea. xterm must not echo the draft.
+    event.stopPropagation();
+  }
+
+  function isHangulKey(event) {
+    return !composing && !event.ctrlKey && !event.metaKey && !event.altKey && hangul.test(event.key);
+  }
+
+  function onKeydown(event) {
+    if (isHangulKey(event)) {
+      // WebKit can report an ordinary key code before it begins Hangul input.
+      // Let the IME process the key instead of letting xterm cancel its default.
+      event.stopPropagation();
+      return;
+    }
+    if (!nativeReplacement) return;
+    if (event.keyCode === 229) {
+      // WebKit emits this after replacing the Hangul draft.
+      event.stopPropagation();
+    } else if (![16, 17, 18, 20, 91, 92, 93].includes(event.keyCode)) {
+      commit();
+    }
+  }
+
+  const handlers = {
+    input: onInput,
+    keydown: onKeydown,
+    keypress(event) { if (isHangulKey(event)) event.stopPropagation(); },
+    compositionstart() { commit(); composing = true; },
+    compositionend() { composing = false; },
+    blur() { composing = nativeReplacement = false; show(""); },
+  };
+  const listeners = Object.entries(handlers).map(([type, handler]) => {
+    const listener = (event) => { if (event.target === textarea) handler(event); };
+    element.addEventListener(type, listener, true);
+    return [type, listener];
+  });
+  return () => {
+    for (const [type, listener] of listeners) element.removeEventListener(type, listener, true);
+  };
+}
+
+export function attachTerminalIme(terminal) {
+  const screen = terminal.element.querySelector(".xterm-screen");
+  const draft = document.createElement("span");
+  draft.className = "terminal-ime-draft";
+  draft.setAttribute("aria-hidden", "true");
+  draft.hidden = true;
+  screen.append(draft);
+
+  function place() {
+    if (draft.hidden) return;
+    const { cursorX, cursorY } = terminal.buffer.active;
+    const width = screen.clientWidth / terminal.cols;
+    const height = screen.clientHeight / terminal.rows;
+    draft.style.left = `${Math.min(cursorX, terminal.cols - 2) * width}px`;
+    draft.style.top = `${cursorY * height}px`;
+    draft.style.lineHeight = `${height}px`;
+  }
+
+  const subscription = terminal.onRender(place);
+  const unbind = bindTerminalIme(terminal, (text) => {
+    draft.textContent = text;
+    draft.hidden = !text;
+    place();
+  });
+  return () => {
+    unbind();
+    subscription.dispose();
+    draft.remove();
+  };
+}

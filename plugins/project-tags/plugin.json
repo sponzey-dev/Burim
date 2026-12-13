@@ -1,0 +1,8 @@
+{
+  "id": "project-tags",
+  "name": "Project tags",
+  "description": "Add a project label to pending requests",
+  "version": 1,
+  "hook": "alert-title",
+  "executable": "project-tags"
+}

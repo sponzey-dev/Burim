@@ -1,0 +1,26 @@
+{
+  "productName": "Burim",
+  "version": "0.0.1",
+  "identifier": "com.sponzey.burim",
+  "build": {
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      { "label": "main", "title": "Burim", "width": 1080, "height": 690, "minWidth": 620, "minHeight": 420 }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app"],
+    "resources": {
+      "../../LICENSE": "LICENSE",
+      "../../THIRD_PARTY_LICENSES.txt": "THIRD_PARTY_LICENSES.txt"
+    },
+    "macOS": { "minimumSystemVersion": "15.0" }
+  }
+}

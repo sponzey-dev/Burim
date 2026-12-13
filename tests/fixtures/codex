@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+import json
+import os
+import sys
+import time
+
+if sys.argv[1:] == ["app-server", "daemon", "version"]:
+    print(json.dumps({"status": "running", "socketPath": os.environ["BURIM_TEST_SOCKET"]}))
+    sys.exit(0)
+
+
+def send(**message):
+    print(json.dumps(message), flush=True)
+
+
+def receive(**fields):
+    line = sys.stdin.readline()
+    assert line.strip(), f"Expected protocol input, received {line!r}"
+    message = json.loads(line)
+    for key, value in fields.items():
+        assert message[key] == value, message
+    return message
+
+
+first = receive(method="initialize")
+send(id=first["id"], result={})
+receive(method="initialized")
+start = receive(method="thread/start")
+assert start["params"]["cwd"] == os.getcwd()
+send(id=start["id"], result={"thread": {"id": "test-thread", "cwd": os.getcwd()}})
+if "BURIM_TEST_SERVER_EXIT" in os.environ:
+    sys.exit(int(os.environ["BURIM_TEST_SERVER_EXIT"]))
+
+
+def turn(text):
+    request = receive(method="turn/start")
+    assert request["params"]["threadId"] == "test-thread"
+    assert request["params"]["input"] == [{"type": "text", "text": text}]
+    send(id=request["id"], result={})
+
+
+def finish(text, streamed):
+    if streamed:
+        send(method="item/agentMessage/delta", params={
+            "threadId": "test-thread", "itemId": "message", "delta": text
+        })
+    send(method="item/completed", params={
+        "threadId": "test-thread", "item": {"type": "agentMessage", "id": "message", "text": text}
+    })
+    send(method="turn/completed", params={"threadId": "test-thread", "turn": {"status": "completed"}})
+
+
+if os.environ.get("BURIM_TEST_WORKSPACE") or sys.argv[1:] == ["app-server", "--enable", "default_mode_request_user_input"]:
+    from pathlib import Path
+
+    assert sys.argv[1:] == ["app-server", "--enable", "default_mode_request_user_input"]
+
+    for line in sys.stdin:
+        request = json.loads(line)
+        assert request["method"] == "turn/start", request
+        assert request["params"]["threadId"] == "test-thread"
+        text = request["params"]["input"][0]["text"]
+        send(id=request["id"], result={})
+        if text == "fail turn":
+            send(method="thread/status/changed", params={
+                "threadId": "test-thread", "status": {"type": "unknown"}
+            })
+            send(method="turn/completed", params={
+                "threadId": "test-thread", "turn": {"status": "failed"}
+            })
+            continue
+        if text == "record pid":
+            Path("pid").write_text(str(os.getpid()))
+            finish("PID recorded", streamed=False)
+            continue
+        if text == "read README":
+            finish(f'File content: {Path("README.md").read_text()}', streamed=False)
+            continue
+        if text == "ask while editing":
+            while not Path("ask-ready").exists():
+                time.sleep(.01)
+        if text in ("ask", "ask while editing", "approval", "duplicate ask"):
+            if text != "approval":
+                method = "item/tool/requestUserInput"
+                fields = {"questions": [{"id": "word", "question": "Which word?"}]}
+            else:
+                method = "item/commandExecution/requestApproval"
+                fields = {"reason": "Approve fixture action"}
+            send(id="shared-request", method=method, params={"threadId": "test-thread", **fields})
+            if text == "duplicate ask":
+                send(id="shared-request", method=method, params={"threadId": "test-thread", **fields})
+            reply = receive(id="shared-request")
+            value = reply["result"].get("decision") or reply["result"]["answers"]["word"]["answers"][0]
+            finish(f"{text} accepted {value}", streamed=False)
+            continue
+        if text == "hold first":
+            while not Path("release").exists():
+                time.sleep(.01)
+        finish(f'{Path("marker").read_text()}:{text}', streamed=False)
+        if text == "hold first":
+            Path("received-first").touch()
+    sys.exit(0)
+
+
+turn("first message")
+time.sleep(.05)
+send(method="thread/status/changed", params={
+    "threadId": "test-thread", "status": {"type": "unknown"}
+})
+send(
+    id="request-1",
+    method="item/tool/requestUserInput",
+    params={
+        "threadId": "test-thread",
+        "questions": [{"id": "color", "question": "Pick a color", "options": [
+            {"label": "Red"}, {"label": "Blue"}
+        ]}],
+    },
+)
+receive(id="request-1", result={"answers": {"color": {"answers": ["Blue"]}}})
+finish("Recorded Blue", streamed=True)
+turn("second message")
+finish("Same thread confirmed", streamed=False)
+assert sys.stdin.readline() == ""
