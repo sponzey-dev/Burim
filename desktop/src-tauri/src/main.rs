@@ -1,3 +1,4 @@
+use crate::i18n::{Message, Text};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::Serialize;
 use skills::Repository;
@@ -14,6 +15,9 @@ use tauri::{AppHandle, Emitter, Manager, State, ipc::Channel};
 mod codex;
 mod editor;
 mod external_cli;
+#[path = "../../../src/i18n.rs"]
+mod i18n;
+mod language;
 mod plugin_alerts;
 mod project_skills;
 // Share the on-disk Skills Manager implementation with the terminal dashboard.
@@ -76,7 +80,7 @@ struct Shell {
 struct Folder {
     id: u32,
     path: String,
-    history_error: Option<String>,
+    history_error: Option<Text>,
 }
 
 #[derive(Serialize)]
@@ -93,8 +97,8 @@ enum TerminalEvent {
     Ended(Option<String>),
 }
 
-fn message(error: impl std::fmt::Display) -> String {
-    error.to_string()
+fn message(error: impl std::fmt::Display) -> Text {
+    error.to_string().into()
 }
 
 impl Workspaces {
@@ -105,22 +109,22 @@ impl Workspaces {
         })
     }
 
-    fn folder_mut(&mut self, id: u32) -> Result<&mut Workspace, String> {
+    fn folder_mut(&mut self, id: u32) -> Result<&mut Workspace, Text> {
         self.folders
             .get_mut(&id)
-            .ok_or_else(|| "Workspace is closed.".into())
+            .ok_or_else(|| Message::new("error.workspace_closed").into())
     }
 
-    fn shell_mut(&mut self, id: u32) -> Result<&mut Shell, String> {
+    fn shell_mut(&mut self, id: u32) -> Result<&mut Shell, Text> {
         self.folder_mut(id)?
             .shell
             .as_mut()
-            .ok_or_else(|| "Terminal has not started.".into())
+            .ok_or_else(|| Message::new("error.terminal_inactive").into())
     }
 }
 
 #[tauri::command]
-fn external_activity(desktop: State<'_, Desktop>) -> Result<external_cli::Activity, String> {
+fn external_activity(desktop: State<'_, Desktop>) -> Result<external_cli::Activity, Text> {
     let workspaces = desktop.workspaces.lock().map_err(message)?;
     Ok(workspaces.external_cli.folders(
         workspaces
@@ -156,7 +160,7 @@ fn observe_external(app: AppHandle) -> Sender<()> {
 }
 
 #[tauri::command]
-fn recent_folders(desktop: State<'_, Desktop>) -> Result<RecentFolders, String> {
+fn recent_folders(desktop: State<'_, Desktop>) -> Result<RecentFolders, Text> {
     desktop
         .workspaces
         .lock()
@@ -169,7 +173,7 @@ fn forget_recent_folder(
     desktop: State<'_, Desktop>,
     path: PathBuf,
     revision: u32,
-) -> Result<RecentFolders, String> {
+) -> Result<RecentFolders, Text> {
     desktop
         .workspaces
         .lock()
@@ -182,20 +186,18 @@ fn register_folder(
     desktop: State<'_, Desktop>,
     path: PathBuf,
     revision: Option<u32>,
-) -> Result<Folder, String> {
+) -> Result<Folder, Text> {
     desktop.workspaces.lock().map_err(message)?.open_folder(
         &path,
-        Repository::skills_home(),
+        Repository::skills_home().map_err(Text::from),
         revision,
     )
 }
 
 impl Workspaces {
-    fn check_recent_revision(&self, revision: u32) -> Result<(), String> {
+    fn check_recent_revision(&self, revision: u32) -> Result<(), Text> {
         if revision != self.skill_repository_revision {
-            return Err(
-                "The profile context changed. Reopen Recent folders to choose again.".into(),
-            );
+            return Err(Message::new("error.recent_context").into());
         }
         Ok(())
     }
@@ -205,7 +207,7 @@ impl Workspaces {
         home: &Path,
         path: &Path,
         revision: u32,
-    ) -> Result<RecentFolders, String> {
+    ) -> Result<RecentFolders, Text> {
         self.check_recent_revision(revision)?;
         let profile = self.profile()?;
         let paths = profile.forget_folder(home, path).map_err(message)?;
@@ -216,7 +218,7 @@ impl Workspaces {
         })
     }
 
-    fn recent_folders(&self, home: &Path) -> Result<RecentFolders, String> {
+    fn recent_folders(&self, home: &Path) -> Result<RecentFolders, Text> {
         let profile = self.profile()?;
         Ok(RecentFolders {
             profile: profile.label(),
@@ -228,16 +230,17 @@ impl Workspaces {
     fn open_folder(
         &mut self,
         requested: &Path,
-        home: Result<PathBuf, String>,
+        home: Result<PathBuf, Text>,
         revision: Option<u32>,
-    ) -> Result<Folder, String> {
+    ) -> Result<Folder, Text> {
         if let Some(revision) = revision {
             self.check_recent_revision(revision)?;
         }
-        let canonical = project_path::project_directory(requested)?;
+        let canonical = project_path::project_directory(requested)
+            .map_err(|detail| Message::new("error.workspace_open").with_text("detail", detail))?;
         let path = canonical
             .to_str()
-            .ok_or("The folder path is not valid UTF-8.")?
+            .ok_or(Message::new("error.invalid_path_encoding"))?
             .to_owned();
         let id = if let Some((&id, _)) = self.folders.iter().find(|(_, f)| f.path == canonical) {
             id
@@ -441,7 +444,7 @@ mod recent_folder_tests {
             .open_folder(&missing, Ok(base.clone()), None)
             .err()
             .unwrap();
-        assert!(error.contains(missing.to_str().unwrap()));
+        assert!(error.to_string().contains(missing.to_str().unwrap()));
         assert_eq!(desktop.folders.len(), 1);
 
         let settings = base.join("Library/Application Support/Burim");
@@ -463,9 +466,9 @@ mod recent_folder_tests {
     }
 }
 
-fn pty_size(cols: u16, rows: u16) -> Result<PtySize, String> {
+fn pty_size(cols: u16, rows: u16) -> Result<PtySize, Text> {
     if cols == 0 || rows == 0 {
-        return Err("Terminal dimensions must be positive.".into());
+        return Err(Message::new("error.terminal_dimensions").into());
     }
     Ok(PtySize {
         rows,
@@ -475,11 +478,7 @@ fn pty_size(cols: u16, rows: u16) -> Result<PtySize, String> {
     })
 }
 
-fn spawn_shell(
-    path: &Path,
-    size: PtySize,
-    output: Channel<TerminalEvent>,
-) -> Result<Shell, String> {
+fn spawn_shell(path: &Path, size: PtySize, output: Channel<TerminalEvent>) -> Result<Shell, Text> {
     let executable = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
     let mut command = CommandBuilder::new(executable);
     command.args(["-l", "-i"]);
@@ -532,7 +531,7 @@ fn spawn_shell(
 }
 
 impl Shell {
-    fn running(&mut self) -> Result<bool, String> {
+    fn running(&mut self) -> Result<bool, Text> {
         Ok(self.child.try_wait().map_err(message)?.is_none())
     }
 }
@@ -558,12 +557,12 @@ fn start_terminal(
     cols: u16,
     rows: u16,
     output: Channel<TerminalEvent>,
-) -> Result<(), String> {
+) -> Result<(), Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let folder = workspaces.folder_mut(id)?;
     if let Some(shell) = &mut folder.shell {
         if shell.running()? {
-            return Err("Terminal is already running.".into());
+            return Err(Message::new("error.terminal_running").into());
         }
     }
     let size = pty_size(cols, rows)?;
@@ -573,7 +572,7 @@ fn start_terminal(
 }
 
 #[tauri::command]
-fn write_terminal(desktop: State<'_, Desktop>, id: u32, data: String) -> Result<(), String> {
+fn write_terminal(desktop: State<'_, Desktop>, id: u32, data: String) -> Result<(), Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     workspaces
         .shell_mut(id)?
@@ -583,12 +582,7 @@ fn write_terminal(desktop: State<'_, Desktop>, id: u32, data: String) -> Result<
 }
 
 #[tauri::command]
-fn resize_terminal(
-    desktop: State<'_, Desktop>,
-    id: u32,
-    cols: u16,
-    rows: u16,
-) -> Result<(), String> {
+fn resize_terminal(desktop: State<'_, Desktop>, id: u32, cols: u16, rows: u16) -> Result<(), Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     workspaces
         .shell_mut(id)?
@@ -598,7 +592,7 @@ fn resize_terminal(
 }
 
 #[tauri::command]
-fn terminal_running(desktop: State<'_, Desktop>, id: u32) -> Result<bool, String> {
+fn terminal_running(desktop: State<'_, Desktop>, id: u32) -> Result<bool, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let folder = workspaces.folder_mut(id)?;
     if folder
@@ -612,7 +606,7 @@ fn terminal_running(desktop: State<'_, Desktop>, id: u32) -> Result<bool, String
 }
 
 #[tauri::command]
-fn close_workspace(desktop: State<'_, Desktop>, id: u32) -> Result<(), String> {
+fn close_workspace(desktop: State<'_, Desktop>, id: u32) -> Result<(), Text> {
     let folder = desktop
         .workspaces
         .lock()
@@ -624,7 +618,7 @@ fn close_workspace(desktop: State<'_, Desktop>, id: u32) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn quit(app: AppHandle, desktop: State<'_, Desktop>) -> Result<(), String> {
+fn quit(app: AppHandle, desktop: State<'_, Desktop>) -> Result<(), Text> {
     let folders = std::mem::take(&mut desktop.workspaces.lock().map_err(message)?.folders);
     drop(folders);
     desktop.quitting.store(true, Ordering::Relaxed);
@@ -633,32 +627,15 @@ fn quit(app: AppHandle, desktop: State<'_, Desktop>) -> Result<(), String> {
 }
 
 fn main() {
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default().manage(language::Language::load());
     #[cfg(target_os = "macos")]
-    let builder = builder
-        .menu(|app| {
-            use tauri::menu::{Menu, MenuItem};
-
-            let menu = Menu::default(app)?;
-            let items = menu.items()?;
-            let application = items[0].as_submenu_unchecked();
-            // The default macOS Quit item terminates before Tauri can ask the editor.
-            let position = application.items()?.len() - 1;
-            application.remove_at(position)?;
-            application.append(&MenuItem::with_id(
-                app,
-                "quit-burim",
-                "Quit Burim",
-                true,
-                Some("Cmd+Q"),
-            )?)?;
-            Ok(menu)
-        })
-        .on_menu_event(|app, event| {
-            if event.id() == "quit-burim" {
-                let _ = app.emit("quit-requested", ());
-            }
-        });
+    let builder = builder.menu(language::menu).on_menu_event(|app, event| {
+        if event.id() == "quit-burim" {
+            let _ = app.emit("quit-requested", ());
+        } else {
+            language::select(app, event.id().as_ref());
+        }
+    });
 
     builder
         .plugin(tauri_plugin_dialog::init())
@@ -678,6 +655,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            language::current_language,
             external_activity,
             recent_folders,
             forget_recent_folder,

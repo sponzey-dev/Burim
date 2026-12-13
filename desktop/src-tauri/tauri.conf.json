@@ -1,6 +1,6 @@
 {
   "productName": "Burim",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "identifier": "com.sponzey.burim",
   "build": {
     "beforeBuildCommand": "npm run build",
@@ -17,6 +17,19 @@
   "bundle": {
     "active": true,
     "targets": ["app"],
+    "icon": [
+      "../../resources/icons/macos/Burim.icns",
+      "../../resources/icons/windows/Burim.ico",
+      "../../resources/icons/linux/256x256.png",
+      "../../resources/icons/linux/16x16.png",
+      "../../resources/icons/linux/24x24.png",
+      "../../resources/icons/linux/32x32.png",
+      "../../resources/icons/linux/48x48.png",
+      "../../resources/icons/linux/64x64.png",
+      "../../resources/icons/linux/96x96.png",
+      "../../resources/icons/linux/128x128.png",
+      "../../resources/icons/linux/512x512.png"
+    ],
     "resources": {
       "../../LICENSE": "LICENSE",
       "../../THIRD_PARTY_LICENSES.txt": "THIRD_PARTY_LICENSES.txt"

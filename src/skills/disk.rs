@@ -1,3 +1,4 @@
+use crate::i18n::{Message, Text};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -60,7 +61,9 @@ pub fn stamp(path: &Path) -> Disk<Option<String>> {
                 visit(hash, &e.path(), &relative.join(e.file_name()))?;
             }
         } else {
-            return Err(format!("Unsupported file: {}", path.display()).into());
+            return Err(Message::new("skill_error.unsupported_file")
+                .with("path", path.display().to_string())
+                .into());
         }
         hash.update([0]);
         Ok(())
@@ -83,11 +86,15 @@ pub fn copy_tree(source: &Path, destination: &Path) -> Disk<()> {
         } else if kind.is_symlink() {
             let target = fs::read_link(src)?;
             if target.is_absolute() || !src.canonicalize()?.starts_with(root) {
-                return Err(format!("Link outside skill: {}", src.display()).into());
+                return Err(Message::new("skill_error.link_outside")
+                    .with("path", src.display().to_string())
+                    .into());
             }
             std::os::unix::fs::symlink(target, dst)?;
         } else {
-            return Err(format!("Unsupported file: {}", src.display()).into());
+            return Err(Message::new("skill_error.unsupported_file")
+                .with("path", src.display().to_string())
+                .into());
         }
         Ok(())
     }
@@ -107,12 +114,18 @@ pub struct Change {
 
 impl Change {
     pub fn new(dest: &Path, before: Option<String>) -> Disk<Self> {
-        let parent = dest.parent().ok_or("Destination has no parent")?;
+        let parent = dest
+            .parent()
+            .ok_or(Message::new("skill_error.destination_no_parent"))?;
         fs::create_dir_all(parent)?;
         let work = tempfile::Builder::new()
             .prefix(".burim-stage-")
             .tempdir_in(parent)
-            .map_err(|e| format!("Cannot stage {}: {e}", dest.display()))?;
+            .map_err(|e| {
+                Message::new("skill_error.stage_file")
+                    .with("path", dest.display().to_string())
+                    .with("detail", e.to_string())
+            })?;
         Ok(Self {
             dest: dest.into(),
             before,
@@ -126,14 +139,17 @@ impl Change {
         self.work.path().join("next")
     }
     fn check(&self) -> Disk<()> {
-        if self.dest.parent().ok_or("Missing parent")?.canonicalize()? != self.parent
+        if self
+            .dest
+            .parent()
+            .ok_or(Message::new("skill_error.parent_missing"))?
+            .canonicalize()?
+            != self.parent
             || stamp(&self.dest)? != self.before
         {
-            return Err(format!(
-                "Changed since selection: {}. Refresh and review.",
-                self.dest.display()
-            )
-            .into());
+            return Err(Message::new("skill_error.selection_path_changed")
+                .with("path", self.dest.display().to_string())
+                .into());
         }
         Ok(())
     }
@@ -143,7 +159,9 @@ impl Change {
         if self.before.is_some() {
             fs::rename(&self.dest, &prior)?;
             if stamp(&prior)? != self.before {
-                return Err(format!("Changed before replacement: {}", self.dest.display()).into());
+                return Err(Message::new("skill_error.changed_before_replace")
+                    .with("path", self.dest.display().to_string())
+                    .into());
             }
         }
         if self.install {
@@ -212,9 +230,9 @@ pub fn commit_checked(mut changes: Vec<Change>, validate: impl FnOnce() -> Disk<
             if c.install {
                 let staged = stamp(&c.work.path().join("next"))?;
                 if staged.is_none() {
-                    return Err(
-                        format!("Missing staged replacement for {}", c.dest.display()).into(),
-                    );
+                    return Err(Message::new("skill_error.missing_staged_file")
+                        .with("path", c.dest.display().to_string())
+                        .into());
                 }
                 Ok(staged)
             } else {
@@ -238,7 +256,7 @@ pub fn commit_checked(mut changes: Vec<Change>, validate: impl FnOnce() -> Disk<
                 }
                 Ok(())
             } else {
-                Err("Installed entry failed verification".into())
+                Err(Message::new("skill_error.verification_failed").into())
             }
         });
         if let Err(e) = result {
@@ -264,7 +282,10 @@ pub fn commit_checked(mut changes: Vec<Change>, validate: impl FnOnce() -> Disk<
                 }
             }
             if !recover.is_empty() {
-                return Err(format!("{e}; recover displaced files in {recover:?}").into());
+                return Err(Message::new("skill_error.recover_displaced")
+                    .with_text("detail", Text::from(e))
+                    .with("paths", format!("{recover:?}"))
+                    .into());
             }
             return Err(e);
         }

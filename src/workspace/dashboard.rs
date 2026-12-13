@@ -1,4 +1,5 @@
 use super::{Update, Workspace, editor};
+use crate::i18n::{self, Locale, Message, Mode, Text};
 use crate::skills::{Repository, profiles::Profile};
 mod plugins_ui;
 mod skills_ui;
@@ -9,7 +10,7 @@ use std::ffi::OsString;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 pub(super) use view::Sidebar;
 
 pub(super) fn run(
@@ -19,13 +20,22 @@ pub(super) fn run(
 ) -> Result<(), String> {
     let mut screen = editor::Screen::enter().map_err(|e| e.to_string())?;
     let mut ui = Dashboard::default();
+    ui.language.refresh();
     match crate::plugins::Plugins::open() {
         Ok(p) => ui.plugins = Some(p),
-        Err(e) => ui.notice = format!("Plugin settings: {e}"),
+        Err(e) => {
+            ui.notice = Message::new("tui.plugin_settings")
+                .with_text("detail", e.into())
+                .into()
+        }
     }
     match Repository::skills_home().and_then(|home| Profile::last_used(&home)) {
         Ok(profile) => ui.profile = profile,
-        Err(e) => ui.notice = format!("Profile settings: {e}"),
+        Err(e) => {
+            ui.notice = Message::new("tui.profile_settings")
+                .with("detail", e.to_string())
+                .into()
+        }
     }
     for path in paths {
         if let Err(error) = ui.open(w, Path::new(path)) {
@@ -38,18 +48,62 @@ pub(super) fn run(
 
 #[derive(Default)]
 struct Dashboard {
+    language: LanguageWatch,
     profile: Profile,
     plugins: Option<crate::plugins::Plugins>,
     opened: Vec<usize>,
     library: Option<crate::skills::Repository>,
     import_source: Option<crate::skills::ImportSource>,
     return_to_skills: Option<SkillScreen>,
-    notice: String,
+    notice: Text,
     prompt: Option<Prompt>,
     picker: Option<Picker>,
     history_offset: usize,
     detail_row: usize,
     confirm: Option<(CloseTarget, usize)>,
+}
+
+struct LanguageWatch {
+    path: Option<PathBuf>,
+    mode: Mode,
+    locale: Locale,
+    next_read: Instant,
+}
+
+impl Default for LanguageWatch {
+    fn default() -> Self {
+        Self {
+            path: Repository::skills_home()
+                .ok()
+                .map(|home| i18n::settings_path(&home)),
+            mode: Mode::System,
+            locale: Mode::System.locale(),
+            next_read: Instant::now(),
+        }
+    }
+}
+
+impl LanguageWatch {
+    fn refresh(&mut self) -> bool {
+        let now = Instant::now();
+        if now < self.next_read {
+            return false;
+        }
+        self.next_read = now + Duration::from_millis(250);
+        let Some(mode) = self
+            .path
+            .as_deref()
+            .and_then(|path| i18n::read_mode(path).ok())
+        else {
+            return false;
+        };
+        if mode == self.mode && mode != Mode::System {
+            return false;
+        }
+        self.mode = mode;
+        let locale = mode.locale();
+        std::mem::replace(&mut self.locale, locale) != locale
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -96,8 +150,9 @@ enum Purpose {
 }
 
 struct Picker {
-    title: String,
-    items: Vec<(String, Choice)>,
+    pending_requests: bool,
+    title: Text,
+    items: Vec<(Text, Choice)>,
     selected: usize,
 }
 
@@ -110,7 +165,6 @@ impl Picker {
     }
 }
 
-const PENDING_REQUESTS: &str = "Pending requests";
 enum Choice {
     OpenByPath,
     Recent(PathBuf),
@@ -129,6 +183,14 @@ enum Node {
 
 fn tree(ui: &Dashboard, w: &Workspace) -> Vec<(Node, String)> {
     let mut rows = Vec::new();
+    let locale = ui.language.locale;
+    let waiting_label = |count: usize| {
+        if count == 0 {
+            String::new()
+        } else {
+            locale.format("tui.waiting", &[("count", &count.to_string())])
+        }
+    };
     for &folder in &ui.opened {
         let waiting = w
             .alerts
@@ -149,7 +211,7 @@ fn tree(ui: &Dashboard, w: &Workspace) -> Vec<(Node, String)> {
             .display();
         rows.push((
             Node::Folder(folder),
-            format!("{name}{}", super::waiting_label(waiting)),
+            format!("{name}{}", waiting_label(waiting)),
         ));
         for (id, session) in w
             .sessions
@@ -167,8 +229,8 @@ fn tree(ui: &Dashboard, w: &Workspace) -> Vec<(Node, String)> {
                 format!(
                     "  #{} {}{}",
                     id + 1,
-                    session.status,
-                    super::waiting_label(waiting)
+                    session.status.render(locale),
+                    waiting_label(waiting)
                 ),
             ));
         }
@@ -181,14 +243,19 @@ fn selection(w: &Workspace) -> Option<Node> {
 }
 
 impl Purpose {
-    fn label(&self, w: &Workspace) -> String {
+    fn label(&self, w: &Workspace, locale: Locale) -> String {
         match self {
-            Self::Skill(input) => input.label().into(),
-            Self::Repository => "Main repository path".into(),
-            Self::PluginFolder => "Local plugin folder".into(),
-            Self::Open => "Folder path".into(),
-            Self::Message(id) => format!("Message to #{}", id + 1),
-            Self::Answer(id) => format!("Answer to #{}", w.alerts[*id].session + 1),
+            Self::Skill(input) => input.label(locale).into(),
+            Self::Repository => locale.text("tui.repository_path").into(),
+            Self::PluginFolder => locale.text("tui.plugin_path").into(),
+            Self::Open => locale.text("tui.folder_path").into(),
+            Self::Message(id) => {
+                locale.format("tui.message_to", &[("number", &(id + 1).to_string())])
+            }
+            Self::Answer(id) => locale.format(
+                "tui.answer_to",
+                &[("number", &(w.alerts[*id].session + 1).to_string())],
+            ),
         }
     }
 }
@@ -201,30 +268,37 @@ impl Dashboard {
         });
     }
 
-    fn recent_folders(&mut self) -> Result<(), String> {
+    fn recent_folders(&mut self) -> Result<(), Text> {
         let paths = self.profile.recent_folders(&Repository::skills_home()?)?;
         self.show_recent_folders(paths, 0);
         Ok(())
     }
 
     fn show_recent_folders(&mut self, paths: Vec<PathBuf>, selected: usize) {
-        let mut title = format!("Recent folders · {}", self.profile.label());
+        let profile = if self.profile == Profile::Work {
+            "ui.work"
+        } else {
+            "ui.personal"
+        };
         let mut items: Vec<_> = paths
             .into_iter()
-            .map(|path| (path.display().to_string(), Choice::Recent(path)))
+            .map(|path| (path.display().to_string().into(), Choice::Recent(path)))
             .collect();
-        if items.is_empty() {
-            title.push_str(" · No recent folders");
-            items.push(("Open workspace by path".into(), Choice::OpenByPath));
-        }
+        let title = if items.is_empty() {
+            items.push((Message::new("tui.open_by_path").into(), Choice::OpenByPath));
+            "tui.no_recent"
+        } else {
+            "tui.recent"
+        };
         self.picker = Some(Picker {
-            title,
+            pending_requests: false,
+            title: Message::new(title).with_message("profile", profile).into(),
             selected: selected.min(items.len() - 1),
             items,
         });
     }
 
-    fn open(&mut self, w: &mut Workspace, path: &Path) -> Result<(), String> {
+    fn open(&mut self, w: &mut Workspace, path: &Path) -> Result<(), Text> {
         let path = crate::project_directory(path)?;
         let id = w.register_folder(path);
         if !self.opened.contains(&id) {
@@ -234,10 +308,12 @@ impl Dashboard {
         let saved = Repository::skills_home().and_then(|home| {
             self.profile
                 .remember_folder(&home, &w.folders[id])
-                .map_err(|e| e.to_string())
+                .map_err(Text::from)
         });
         if let Err(error) = saved {
-            self.notice = format!("Opened workspace. Cannot save recent folders: {error}");
+            self.notice = Message::new("tui.recent_save_failed")
+                .with_text("detail", error)
+                .into();
         }
         Ok(())
     }
@@ -259,7 +335,7 @@ impl Dashboard {
         inbox: &Receiver<Update>,
         out: &mut Stdout,
         target: CloseTarget,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, Text> {
         if target.sessions(w).next().is_some() {
             self.confirm = Some((target, 0));
             return Ok(false);
@@ -273,7 +349,7 @@ impl Dashboard {
         inbox: &Receiver<Update>,
         out: &mut Stdout,
         target: CloseTarget,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, Text> {
         if let Some(editor) = &w.editor
             && (matches!(target, CloseTarget::App)
                 || editor.folder.is_some_and(|folder| target.includes(folder)))
@@ -339,8 +415,8 @@ impl Dashboard {
         self.history_offset = 0;
     }
 
-    fn files(&mut self, w: &Workspace, directory: &Path) -> Result<(), String> {
-        let folder = w.folder.ok_or("Open a workspace first.")?;
+    fn files(&mut self, w: &Workspace, directory: &Path) -> Result<(), Text> {
+        let folder = w.folder.ok_or(Message::new("tui.open_first"))?;
         let root = &w.folders[folder];
         let mut items = Vec::new();
         if let Some(parent) = directory.parent() {
@@ -351,10 +427,13 @@ impl Dashboard {
             if root.join(&entry).is_dir() {
                 name.push('/');
             }
-            items.push((name, Choice::File(entry)));
+            items.push((name.into(), Choice::File(entry)));
         }
         self.picker = Some(Picker {
-            title: format!("Project files · {}", root.join(directory).display()),
+            pending_requests: false,
+            title: Message::new("tui.project_files")
+                .with("path", root.join(directory).display().to_string())
+                .into(),
             items,
             selected: 0,
         });
@@ -367,20 +446,23 @@ impl Dashboard {
         inbox: &Receiver<Update>,
         out: &mut Stdout,
         closing: Option<editor::Exit>,
-    ) -> Result<bool, String> {
-        let mut editor = w.editor.take().ok_or("Open a file first.")?;
+    ) -> Result<bool, Text> {
+        let mut editor = w.editor.take().ok_or(Message::new("tui.open_file_first"))?;
         if let Some(folder) = editor.folder {
             w.folder = Some(folder);
             w.selected = editor.session;
         }
         let outcome = editor.run_on(out, closing, || {
+            self.language.refresh();
             for update in inbox.try_iter().take(256) {
                 w.background(update);
             }
             self.tick_plugins(w);
             let count = w.alerts.iter().filter(|a| a.pending).count();
             let alerts = if count > 0 {
-                format!("{count} pending · Ctrl+G")
+                self.language
+                    .locale
+                    .format("tui.pending_editor", &[("count", &count.to_string())])
             } else {
                 String::new()
             };
@@ -389,17 +471,17 @@ impl Dashboard {
         match outcome {
             Ok(editor::Exit::Suspend) => {
                 w.editor = Some(editor);
-                self.notice = "File suspended · E Resume file".into();
+                self.notice = Message::new("tui.file_suspended").into();
             }
             Ok(editor::Exit::Close) => {
-                self.notice = "File closed.".into();
+                self.notice = Message::new("tui.file_closed").into();
             }
             Ok(editor::Exit::Quit | editor::Exit::CloseWorkspace | editor::Exit::QuitApp) => {
                 return Ok(true);
             }
             Err(e) => {
                 w.editor = Some(editor);
-                return Err(e.to_string());
+                return Err(Text::from_error(e));
             }
         }
         Ok(false)
@@ -424,14 +506,19 @@ impl Dashboard {
     }
     fn alerts(&mut self, w: &Workspace) {
         self.picker = Some(Picker {
-            title: PENDING_REQUESTS.into(),
+            pending_requests: true,
+            title: Message::new("tui.requests").into(),
             items: Vec::new(),
             selected: 0,
         });
         self.append_alerts(w);
     }
     fn append_alerts(&mut self, w: &Workspace) {
-        let Some(picker) = self.picker.as_mut().filter(|p| p.title == PENDING_REQUESTS) else {
+        let Some(picker) = self
+            .picker
+            .as_mut()
+            .filter(|picker| picker.pending_requests)
+        else {
             return;
         };
         let start = match picker.items.last() {
@@ -447,12 +534,18 @@ impl Dashboard {
                 .map(|(id, a)| {
                     let folder = w.sessions[a.session].folder;
                     (
-                        format!(
-                            "#{} {} · {}",
-                            a.session + 1,
-                            a.request.kind,
-                            w.folder_label(folder)
-                        ),
+                        Message::new("tui.pending_line")
+                            .with("number", (a.session + 1).to_string())
+                            .with_message(
+                                "kind",
+                                if a.request.kind == "question" {
+                                    "tui.question"
+                                } else {
+                                    "tui.approval"
+                                },
+                            )
+                            .with("path", w.folder_label(folder).to_string())
+                            .into(),
                         Choice::Alert(id),
                     )
                 }),
@@ -464,7 +557,7 @@ impl Dashboard {
         inbox: &Receiver<Update>,
         out: &mut Stdout,
         key: KeyEvent,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, Text> {
         if let Some((target, row)) = self.confirm {
             match key.code {
                 KeyCode::Char('y') => {
@@ -473,7 +566,7 @@ impl Dashboard {
                 }
                 KeyCode::Esc | KeyCode::Char('n') => {
                     self.confirm = None;
-                    self.notice = "Cancelled.".into();
+                    self.notice = Message::new("tui.cancelled").into();
                 }
                 KeyCode::Down => {
                     self.confirm = Some((
@@ -513,7 +606,10 @@ impl Dashboard {
                         let paths = self
                             .profile
                             .forget_folder(&Repository::skills_home()?, path)
-                            .map_err(|e| format!("Cannot forget recent folder: {e}"))?;
+                            .map_err(|e| {
+                                Message::new("tui.recent_forget_error")
+                                    .with("detail", e.to_string())
+                            })?;
                         let selected = picker.selected;
                         self.show_recent_folders(paths, selected);
                         self.notice.clear();
@@ -526,31 +622,36 @@ impl Dashboard {
                             Choice::OpenByPath => self.open_prompt(),
                             Choice::Recent(path) => self.open(w, &path)?,
                             Choice::Profile(profile) => {
-                                profile
-                                    .select(&Repository::skills_home()?)
-                                    .map_err(|e| format!("Cannot save profile: {e}"))?;
+                                profile.select(&Repository::skills_home()?).map_err(|e| {
+                                    Message::new("tui.profile_save_error")
+                                        .with("detail", e.to_string())
+                                })?;
                                 self.profile = profile;
                                 self.library = None;
                                 self.import_source = None;
                                 if let Err(e) = self.refresh_plugins() {
                                     // A failed reload must also discard the previous profile's jobs.
                                     self.plugins = None;
-                                    self.notice = format!("Plugin settings: {e}");
+                                    self.notice = Message::new("tui.plugin_settings")
+                                        .with_text("detail", e)
+                                        .into();
                                 }
                             }
-                            Choice::Plugin(action) => {
-                                self.plugin_action(action).map_err(|e| e.to_string())?
-                            }
+                            Choice::Plugin(action) => self.plugin_action(action)?,
                             Choice::Skill(action) => self.skill_action(w, inbox, out, action)?,
                             Choice::File(path) => {
-                                let folder = w.folder.ok_or("Select a workspace first.")?;
+                                let folder = w.folder.ok_or(Message::new("tui.open_first"))?;
                                 let root = &w.folders[folder];
                                 if root.join(&path).is_dir() {
                                     self.files(w, &path)?;
                                 } else {
                                     w.editor = Some(
                                         editor::Editor::open(folder, root, &path, w.selected)
-                                            .map_err(|e| format!("Open {}. {e}", path.display()))?,
+                                            .map_err(|e| {
+                                                Message::new("tui.file_open_error")
+                                                    .with("path", path.display().to_string())
+                                                    .with("detail", e.to_string())
+                                            })?,
                                     );
                                     self.edit(w, inbox, out, None)?;
                                 }
@@ -559,7 +660,7 @@ impl Dashboard {
                                 let alert = &w.alerts[id];
                                 if !alert.pending {
                                     self.restore_skills(w);
-                                    return Err("Request has ended.".into());
+                                    return Err(Message::new("tui.request_already_ended").into());
                                 }
                                 w.select_session(alert.session);
                                 self.detail_row = 0;
@@ -600,29 +701,27 @@ impl Dashboard {
                 KeyCode::Enter => {
                     let prompt = self.prompt.take().expect("active prompt");
                     match prompt.purpose {
-                        Purpose::PluginFolder => self
-                            .register_plugin(&prompt.value)
-                            .map_err(|e| e.to_string())?,
+                        Purpose::PluginFolder => self.register_plugin(&prompt.value)?,
                         Purpose::Skill(input) => self.skill_input(input, prompt.value)?,
                         Purpose::Repository => {
                             let repo = crate::skills::Repository::at(Path::new(&prompt.value))?;
                             if let Some(old) = &self.library {
-                                let mut targets = old.targets(None).map_err(|e| e.to_string())?;
+                                let mut targets = old.targets(None).map_err(Text::from)?;
                                 for id in &self.opened {
                                     targets.extend(
-                                        old.targets(Some(&w.folders[*id]))
-                                            .map_err(|e| e.to_string())?,
+                                        old.targets(Some(&w.folders[*id])).map_err(Text::from)?,
                                     )
                                 }
                                 if targets.iter().any(|t| {
                                     t.root.starts_with(&repo.root) || repo.root.starts_with(&t.root)
                                 }) {
-                                    return Err("Repository overlaps an installation target".into());
+                                    return Err(Message::new("tui.repo_overlaps").into());
                                 }
                             }
                             repo.index()?;
-                            repo.remember(self.profile)
-                                .map_err(|e| format!("Cannot save repository: {e}"))?;
+                            repo.remember(self.profile).map_err(|e| {
+                                Message::new("tui.repo_save_error").with("detail", e.to_string())
+                            })?;
                             self.library = Some(repo);
                             self.skills_home()?;
                         }
@@ -631,13 +730,13 @@ impl Dashboard {
                             w.send_to(id, super::Event::Input(Ok(prompt.value.clone())))?;
                             w.sessions[id]
                                 .transcript
-                                .push(format!("You › {}", prompt.value));
+                                .push(super::TranscriptLine::Input(prompt.value));
                         }
                         Purpose::Answer(id) => {
                             self.restore_skills(w);
                             let alert = &w.alerts[id];
                             if !alert.pending {
-                                return Err("Request has ended.".into());
+                                return Err(Message::new("tui.request_already_ended").into());
                             }
                             w.send_to(
                                 alert.session,
@@ -658,21 +757,27 @@ impl Dashboard {
         match key.code {
             KeyCode::Char('u') => {
                 self.picker = Some(Picker {
-                    title: "Choose profile".into(),
+                    pending_requests: false,
+                    title: Message::new("tui.choose_profile").into(),
                     items: [Profile::Personal, Profile::Work]
                         .into_iter()
-                        .map(|profile| (profile.label().into(), Choice::Profile(profile)))
+                        .map(|profile| {
+                            let key = if profile == Profile::Work {
+                                "ui.work"
+                            } else {
+                                "ui.personal"
+                            };
+                            (Message::new(key).into(), Choice::Profile(profile))
+                        })
                         .collect(),
                     selected: usize::from(self.profile == Profile::Work),
                 });
             }
-            KeyCode::Char('p') => self.plugin_list().map_err(|e| e.to_string())?,
+            KeyCode::Char('p') => self.plugin_list()?,
             KeyCode::Char('s') => self.skills_home()?,
             KeyCode::Char('f') => {
                 if w.editor.is_some() {
-                    return Err(
-                        "E Resume the open file and close it before opening another.".into(),
-                    );
+                    return Err(Message::new("tui.resume_before_open").into());
                 }
                 self.files(w, Path::new(""))?;
             }
@@ -680,18 +785,18 @@ impl Dashboard {
                 self.edit(w, inbox, out, None)?;
             }
             KeyCode::Char('d') => {
-                let id = w.selected.ok_or("Select the session to end.")?;
+                let id = w.selected.ok_or_else(|| Message::new("tui.choose_end"))?;
                 w.send_to(id, super::Event::InputClosed)?;
             }
             KeyCode::Char('n') => {
-                let folder = w.folder.ok_or("Open a workspace first.")?;
+                let folder = w.folder.ok_or_else(|| Message::new("tui.open_first"))?;
                 w.start(folder);
                 self.history_offset = 0;
             }
             KeyCode::Char('i') | KeyCode::Enter => {
-                let id = w.selected.ok_or("Select a Codex session first.")?;
+                let id = w.selected.ok_or_else(|| Message::new("tui.select_codex"))?;
                 if w.sessions[id].worker.is_none() {
-                    return Err("Session has ended.".into());
+                    return Err(Message::new("tui.session_already_ended").into());
                 }
                 self.prompt = Some(Prompt {
                     purpose: Purpose::Message(id),
@@ -710,7 +815,9 @@ impl Dashboard {
             }
             KeyCode::Up => self.navigate(w, false),
             KeyCode::Down => self.navigate(w, true),
-            KeyCode::Char('q') => return self.request_close(w, inbox, out, CloseTarget::App),
+            KeyCode::Char('q') => {
+                return self.request_close(w, inbox, out, CloseTarget::App);
+            }
             _ => {}
         }
         Ok(false)
@@ -724,7 +831,7 @@ impl Dashboard {
     ) -> io::Result<()> {
         self.draw(w, out)?;
         loop {
-            let mut changed = false;
+            let mut changed = self.language.refresh();
             for update in inbox.try_iter().take(256) {
                 w.background(update);
                 changed = true;

@@ -1,18 +1,23 @@
-export function renderExternalActivity({ badge, status, list, details, summary }, scan, folder, createRow = () => document.createElement("li")) {
+import { t } from "./i18n.js";
+
+export function renderExternalActivity(panel, scan, folder, createRow = () => document.createElement("li")) {
+  const { badge, status, list, details, summary } = panel;
+  panel.scan = scan;
+  panel.folder = folder;
   const count = folder?.running ?? 0;
   const rows = folder?.rows ?? [];
   switch (scan) {
     case "ready":
-      badge.textContent = count ? `External CLIs · ${count} running` : "External CLIs · Recent activity";
+      badge.textContent = t(count ? "external.running" : "external.recent", { count });
       status.textContent = "";
       break;
     case "unavailable":
-      badge.textContent = count ? `External CLIs · ${count} last seen` : "External CLIs · Scan unavailable";
-      status.textContent = "Scan unavailable. Displaying last known activity.";
+      badge.textContent = t(count ? "external.last_seen" : "external.unavailable", { count });
+      status.textContent = t("external.last_known");
       break;
     default:
-      badge.textContent = "External CLIs · Checking";
-      status.textContent = "Checking external terminals…";
+      badge.textContent = t("external.checking");
+      status.textContent = t("external.checking_terminals");
   }
   badge.hidden = scan === "ready" && !count && !rows.length;
   details.hidden = badge.hidden;
@@ -24,7 +29,8 @@ export function renderExternalActivity({ badge, status, list, details, summary }
   status.hidden = !status.textContent;
   list.replaceChildren(...rows.map(({ agent, pid, terminal, state }) => {
     const entry = createRow();
-    entry.textContent = `${agent} · PID ${pid} · ${terminal} · ${state}`;
+    const key = { running: "external.state_running", ended: "external.state_ended", "last seen": "external.state_last_seen" }[state];
+    entry.textContent = t("external.process", { agent, pid, terminal, state: key ? t(key) : state });
     return entry;
   }));
 }

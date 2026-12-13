@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createSkillDiagnostics } from "./skill-diagnostics.js";
+import { setLocale } from "./i18n.js";
 
 class Element extends EventTarget {
   children = [];
@@ -8,6 +9,7 @@ class Element extends EventTarget {
   append(...items) { this.children.push(...items); }
   replaceChildren(...items) { this.children = items; }
   click() { this.dispatchEvent(new Event("click")); }
+  toggleAttribute(name, active) { this[name] = active; }
 }
 
 function fixture(invoke) {
@@ -87,4 +89,35 @@ test("profile change drops old results and findings, and retry surfaces a read e
   await tick();
   assert.match(part("status").textContent, /Cannot inspect.*No such file/);
   assert.equal(part("recheck").disabled, false);
+});
+
+test("live language changes translate nested errors in an open global installation report", async () => {
+  const target = "/tmp/한글/{detail}";
+  const { diagnostics, part } = fixture(async () => ({
+    installation_path: target,
+    destination: null,
+    report: { Err: { key: "error.skill_inspect", args: {
+      path: target, detail: { key: "error.link_missing" },
+    } } },
+  }));
+  globalThis.document = Object.assign(new EventTarget(), {
+    documentElement: {},
+    querySelectorAll: (selector) => selector === "[data-i18n-bound]"
+      ? ["context", "status"].map(part).filter((element) => element["data-i18n-bound"])
+      : [],
+  });
+  try {
+    await diagnostics.openInstallation({ id: null, name: "guide", targetPath: "/tmp/한글" }, "skills.global", "Codex");
+    assert.match(part("context").textContent, /^Global · Codex/);
+    assert.match(part("status").textContent, /Cannot inspect.*Link destination is missing/);
+    setLocale("ko");
+    assert.match(part("context").textContent, /^전역 · Codex/);
+    assert.match(part("status").textContent, /경로를 검사할 수 없습니다.*링크의 대상이 없습니다/);
+    assert.ok(part("status").textContent.includes(target));
+    setLocale("en");
+    assert.match(part("status").textContent, /Cannot inspect.*Link destination is missing/);
+  } finally {
+    setLocale("en");
+    delete globalThis.document;
+  }
 });

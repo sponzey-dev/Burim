@@ -63,7 +63,7 @@ impl Connection {
                 }
             })();
             let _ = events.send(Event::ServerClosed(
-                result.map_err(|error| error.to_string()),
+                result.map_err(|error| error.to_string().into()),
             ));
         });
         Ok(Self {

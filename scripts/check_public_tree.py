@@ -2,6 +2,7 @@
 """Validate a staged or checked-out public source tree."""
 
 import argparse
+import json
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -34,6 +35,22 @@ SECRET_PATTERNS = [
 ]
 
 
+def icon_paths():
+    config = Path("desktop/src-tauri/tauri.conf.json")
+    directory = PurePosixPath("resources/icons")
+    expected = {directory / "macos/Burim.icns", directory / "windows/Burim.ico"}
+    expected.update(directory / f"linux/{size}x{size}.png" for size in (16, 24, 32, 48, 64, 96, 128, 256, 512))
+    paths = []
+    for icon in json.loads(config.read_text())["bundle"]["icon"]:
+        path = (config.parent / icon).resolve().relative_to(Path.cwd())
+        paths.append(path)
+    if set(paths) != expected or len(paths) != len(expected):
+        missing = ", ".join(str(path) for path in sorted(expected - set(paths)))
+        unexpected = ", ".join(str(path) for path in sorted(set(paths) - expected))
+        raise ValueError(f"Invalid app icon list (missing: {missing}; unexpected: {unexpected}; entries: {len(paths)})")
+    return {str(path) for path in expected | {directory / "Burim.png"}}
+
+
 def permitted(name):
     path = PurePosixPath(name)
     return name in ROOT_FILES or name == "tests/fixtures/codex" or (
@@ -44,10 +61,11 @@ def permitted(name):
 
 
 def problems(names):
-    issues = [f"Missing required file: {name}" for name in sorted(REQUIRED - names)]
+    icons = icon_paths()
+    issues = [f"Missing required file: {name}" for name in sorted((REQUIRED | icons) - names)]
     for name in sorted(names):
         file = Path(name)
-        if not permitted(name) or file.is_symlink() or not file.is_file():
+        if (name not in icons and not permitted(name)) or file.is_symlink() or not file.is_file():
             issues.append(f"Unexpected path: {name}")
             continue
         if name == "scripts/check_public_tree.py":

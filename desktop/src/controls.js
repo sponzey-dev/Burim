@@ -1,3 +1,5 @@
+import { bindText } from "./i18n.js";
+
 const icons = {
   add: "+", close: "×", refresh: "↻", more: "⋯", terminal: "›_", codex: "",
   editor: "✎", skills: "◇", plugins: "", recent: "◷", folder: "",
@@ -20,8 +22,14 @@ export function decorateButton(button, icon, label, shortcut = "") {
 }
 
 export function describeButton(button, label, shortcut = "") {
-  button.setAttribute("aria-label", label);
-  button.title = shortcut ? `${label} (${shortcut})` : label;
+  const title = (text) => shortcut ? `${text} (${shortcut})` : text;
+  if (typeof label === "function") {
+    bindText(button, label, "aria-label");
+    bindText(button, () => title(label()), "title");
+  } else {
+    button.setAttribute("aria-label", label);
+    button.title = title(label);
+  }
 }
 
 export function installIconHints() {
@@ -77,15 +85,15 @@ export function createActionMenu(label, { icon, name } = {}) {
   const trigger = document.createElement("button");
   trigger.type = "button";
   trigger.className = "action-trigger";
-  trigger.textContent = label;
   if (icon) decorateButton(trigger, icon, name || label);
+  else bindText(trigger, label);
   trigger.setAttribute("aria-expanded", "false");
 
   const popover = document.createElement("div");
   popover.className = "action-popover";
   popover.setAttribute("popover", "auto");
   popover.setAttribute("role", "group");
-  popover.setAttribute("aria-label", name || label);
+  bindText(popover, name || label, "aria-label");
   container.append(trigger, popover);
 
   function position() {
@@ -146,7 +154,7 @@ export function addActionGroup(popover, title, ...entries) {
   group.className = "action-group";
   if (title) {
     const heading = document.createElement("strong");
-    heading.textContent = title;
+    bindText(heading, title);
     group.append(heading);
   }
   group.append(...entries);

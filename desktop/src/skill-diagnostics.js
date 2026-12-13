@@ -1,3 +1,7 @@
+import { bindMessage, bindText, profileName, renderMessage, t } from "./i18n.js";
+
+const riskLabel = (risk) => t("diagnostic.risk_" + risk.toLowerCase());
+
 export function createSkillDiagnostics(dialog, invoke) {
   const title = dialog.querySelector("#skill-diagnostics-title");
   const context = dialog.querySelector("#skill-diagnostics-context");
@@ -12,24 +16,29 @@ export function createSkillDiagnostics(dialog, invoke) {
     const token = ++request;
     const { initialContext, load, openFinding } = selected;
     const current = () => dialog.open && token === request;
-    context.textContent = initialContext;
-    status.textContent = "Checking files…";
+    bindText(context, initialContext);
+    bindMessage(status, "diagnostic.checking");
     results.replaceChildren();
     recheck.disabled = true;
     try {
       const { summary, report, error } = await load();
       if (!current()) return;
-      context.textContent = summary;
+      bindText(context, summary);
       if (error) {
-        status.textContent = `Cannot inspect installation. ${error}`;
+        bindMessage(status, "diagnostic.cannot_inspect", { detail: error });
         return;
       }
-      status.textContent = report.findings.length ? `Overall risk · ${report.risk}` : "No findings.";
+      if (report.findings.length) {
+        bindText(status, () => t("diagnostic.risk", { risk: riskLabel(report.risk) }));
+      } else {
+        bindMessage(status, "diagnostic.no_findings");
+      }
       for (const finding of report.findings) {
         const row = results.ownerDocument.createElement("li");
         const canOpen = openFinding && finding.line;
         const location = results.ownerDocument.createElement(canOpen ? "button" : "span");
-        location.textContent = finding.line ? `${finding.path} · line ${finding.line}` : finding.path;
+        if (finding.line) bindMessage(location, "diagnostic.location", { path: finding.path, line: finding.line });
+        else bindText(location, finding.path);
         if (canOpen) {
           location.type = "button";
           location.addEventListener("click", () => {
@@ -37,12 +46,16 @@ export function createSkillDiagnostics(dialog, invoke) {
           });
         }
         const reason = results.ownerDocument.createElement("span");
-        reason.textContent = `${finding.risk} · ${finding.category} · ${finding.message}`;
+        bindText(reason, () => {
+          const category = t("diagnostic.category_" + finding.category.toLowerCase());
+          const detail = finding.text ? renderMessage(finding.text) : finding.message;
+          return `${riskLabel(finding.risk)} · ${category} · ${detail}`;
+        });
         row.append(location, reason);
         results.append(row);
       }
     } catch (error) {
-      if (current()) status.textContent = String(error);
+      if (current()) bindText(status, () => renderMessage(error));
     } finally {
       if (current()) recheck.disabled = false;
     }
@@ -51,7 +64,7 @@ export function createSkillDiagnostics(dialog, invoke) {
   function open(label, selection) {
     if (dialog.open) return;
     selected = selection;
-    title.textContent = label;
+    bindText(title, label);
     dialog.showModal();
     return scan();
   }
@@ -72,29 +85,29 @@ export function createSkillDiagnostics(dialog, invoke) {
 
   return {
     openSource(name, scope, openFile) {
-      return open(`Source diagnostics · ${name}`, {
+      return open(() => t("diagnostic.source_title", { name }), {
         owner: null,
-        initialContext: `${scope.profile} · ${scope.repository}`,
+        initialContext: () => `${profileName(scope.profile)} · ${scope.repository}`,
         async load() {
           const report = await invoke("skills_source_diagnostics", {
             name, repository: scope.repository, revision: scope.revision,
           });
-          return { summary: `${scope.profile} · ${report.path}`, report };
+          return { summary: () => `${profileName(scope.profile)} · ${report.path}`, report };
         },
         openFinding: (location) => openFile(name, scope, location),
       });
     },
-    openInstallation(placement, scopeLabel, clientLabel) {
-      const heading = `${scopeLabel} · ${clientLabel}`;
-      return open(`Installation diagnostics · ${placement.name}`, {
+    openInstallation(placement, scopeKey, clientLabel) {
+      const heading = () => `${t(scopeKey)} · ${clientLabel}`;
+      return open(() => t("diagnostic.installation_title", { name: placement.name }), {
         owner: placement.id,
-        initialContext: `${heading}\nInstallation: ${placement.targetPath}/${placement.name}`,
+        initialContext: () => [heading(), t("diagnostic.installation_path", { path: `${placement.targetPath}/${placement.name}` })].join("\n"),
         async load() {
           const diagnostic = await invoke("skills_installation_diagnostics", { request: placement });
-          const summary = [
-            heading,
-            `Installation: ${diagnostic.installation_path}`,
-            diagnostic.destination && `Link destination: ${diagnostic.destination}`,
+          const summary = () => [
+            heading(),
+            t("diagnostic.installation_path", { path: diagnostic.installation_path }),
+            diagnostic.destination && t("diagnostic.link_destination", { path: diagnostic.destination }),
           ].filter(Boolean).join("\n");
           return { summary, report: diagnostic.report.Ok, error: diagnostic.report.Err };
         },

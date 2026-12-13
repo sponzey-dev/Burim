@@ -1,4 +1,5 @@
 import { decorateButton } from "./controls.js";
+import { bindMessage, bindText, renderMessage, t } from "./i18n.js";
 
 export function createRecentFolders(getElement, load, openFolder, canOpen, forgetFolder) {
   const button = getElement("recent-toggle");
@@ -18,14 +19,14 @@ export function createRecentFolders(getElement, load, openFolder, canOpen, forge
 
   function clear() {
     request++;
-    title.textContent = "Recent folders";
-    status.textContent = panel.hidden ? "" : "Loading…";
+    bindMessage(title, "ui.recent_folders");
+    bindMessage(status, panel.hidden ? null : "recent.loading");
     error.hidden = true;
     list.replaceChildren();
   }
 
   function setError(message) {
-    error.textContent = String(message);
+    bindText(error, () => renderMessage(message));
     error.hidden = false;
   }
 
@@ -66,15 +67,17 @@ export function createRecentFolders(getElement, load, openFolder, canOpen, forge
       const next = actions[Math.min(index, actions.length - 1)] ?? button;
       next.focus();
     } catch (failure) {
-      if (generation === request) setError(`Cannot remove ${path} from recents. ${failure}`);
+      if (generation === request) setError({ key: "recent.remove_failed", args: { path, detail: failure } });
     } finally {
       setBusy(false);
     }
   }
 
   function render({ profile, revision, paths }, generation) {
-    title.textContent = `${profile} · Recent folders`;
-    status.textContent = paths.length ? "" : "No recent folders. Use Open folder to start.";
+    bindMessage(title, "recent.profile", {
+      get profile() { return t(profile === "Work" ? "ui.work" : "ui.personal"); },
+    });
+    bindMessage(status, paths.length ? null : "recent.empty");
     list.replaceChildren();
     return paths.map((path, index) => {
       const item = list.ownerDocument.createElement("li");
@@ -84,7 +87,9 @@ export function createRecentFolders(getElement, load, openFolder, canOpen, forge
       choice.addEventListener("click", () => choose(path, revision, generation));
       const remove = list.ownerDocument.createElement("button");
       remove.className = "recent-remove";
-      decorateButton(remove, "close", `Remove from recents · ${path}`);
+      decorateButton(remove, "close", t("recent.remove", { path }));
+      bindMessage(remove, "recent.remove", { path }, "aria-label");
+      bindMessage(remove, "recent.remove", { path }, "title");
       remove.addEventListener("click", () => forget(path, revision, generation, index));
       item.append(choice, remove);
       list.append(item);
@@ -101,7 +106,7 @@ export function createRecentFolders(getElement, load, openFolder, canOpen, forge
       if (generation === request) render(result, generation);
     } catch (failure) {
       if (generation !== request) return;
-      status.textContent = "";
+      bindMessage(status, null);
       setError(failure);
     }
   }

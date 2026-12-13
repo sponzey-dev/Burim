@@ -1,3 +1,4 @@
+import { bindMessage, bindText, renderMessage, t } from "./i18n.js";
 import { invoke } from "@tauri-apps/api/core";
 
 let nextRequest = 0;
@@ -28,7 +29,7 @@ export function findGithubSkill({ repository, revision, profile }) {
     choice.replaceChildren();
     find.disabled = false;
     confirm.disabled = true;
-    status.textContent = "";
+    bindMessage(status, null);
   }
 
   dialog.querySelector("form").addEventListener("submit", async (event) => {
@@ -38,7 +39,7 @@ export function findGithubSkill({ repository, revision, profile }) {
     const token = ++nextRequest;
     request = token;
     find.disabled = true;
-    status.textContent = "Finding skills…";
+    bindMessage(status, "github.finding");
     try {
       const candidates = await invoke("skills_lookup_github", {
         url: url.value.trim(), request: token, repository, revision,
@@ -47,17 +48,19 @@ export function findGithubSkill({ repository, revision, profile }) {
         cancelLookup(token);
         return;
       }
-      choice.add(new Option("Choose a skill…", ""));
+      const placeholder = new Option(t("github.choose"), "");
+      bindMessage(placeholder, "github.choose");
+      choice.add(placeholder);
       candidates.forEach((label, index) => choice.add(new Option(label, String(index))));
       if (candidates.length === 1) choice.value = "0";
       confirm.disabled = choice.value === "";
       element("candidates").hidden = false;
-      status.textContent = "";
+      bindMessage(status, null);
       choice.focus();
     } catch (error) {
       if (!dialog.open || request !== token) return;
       clearSelection();
-      status.textContent = String(error);
+      bindText(status, () => renderMessage(error));
     } finally {
       if (dialog.open && request === token) find.disabled = false;
     }
@@ -71,13 +74,13 @@ export function findGithubSkill({ repository, revision, profile }) {
     if (request === undefined || choice.value === "" || saving) return;
     saving = true;
     url.disabled = find.disabled = choice.disabled = cancel.disabled = confirm.disabled = true;
-    status.textContent = "Importing skill…";
+    bindMessage(status, "github.importing");
     try {
       imported = await invoke("skills_import_github", { request, candidate: Number(choice.value) });
       dialog.close();
     } catch (error) {
       clearSelection();
-      status.textContent = String(error);
+      bindText(status, () => renderMessage(error));
       url.disabled = false;
       url.focus();
     } finally {
@@ -90,7 +93,10 @@ export function findGithubSkill({ repository, revision, profile }) {
     if (saving) event.preventDefault();
   }, options);
 
-  element("destination").textContent = `${profile === "work" ? "Work" : "Personal"} · ${repository}`;
+  bindMessage(element("destination"), "github.destination", {
+    get profile() { return t(profile === "work" ? "ui.work" : "ui.personal"); },
+    repository,
+  });
   url.value = "";
   clearSelection();
   return new Promise((resolve) => {

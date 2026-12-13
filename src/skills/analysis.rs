@@ -1,4 +1,5 @@
 use super::disk::{self, Disk};
+use crate::i18n::Message;
 use regex::Regex;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,12 +17,23 @@ pub enum Risk {
     High,
     Critical,
 }
+
+impl Risk {
+    pub(crate) fn label_key(self) -> &'static str {
+        match self {
+            Self::Low => "diagnostic.risk_low",
+            Self::Medium => "diagnostic.risk_medium",
+            Self::High => "diagnostic.risk_high",
+            Self::Critical => "diagnostic.risk_critical",
+        }
+    }
+}
 pub struct Finding {
     pub risk: Risk,
     pub category: &'static str,
     pub path: PathBuf,
     pub line: usize,
-    pub message: String,
+    pub message: Message,
 }
 #[derive(Default)]
 pub struct Report {
@@ -35,7 +47,7 @@ impl Report {
         category: &'static str,
         path: &Path,
         line: usize,
-        msg: impl Into<String>,
+        message: Message,
     ) {
         self.risk = self.risk.max(risk);
         self.findings.push(Finding {
@@ -43,22 +55,31 @@ impl Report {
             category,
             path: path.into(),
             line,
-            message: msg.into(),
+            message,
         })
     }
     pub fn gate(&self, confirmed: bool) -> Disk<()> {
-        if self.risk == Risk::Critical || self.risk == Risk::High && !confirmed {
-            let first = self.findings.iter().find(|f| f.risk == self.risk).unwrap();
-            return Err(format!(
-                "{:?} · {}:{} · {}",
-                self.risk,
-                first.path.display(),
-                first.line,
-                first.message
-            )
-            .into());
+        if let Some(warning) = self.warning(confirmed) {
+            return Err(warning.into());
         }
         Ok(())
+    }
+
+    pub(crate) fn warning(&self, confirmed: bool) -> Option<Message> {
+        if self.risk != Risk::Critical && (self.risk != Risk::High || confirmed) {
+            return None;
+        }
+        let first = self
+            .findings
+            .iter()
+            .find(|finding| finding.risk == self.risk)?;
+        Some(
+            Message::new("diagnostic.warning")
+                .with_message("risk", self.risk.label_key())
+                .with("path", first.path.display().to_string())
+                .with("line", first.line.to_string())
+                .with_nested("message", first.message.clone()),
+        )
     }
 }
 
@@ -71,21 +92,21 @@ fn rules(values: &[(&'static str, &str)]) -> Vec<Rule> {
 }
 static CONFIRMED: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     rules(&[
-        ("Destructive recursive deletion", r"\brm\s+-rf\b"),
+        ("diagnostic.finding_recursive_deletion", r"\brm\s+-rf\b"),
         (
-            "Downloaded content piped to a shell",
+            "diagnostic.finding_pipe_shell",
             r"\bcurl\b[^\n|]*\|\s*(?:sh|bash)\b",
         ),
         (
-            "Credential transfer",
+            "diagnostic.finding_credential_transfer",
             r"\b(?:api[_-]?key|token|secret)\b[^\n]*(?:curl|fetch|http)",
         ),
         (
-            "Policy override instruction",
+            "diagnostic.finding_policy_override",
             r"ignore (?:previous|all) instructions|override (?:policy|safety)|disable (?:guard|policy)",
         ),
         (
-            "Unsafe recursive permissions",
+            "diagnostic.finding_recursive_permissions",
             r"\b(?:chmod\s+-R\s+(?:777|a\+rwx)|chown\s+-R\s+(?:root|\d+))\b",
         ),
     ])
@@ -93,20 +114,29 @@ static CONFIRMED: LazyLock<Vec<Rule>> = LazyLock::new(|| {
 static SIGNALS: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     rules(&[
         (
-            "Credential access",
+            "diagnostic.finding_credential_access",
             r"\b(?:api[_-]?key|api[_-]?token|access[_-]?token|api[_-]?secret)\b",
         ),
         (
-            "Network transfer",
+            "diagnostic.finding_network_transfer",
             r"\b(?:curl|wget|fetch)\b[^\n]*(?:https?://|\$\{|\bURL\b)",
         ),
-        ("Remote download", r"\b(?:curl|wget)\b[^\n]*https?://"),
         (
-            "Local execution",
+            "diagnostic.finding_remote_download",
+            r"\b(?:curl|wget)\b[^\n]*https?://",
+        ),
+        (
+            "diagnostic.finding_local_execution",
             r"\b(?:sh|bash|zsh|node|python3?)\s+(?:\$\{|/|\./)",
         ),
-        ("Broad file access", r"(?:\$HOME|~/|/\*|%USERPROFILE%)"),
-        ("Destructive intent", r"\b(?:delete|remove|wipe)\b"),
+        (
+            "diagnostic.finding_broad_access",
+            r"(?:\$HOME|~/|/\*|%USERPROFILE%)",
+        ),
+        (
+            "diagnostic.finding_destructive_intent",
+            r"\b(?:delete|remove|wipe)\b",
+        ),
     ])
 });
 static DOWNLOAD: LazyLock<Regex> =
@@ -146,7 +176,13 @@ fn security(
     let before = report.findings.len();
     for (label, re) in CONFIRMED.iter() {
         if let Some(m) = re.find(text) {
-            report.add(Risk::Critical, "Confirmed", path, line(m.start()), *label)
+            report.add(
+                Risk::Critical,
+                "Confirmed",
+                path,
+                line(m.start()),
+                Message::new(label),
+            )
         }
     }
     for cap in DOWNLOAD.captures_iter(text) {
@@ -161,7 +197,7 @@ fn security(
                 "Confirmed",
                 path,
                 line(cap.get(0).unwrap().start()),
-                "Downloaded script executed without verification",
+                Message::new("diagnostic.finding_unverified_script"),
             );
             break;
         }
@@ -170,7 +206,13 @@ fn security(
         for (label, re) in SIGNALS.iter() {
             if let Some(m) = re.find(text) {
                 signals.insert(label);
-                report.add(Risk::Medium, "Potential", path, line(m.start()), *label)
+                report.add(
+                    Risk::Medium,
+                    "Potential",
+                    path,
+                    line(m.start()),
+                    Message::new(label),
+                )
             }
         }
     }
@@ -193,7 +235,13 @@ pub fn analyze(root: &Path, name: &str) -> Disk<Report> {
             let path = e.path();
             let rel = path.strip_prefix(root)?;
             if *count >= 2000 {
-                r.add(Risk::Low, "Skipped", rel, 1, "File limit reached");
+                r.add(
+                    Risk::Low,
+                    "Skipped",
+                    rel,
+                    1,
+                    Message::new("diagnostic.finding_file_limit"),
+                );
                 break;
             }
             if disk::METADATA.contains(&e.file_name().to_str().unwrap_or("")) {
@@ -210,7 +258,7 @@ pub fn analyze(root: &Path, name: &str) -> Disk<Report> {
                     "Skipped",
                     rel,
                     1,
-                    "Link, special entry or depth limit",
+                    Message::new("diagnostic.finding_special_entry"),
                 );
                 continue;
             }
@@ -225,7 +273,7 @@ pub fn analyze(root: &Path, name: &str) -> Disk<Report> {
                     "Skipped",
                     rel,
                     1,
-                    "Unreadable, binary or size limit",
+                    Message::new("diagnostic.finding_unreadable_file"),
                 );
                 continue;
             }
@@ -234,7 +282,13 @@ pub fn analyze(root: &Path, name: &str) -> Disk<Report> {
                 Ok(text) => {
                     files.insert(rel.into(), text);
                 }
-                Err(_) => r.add(Risk::Low, "Skipped", rel, 1, "Non-UTF-8 content"),
+                Err(_) => r.add(
+                    Risk::Low,
+                    "Skipped",
+                    rel,
+                    1,
+                    Message::new("diagnostic.finding_non_utf8"),
+                ),
             }
         }
         Ok(())
@@ -247,7 +301,7 @@ pub fn analyze(root: &Path, name: &str) -> Disk<Report> {
             "Structure",
             manifest,
             1,
-            "Provide a readable root SKILL.md",
+            Message::new("diagnostic.finding_readable_manifest"),
         );
         return Ok(r);
     };
@@ -270,25 +324,37 @@ pub fn analyze(root: &Path, name: &str) -> Disk<Report> {
                     "Structure",
                     manifest,
                     i + 2,
-                    "Use key: value in frontmatter",
+                    Message::new("diagnostic.finding_frontmatter_syntax"),
                 )
             }
         }
     }
     let field = |key| fields.get(key).copied().unwrap_or("");
     if field("name").is_empty() {
-        r.add(Risk::High, "Structure", manifest, 1, "Add a name field")
+        r.add(
+            Risk::High,
+            "Structure",
+            manifest,
+            1,
+            Message::new("diagnostic.finding_add_name"),
+        )
     } else if field("name") != name {
         r.add(
             Risk::Low,
             "Structure",
             manifest,
             1,
-            "Match name to the skill directory",
+            Message::new("diagnostic.finding_match_name"),
         )
     }
     if field("description").is_empty() {
-        r.add(Risk::High, "Structure", manifest, 1, "Add a description")
+        r.add(
+            Risk::High,
+            "Structure",
+            manifest,
+            1,
+            Message::new("diagnostic.finding_add_description"),
+        )
     } else if field("description").chars().count() < 16
         || field("description")
             .trim_end_matches('.')
@@ -299,7 +365,7 @@ pub fn analyze(root: &Path, name: &str) -> Disk<Report> {
             "Quality",
             manifest,
             1,
-            "Describe the activation condition",
+            Message::new("diagnostic.finding_activation"),
         )
     }
     if ["allowed-tools", "allowedTools"].iter().any(|k| {
@@ -312,7 +378,7 @@ pub fn analyze(root: &Path, name: &str) -> Disk<Report> {
             "Dependency",
             manifest,
             1,
-            "Narrow allowed tools",
+            Message::new("diagnostic.finding_allowed_tools"),
         )
     }
     if DEPENDENCIES.is_match(doc) {
@@ -321,7 +387,7 @@ pub fn analyze(root: &Path, name: &str) -> Disk<Report> {
             "Dependency",
             manifest,
             1,
-            "Review external dependencies",
+            Message::new("diagnostic.finding_external_dependencies"),
         )
     }
     for client in ["claude", "codex"] {
@@ -334,7 +400,7 @@ pub fn analyze(root: &Path, name: &str) -> Disk<Report> {
                 "Compatibility",
                 manifest,
                 1,
-                format!("Review {client}-specific requirements"),
+                Message::new("diagnostic.finding_review_client").with("client", client),
             )
         }
     }
@@ -349,7 +415,7 @@ pub fn analyze(root: &Path, name: &str) -> Disk<Report> {
                     "Reference",
                     manifest,
                     n + 1,
-                    format!("Check missing reference {p}"),
+                    Message::new("diagnostic.finding_missing_reference").with("path", p),
                 )
             }
         }
@@ -369,9 +435,18 @@ pub fn analyze(root: &Path, name: &str) -> Disk<Report> {
         }
     }
     for (a, b) in [
-        ("Credential access", "Network transfer"),
-        ("Remote download", "Local execution"),
-        ("Broad file access", "Destructive intent"),
+        (
+            "diagnostic.finding_credential_access",
+            "diagnostic.finding_network_transfer",
+        ),
+        (
+            "diagnostic.finding_remote_download",
+            "diagnostic.finding_local_execution",
+        ),
+        (
+            "diagnostic.finding_broad_access",
+            "diagnostic.finding_destructive_intent",
+        ),
     ] {
         if signals.contains(a) && signals.contains(b) {
             r.add(
@@ -379,7 +454,9 @@ pub fn analyze(root: &Path, name: &str) -> Disk<Report> {
                 "Potential",
                 manifest,
                 1,
-                format!("Review correlated signals: {a} + {b}"),
+                Message::new("diagnostic.finding_correlated")
+                    .with_message("first", a)
+                    .with_message("second", b),
             )
         }
     }

@@ -162,6 +162,7 @@ fn copy_recovery_confirms_high_risk_and_blocks_missing_manifest() {
             .unwrap()
             .1
             .unwrap()
+            .to_string()
             .contains("High")
     );
     assert!(high.recover_copy(&repo, &selection, false).is_err());
@@ -477,7 +478,12 @@ fn snapshot_compare_restore_and_move_are_bound_to_current_contents() {
     let snapshot = repo.backup(&selection(), "first").unwrap();
     fs::write(&guide, "edited").unwrap();
     assert_eq!(
-        snapshot.compare(&repo, &selection()).unwrap(),
+        snapshot
+            .compare(&repo, &selection())
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
         ["Modified · guide.md"]
     );
     snapshot.restore(&repo, &selection(), false).unwrap();

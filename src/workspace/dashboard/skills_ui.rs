@@ -1,4 +1,5 @@
 use super::{Choice, Dashboard, Picker, Prompt, Purpose, Update, Workspace, editor};
+use crate::i18n::{Locale, Message, Text};
 use crate::skills::{Repository, Result};
 use std::{io::Stdout, path::PathBuf, sync::mpsc::Receiver};
 
@@ -9,6 +10,7 @@ use backups::BackupAction;
 mod installations;
 use diagnostics::Subject;
 use installations::Operation;
+
 pub(super) enum SkillAction {
     Install(Box<Operation>),
     Backup(Box<BackupAction>),
@@ -29,7 +31,7 @@ pub(super) enum SkillAction {
     Cancel,
     Browse(String, PathBuf),
     Edit(String, PathBuf),
-    Info(String),
+    Info(Text),
 }
 
 pub(super) enum Ask {
@@ -46,25 +48,28 @@ pub(super) enum Ask {
     Export(String),
 }
 impl Ask {
-    pub(super) fn label(&self) -> &str {
-        match self {
-            Self::Target(Some(_), _) => "Target path relative to project",
-            Self::Target(None, _) => "Absolute global target path",
-            Self::Rename(_) => "New source name",
-            Self::Snapshot(_) => "Snapshot name",
-            Self::Transfer(_, _) | Self::Promote(_) => "Save as source name",
-            Self::Create => "New skill name",
-            Self::Import => "Local folder or GitHub URL",
-            Self::Archive => "Sponzey archive path",
-            Self::ImportNamed(_) | Self::CandidateName(_) => "Save source as",
-            Self::Export(_) => "Export archive path",
-        }
+    pub(super) fn label(&self, locale: Locale) -> &str {
+        locale.text(match self {
+            Self::Target(Some(_), _) => "tui.skill_ask_project_target",
+            Self::Target(None, _) => "tui.skill_ask_global_target",
+            Self::Rename(_) => "tui.skill_ask_new_source",
+            Self::Snapshot(_) => "tui.skill_ask_snapshot",
+            Self::Transfer(_, _) | Self::Promote(_) => "tui.skill_ask_save_source",
+            Self::Create => "tui.skill_ask_new_skill",
+            Self::Import => "tui.skill_ask_import",
+            Self::Archive => "tui.skill_ask_archive",
+            Self::ImportNamed(_) | Self::CandidateName(_) => "tui.skill_ask_save_as",
+            Self::Export(_) => "tui.skill_ask_export",
+        })
     }
 }
 
 impl Dashboard {
     pub(super) fn skill_input(&mut self, input: Ask, value: String) -> Result<()> {
-        let repo = self.library.clone().ok_or("Select a repository first.")?;
+        let repo = self
+            .library
+            .clone()
+            .ok_or(Message::new("skill_error.choose_repository"))?;
         let result: crate::skills::disk::Disk<()> = (|| {
             match input {
                 Ask::Target(project, client) => {
@@ -75,15 +80,13 @@ impl Dashboard {
                     )?;
                     if !plan.review.is_empty() {
                         self.skill_menu(
-                            format!(
-                                "Register {} · {}",
-                                plan.target.label(),
-                                plan.review.join(", ")
-                            ),
+                            Message::new("tui.skill_review_registration")
+                                .with("target", plan.target.label())
+                                .with("detail", plan.review.join(", ")),
                             vec![
-                                ("Cancel".into(), SkillAction::Cancel),
+                                (Message::new("tui.skill_cancel").into(), SkillAction::Cancel),
                                 (
-                                    "Confirm High risk installations".into(),
+                                    Message::new("tui.skill_confirm_high_risk").into(),
                                     SkillAction::Register(Box::new(plan)),
                                 ),
                             ],
@@ -94,28 +97,31 @@ impl Dashboard {
                 }
                 Ask::Rename(plan) => {
                     let pending = plan.run(&repo, &value)?;
-                    self.notice =
-                        format!("Renamed · {value} · {pending} modified open copies await sync");
+                    self.notice = Message::new("tui.skill_rename_done")
+                        .with("name", &value)
+                        .with("count", pending.to_string())
+                        .into();
                     return Ok(());
                 }
                 Ask::Snapshot(s) => {
                     repo.backup(&s, &value)?;
-                    self.notice = format!("Backed up · {value}");
+                    self.notice = Message::new("tui.skill_backup_done")
+                        .with("name", &value)
+                        .into();
                     return Ok(());
                 }
                 Ask::Promote(b) => b.promote(&repo, &value)?,
                 Ask::Transfer(s, false) => repo.transfer(&s, &value, false)?,
                 Ask::Transfer(s, true) => {
                     self.skill_menu(
-                        format!(
-                            "Move {} from {} to source {value}?",
-                            s.installed,
-                            s.target.label()
-                        ),
+                        Message::new("tui.skill_move_review")
+                            .with("name", &s.installed)
+                            .with("target", s.target.label())
+                            .with("source", &value),
                         vec![
-                            ("Cancel".into(), SkillAction::Cancel),
+                            (Message::new("tui.skill_cancel").into(), SkillAction::Cancel),
                             (
-                                "Move and remove installation".into(),
+                                Message::new("tui.skill_move_remove").into(),
                                 BackupAction::Move(s, value).action(),
                             ),
                         ],
@@ -129,17 +135,17 @@ impl Dashboard {
                         .candidates
                         .iter()
                         .enumerate()
-                        .map(|(id, (name, _))| (name.clone(), SkillAction::Candidate(id)))
+                        .map(|(id, (name, _))| (name.clone().into(), SkillAction::Candidate(id)))
                         .collect();
                     self.import_source = Some(source);
-                    self.skill_menu("Choose skill to import", items);
+                    self.skill_menu(Message::new("tui.skill_import_choose"), items);
                     return Ok(());
                 }
                 Ask::CandidateName(id) => {
                     let source = self
                         .import_source
                         .take()
-                        .ok_or("Choose an import source again.")?;
+                        .ok_or(Message::new("tui.skill_reselect_import"))?;
                     repo.import_folder(&source.candidates[id].1, &value, &source.origin)?;
                 }
                 Ask::Archive => {
@@ -151,10 +157,10 @@ impl Dashboard {
                 Ask::ImportNamed(path) => repo.import_archive(&path, &value)?,
                 Ask::Export(name) => repo.export(&name, std::path::Path::new(&value))?,
             }
-            self.notice = format!("Saved · {value}");
+            self.notice = Message::new("tui.skill_saved").with("name", &value).into();
             Ok(())
         })();
-        result.map_err(|e| e.to_string())
+        result.map_err(Text::from)
     }
 
     fn skill_prompt(&mut self, input: Ask, value: String) {
@@ -164,8 +170,9 @@ impl Dashboard {
         });
     }
 
-    fn skill_menu(&mut self, title: impl Into<String>, actions: Vec<(String, SkillAction)>) {
+    fn skill_menu(&mut self, title: impl Into<Text>, actions: Vec<(Text, SkillAction)>) {
         self.picker = Some(Picker {
+            pending_requests: false,
             title: title.into(),
             items: actions
                 .into_iter()
@@ -190,22 +197,36 @@ impl Dashboard {
         }
         use SkillAction::*;
         let repo = self.library.as_ref().expect("loaded repository");
-        let title = format!("Skill library · {}", repo.root.display());
+        let title = Message::new("tui.skill_library").with("path", repo.root.display().to_string());
         let mut actions = vec![
-            ("Source skills".into(), Sources),
-            ("Global installations".into(), Global),
-            ("Project installations".into(), Project),
-            ("Diagnostics".into(), Diagnostics),
-            ("Choose main repository".into(), Configure),
-            ("Backups".into(), BackupAction::List.action()),
+            (Message::new("tui.skill_source_skills").into(), Sources),
+            (
+                Message::new("tui.skill_global_installations").into(),
+                Global,
+            ),
+            (
+                Message::new("tui.skill_project_installations").into(),
+                Project,
+            ),
+            (Message::new("tui.skill_diagnostics").into(), Diagnostics),
+            (
+                Message::new("tui.skill_choose_repository").into(),
+                Configure,
+            ),
+            (
+                Message::new("tui.skill_backups").into(),
+                BackupAction::List.action(),
+            ),
         ];
         match repo.inventory() {
-            Ok(inventory) => actions.extend(
-                inventory
-                    .sources
-                    .into_iter()
-                    .map(|name| (format!("Source · {name}"), Source(name))),
-            ),
+            Ok(inventory) => actions.extend(inventory.sources.into_iter().map(|name| {
+                (
+                    Message::new("tui.skill_source_named")
+                        .with("name", &name)
+                        .into(),
+                    Source(name),
+                )
+            })),
             Err(error) => self.notice = error,
         }
         self.skill_menu(title, actions);
@@ -219,7 +240,10 @@ impl Dashboard {
         out: &mut Stdout,
         action: SkillAction,
     ) -> Result<()> {
-        let repo = self.library.clone().ok_or("Choose a repository first.")?;
+        let repo = self
+            .library
+            .clone()
+            .ok_or(Message::new("skill_error.choose_repository"))?;
         use SkillAction::*;
         match action {
             Sources => {
@@ -227,49 +251,71 @@ impl Dashboard {
                     .inventory()?
                     .sources
                     .into_iter()
-                    .map(|s| (s.clone(), Source(s)))
+                    .map(|s| (s.clone().into(), Source(s)))
                     .collect();
                 items.extend([
-                    ("Create skill".into(), Ask(self::Ask::Create)),
-                    ("Import folder or GitHub".into(), Ask(self::Ask::Import)),
-                    ("Import archive".into(), Ask(self::Ask::Archive)),
+                    (
+                        Message::new("tui.skill_create").into(),
+                        Ask(self::Ask::Create),
+                    ),
+                    (
+                        Message::new("tui.skill_import_folder").into(),
+                        Ask(self::Ask::Import),
+                    ),
+                    (
+                        Message::new("tui.skill_import_archive").into(),
+                        Ask(self::Ask::Archive),
+                    ),
                 ]);
-                self.skill_menu(format!("Source skills · {}", repo.root.display()), items);
+                self.skill_menu(
+                    Message::new("tui.skill_source_path")
+                        .with("path", repo.root.display().to_string()),
+                    items,
+                );
             }
             Register(plan) => {
-                plan.commit(&repo, true).map_err(|e| e.to_string())?;
-                self.notice = "Registered target".into()
+                plan.commit(&repo, true).map_err(Text::from_error)?;
+                self.notice = Message::new("tui.skill_target_registered").into()
             }
             Rename(name) => {
-                let mut targets = repo.targets(None).map_err(|e| e.to_string())?;
+                let mut targets = repo.targets(None).map_err(Text::from_error)?;
                 for &id in &self.opened {
                     targets.extend(
                         repo.targets(Some(&w.folders[id]))
-                            .map_err(|e| e.to_string())?,
+                            .map_err(Text::from_error)?,
                     )
                 }
                 let rename = crate::skills::rename::Rename::observe(&repo, &name, &targets)
-                    .map_err(|e| e.to_string())?;
+                    .map_err(Text::from_error)?;
                 self.skill_prompt(self::Ask::Rename(Box::new(rename)), String::new());
             }
             Source(name) => {
                 self.skill_menu(
-                    format!("Source · {name}"),
+                    Message::new("tui.skill_source_named").with("name", &name),
                     vec![
-                        ("Open files".into(), Browse(name.clone(), PathBuf::new())),
                         (
-                            "Export archive".into(),
+                            Message::new("tui.skill_open_files").into(),
+                            Browse(name.clone(), PathBuf::new()),
+                        ),
+                        (
+                            Message::new("tui.skill_export_archive").into(),
                             Ask(self::Ask::Export(name.clone())),
                         ),
                         (
-                            "Delete source".into(),
+                            Message::new("tui.skill_delete_source").into(),
                             Delete(
                                 name.clone(),
-                                repo.deletion_stamp(&name).map_err(|e| e.to_string())?,
+                                repo.deletion_stamp(&name).map_err(Text::from_error)?,
                             ),
                         ),
-                        ("Rename source".into(), Rename(name.clone())),
-                        ("Analyze source".into(), Analyze(Subject::Source(name))),
+                        (
+                            Message::new("tui.skill_rename_source").into(),
+                            Rename(name.clone()),
+                        ),
+                        (
+                            Message::new("tui.skill_analyze_source").into(),
+                            Analyze(Subject::Source(name)),
+                        ),
                     ],
                 );
             }
@@ -278,7 +324,7 @@ impl Dashboard {
                 let source = self
                     .import_source
                     .as_ref()
-                    .ok_or("Choose the source again.")?;
+                    .ok_or(Message::new("tui.skill_reselect_source"))?;
                 let name = source.candidates[id]
                     .1
                     .file_name()
@@ -289,11 +335,11 @@ impl Dashboard {
             }
             Delete(name, stamp) => {
                 self.skill_menu(
-                    format!("Delete source {name} and its global enrollment? Existing installations stay on disk."),
+                    Message::new("tui.skill_delete_source_review").with("name", &name),
                     vec![
-                        ("Cancel".into(), Cancel),
+                        (Message::new("tui.skill_cancel").into(), Cancel),
                         (
-                            "Delete source".into(),
+                            Message::new("tui.skill_delete_source").into(),
                             SkillAction::ConfirmDelete(name, stamp),
                         ),
                     ],
@@ -301,36 +347,38 @@ impl Dashboard {
             }
             ConfirmDelete(name, stamp) => {
                 repo.delete_source(&name, &stamp)
-                    .map_err(|e| e.to_string())?;
-                self.notice = format!("Deleted source · {name}");
+                    .map_err(Text::from_error)?;
+                self.notice = Message::new("tui.skill_deleted").with("name", &name).into();
             }
-            Cancel => self.notice = "Cancelled.".into(),
+            Cancel => self.notice = Message::new("tui.skill_cancelled").into(),
             Browse(name, relative) => {
                 let root = repo.source(&name)?;
                 let mut items = Vec::new();
                 if let Some(parent) = relative.parent() {
                     items.push(("../".into(), Browse(name.clone(), parent.into())));
                 }
-                for entry in editor::files(&root, &relative).map_err(|e| e.to_string())? {
+                for entry in editor::files(&root, &relative).map_err(Text::from_error)? {
                     let label = entry.file_name().unwrap().to_string_lossy().to_string();
                     if root.join(&entry).is_dir() {
-                        items.push((format!("{label}/"), Browse(name.clone(), entry)));
+                        items.push((format!("{label}/").into(), Browse(name.clone(), entry)));
                     } else {
-                        items.push((label, Edit(name.clone(), entry)));
+                        items.push((label.into(), Edit(name.clone(), entry)));
                     }
                 }
                 self.skill_menu(
-                    format!("Skill files · {name}/{}", relative.display()),
+                    Message::new("tui.skill_files")
+                        .with("name", &name)
+                        .with("path", relative.display().to_string()),
                     items,
                 );
             }
             Edit(name, path) => {
                 if w.editor.is_some() {
-                    return Err("Resume and close the current file first.".into());
+                    return Err(Message::new("tui.resume_before_open").into());
                 }
                 w.editor = Some(
                     editor::Editor::open(None, &repo.source(&name)?, &path, None)
-                        .map_err(|e| e.to_string())?,
+                        .map_err(Text::from_error)?,
                 );
                 self.edit(w, inbox, out, None)?;
             }
@@ -341,36 +389,36 @@ impl Dashboard {
                 })
             }
             Diagnostics => {
-                self.diagnostic_list(&repo, w).map_err(|e| e.to_string())?;
+                self.diagnostic_list(&repo, w).map_err(Text::from_error)?;
             }
             Analyze(subject) => self
                 .diagnostic_report(&repo, subject)
-                .map_err(|e| e.to_string())?,
+                .map_err(Text::from_error)?,
             Finding(subject, path, line) => {
                 if w.editor.is_some() {
-                    return Err("Resume and close the current file first.".into());
+                    return Err(Message::new("tui.resume_before_open").into());
                 }
-                let root = subject.root(&repo).map_err(|e| e.to_string())?;
+                let root = subject.root(&repo).map_err(Text::from_error)?;
                 let mut file =
-                    editor::Editor::open(None, &root, &path, None).map_err(|e| e.to_string())?;
+                    editor::Editor::open(None, &root, &path, None).map_err(Text::from_error)?;
                 file.go_to_line(line);
                 w.editor = Some(file);
                 self.edit(w, inbox, out, None)?;
             }
-            Info(text) => self.notice = text,
+            Info(text) => self.notice = text.into(),
             Global | Project => {
                 let project = if matches!(action, Project) {
-                    Some(w.folders[w.folder.ok_or("Open and select a workspace first.")?].clone())
+                    Some(w.folders[w.folder.ok_or(Message::new("tui.open_first"))?].clone())
                 } else {
                     None
                 };
                 self.installation(&repo, Operation::Targets(project))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(Text::from_error)?;
             }
             Backup(action) => self
                 .backup_action(&repo, w, *action)
-                .map_err(|e| e.to_string())?,
-            Install(op) => self.installation(&repo, *op).map_err(|e| e.to_string())?,
+                .map_err(Text::from_error)?,
+            Install(op) => self.installation(&repo, *op).map_err(Text::from_error)?,
         }
         Ok(())
     }

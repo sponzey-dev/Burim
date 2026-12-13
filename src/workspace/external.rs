@@ -1,4 +1,5 @@
 use super::{Update, display_text};
+use crate::i18n::Locale;
 use crate::watch::{self, Observation, Process, ProcessId, ScanStatus, Snapshot};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
@@ -51,31 +52,35 @@ impl External {
         folder: usize,
         opened: &[usize],
         folders: &[PathBuf],
+        locale: Locale,
     ) -> Vec<String> {
         let mut rows = Vec::new();
         if let ScanStatus::Unavailable(error) = &self.0.status {
-            rows.push(format!("Scan unavailable · {error}"));
+            rows.push(locale.format("tui.scan_unavailable", &[("error", error)]));
         }
         for (snapshot, state) in [
             (
                 &self.0.running,
                 if matches!(self.0.status, ScanStatus::Unavailable(_)) {
-                    "last seen"
+                    "external.state_last_seen"
                 } else {
-                    "running"
+                    "external.state_running"
                 },
             ),
-            (&self.0.ended, "ended"),
+            (&self.0.ended, "external.state_ended"),
         ] {
             for (id, process) in snapshot {
                 let owner =
                     watch::folder_for(process, opened.iter().map(|&i| (i, folders[i].as_path())));
                 if owner == Some(folder) {
-                    rows.push(format!(
-                        "{} · {state} · pid={} {}",
-                        id.agent.label(),
-                        id.pid,
-                        process.terminal
+                    rows.push(locale.format(
+                        "tui.external_process",
+                        &[
+                            ("agent", id.agent.label()),
+                            ("state", locale.text(state)),
+                            ("pid", &id.pid.to_string()),
+                            ("tty", &process.terminal),
+                        ],
                     ));
                 }
             }

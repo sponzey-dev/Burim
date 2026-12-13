@@ -5,6 +5,7 @@ use super::{
     sources::now,
     targets::{APPLIED, ENROLL, Selection, Target, marker_write},
 };
+use crate::i18n::Message;
 use serde_json::json;
 use std::{
     fs,
@@ -32,9 +33,14 @@ pub struct RenameImpact {
 
 pub fn require_vacant(path: &Path) -> Disk<()> {
     match path.symlink_metadata() {
-        Ok(_) => Err(format!("Name already exists at {}", path.display()).into()),
+        Ok(_) => Err(Message::new("skill_error.existing_name")
+            .with("path", path.display().to_string())
+            .into()),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(format!("Cannot check {}: {err}", path.display()).into()),
+        Err(err) => Err(Message::new("skill_error.check_path")
+            .with("path", path.display().to_string())
+            .with("detail", err.to_string())
+            .into()),
     }
 }
 
@@ -49,7 +55,12 @@ impl Rename {
                 }
                 Ok(_) => {}
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => return Err(format!("Cannot check {}: {err}", p.display()).into()),
+                Err(err) => {
+                    return Err(Message::new("skill_error.check_path")
+                        .with("path", p.display().to_string())
+                        .with("detail", err.to_string())
+                        .into());
+                }
             }
         }
         Ok(Self {
@@ -64,10 +75,10 @@ impl Rename {
         if repo.source_stamp(&self.name)? != self.source_stamp
             || disk::stamp(&repo.child(Path::new(".sponzey/index.json"))?)? != self.index_stamp
         {
-            return Err("Source or index changed since selection. Refresh and review.".into());
+            return Err(Message::new("skill_error.rename_source_changed").into());
         }
         if disk::stamp(&repo.child(Path::new(ENROLL))?)? != self.enrollment_stamp {
-            return Err("Installation records changed since selection. Refresh and review.".into());
+            return Err(Message::new("skill_error.rename_records_changed").into());
         }
         for s in &self.placements {
             s.check(repo)?
@@ -127,7 +138,7 @@ impl Rename {
         disk::copy_tree(&old, &staged)?;
         let manifest = staged.join("SKILL.md");
         if !manifest.symlink_metadata()?.is_file() {
-            return Err("Expected a regular manifest".into());
+            return Err(Message::new("skill_error.regular_manifest").into());
         }
         let text = fs::read_to_string(&manifest)?;
         let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
@@ -137,7 +148,7 @@ impl Rename {
                 .iter()
                 .skip(1)
                 .position(|l| l == "---")
-                .ok_or("Close manifest frontmatter before renaming")?
+                .ok_or(Message::new("skill_error.rename_frontmatter"))?
                 + 1;
             if let Some(line) = lines[1..end].iter_mut().find(|l| l.starts_with("name:")) {
                 *line = format!("name: {new}")
@@ -154,7 +165,7 @@ impl Rename {
                 .iter()
                 .any(|s| s["sourceName"] == new || s["sourceId"] == new && s["sourceId"] != id)
             {
-                return Err("Source identity already registered".into());
+                return Err(Message::new("skill_error.source_id_registered").into());
             }
             let i = match entries.iter().position(|s| s["sourceId"] == id) {
                 Some(i) => i,
@@ -169,7 +180,7 @@ impl Rename {
             }
             let prior = e["previousSourcePaths"]
                 .as_array_mut()
-                .ok_or("Invalid source history")?;
+                .ok_or(Message::new("skill_error.invalid_source_history"))?;
             if !prior.contains(&json!(old)) {
                 prior.push(json!(old))
             }

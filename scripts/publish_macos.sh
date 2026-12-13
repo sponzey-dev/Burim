@@ -59,11 +59,15 @@ $marker
 
 Burim brings folder tabs, a terminal, text editing, Codex questions and approvals, skill management, and local plugins into one window.
 
+The macOS app and terminal dashboard share an English or Korean language setting. Change the language from the Burim menu while workspaces and sessions are open. This version also includes the new Burim app icon.
+
 Download **$asset** and **SHA256SUMS**. This release is for Apple Silicon and uses an ad hoc signature without Apple notarization. Review the first-launch steps in the [English README](https://github.com/$repo/blob/$tag/README.md).
 
 ## 한국어
 
 폴더별 탭과 내장 터미널, 파일 편집, Codex 질문·승인, 스킬 관리와 로컬 플러그인을 한 창에서 사용합니다.
+
+macOS 앱과 터미널 대시보드가 영어·한국어 설정을 공유합니다. 작업 공간과 세션을 연 상태에서 Burim 메뉴로 언어를 바꿀 수 있습니다. 새 Burim 앱 아이콘도 적용했습니다.
 
 Apple Silicon Mac에서 **$asset**과 **SHA256SUMS**를 내려받으세요. Apple 공증이 없는 배포본입니다. 첫 실행 절차는 [한국어 README](https://github.com/$repo/blob/$tag/README.ko.md)에서 확인하세요.
 NOTES

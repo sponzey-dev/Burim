@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { confirmDocument, saveWithConflict } from "./file-dialogs.js";
-import { decorateButton, describeButton } from "./controls.js";
+import { bindMessage, t, translateTree } from "./i18n.js";
+import { decorateButton } from "./controls.js";
 
 export function createEditor(workspace, report) {
   const panel = document.createElement("section");
@@ -9,16 +10,16 @@ export function createEditor(workspace, report) {
   panel.innerHTML = `
     <div class="editor-toolbar">
       <button type="button" data-action="browse">Open file…</button>
-      <button type="button" data-action="save" disabled>Save</button>
+      <button type="button" data-action="save" disabled data-i18n="ui.save">Save</button>
       <button type="button" data-action="close" disabled>Close file</button>
       <span class="editor-path"></span>
       <span class="editor-state" role="status"></span>
     </div>
-    <section class="editor-browser" aria-label="Workspace files" hidden>
-      <div class="editor-toolbar"><span class="editor-directory"></span><button type="button" data-action="hide">Cancel</button></div>
+    <section class="editor-browser" aria-label="Workspace files" data-i18n-aria="editor.workspace_files" hidden>
+      <div class="editor-toolbar"><span class="editor-directory"></span><button type="button" data-action="hide" data-i18n="ui.cancel">Cancel</button></div>
       <ul></ul>
     </section>
-    <textarea aria-label="File content" spellcheck="false" hidden></textarea>
+    <textarea aria-label="File content" data-i18n-aria="ui.file_contents" spellcheck="false" hidden></textarea>
   `;
   const input = panel.querySelector("textarea");
   const browser = panel.querySelector(".editor-browser");
@@ -26,8 +27,10 @@ export function createEditor(workspace, report) {
   const saveButton = panel.querySelector('[data-action="save"]');
   const closeButton = panel.querySelector('[data-action="close"]');
   const browseButton = panel.querySelector('[data-action="browse"]');
-  decorateButton(browseButton, "folder", "Open file");
-  decorateButton(closeButton, "close", "Close file");
+  decorateButton(browseButton, "folder", t("editor.open"));
+  browseButton.dataset.i18nIcon = "editor.open";
+  decorateButton(closeButton, "close", t("editor.close"));
+  translateTree(panel);
   let opened;
   let busy = false;
   const dirty = () => Boolean(opened && opened.text !== input.value);
@@ -38,10 +41,12 @@ export function createEditor(workspace, report) {
     saveButton.disabled = busy || !dirty();
     closeButton.disabled = busy || !opened;
     closeButton.hidden = saveButton.hidden = !opened;
-    describeButton(closeButton, opened ? `Close file · ${opened.path}` : "Close file");
+    const labelKey = opened ? "editor.close_path" : "editor.close";
+    bindMessage(closeButton, labelKey, { path: opened?.path }, "aria-label");
+    bindMessage(closeButton, labelKey, { path: opened?.path }, "title");
     browseButton.disabled = busy;
     panel.querySelector(".editor-path").textContent = opened?.path ?? "";
-    panel.querySelector(".editor-state").textContent = opened ? (dirty() ? "Modified" : "Saved") : "";
+    bindMessage(panel.querySelector(".editor-state"), opened ? (dirty() ? "editor.modified" : "editor.saved") : null);
   }
   function focus() {
     if (!panel.hidden && !workspace.panel.hidden && !input.hidden) input.focus();
@@ -87,7 +92,7 @@ export function createEditor(workspace, report) {
         opened = await invoke("editor_open", { id: workspace.id, path });
       } catch (error) {
         browser.hidden = true;
-        throw new Error(`Cannot open ${path}. ${error}`);
+        throw { key: "editor.open_failed", args: { path, detail: error } };
       }
       input.value = opened.text;
       input.setSelectionRange(0, 0);
@@ -100,23 +105,26 @@ export function createEditor(workspace, report) {
     return perform(async () => {
       const entries = await invoke("editor_list", { id: workspace.id, path });
       fileList.replaceChildren();
-      const add = (label, action) => {
+      const add = (label, action, key) => {
         const row = document.createElement("li");
         const button = document.createElement("button");
         button.type = "button";
-        button.textContent = label;
+        if (key) bindMessage(button, key);
+        else button.textContent = label;
         button.addEventListener("click", action);
         row.append(button);
         fileList.append(row);
       };
-      if (path) add("Parent folder", () => browse(path.split("/").slice(0, -1).join("/")));
+      if (path) add("", () => browse(path.split("/").slice(0, -1).join("/")), "editor.parent_folder");
       for (const entry of entries) {
         const name = entry.path.split("/").at(-1);
         add(entry.directory ? `${name}/` : name, () => (
           entry.directory ? browse(entry.path) : openFile(entry.path)
         ));
       }
-      panel.querySelector(".editor-directory").textContent = path || "Workspace files";
+      const directory = panel.querySelector(".editor-directory");
+      bindMessage(directory, path ? null : "editor.workspace_files");
+      if (path) directory.textContent = path;
       browser.hidden = false;
       (fileList.querySelector("button") ?? browser.querySelector("button")).focus();
     });

@@ -1,4 +1,5 @@
 use super::{Result, disk};
+use crate::i18n::Message;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fs;
 use std::io::{self, Write};
@@ -91,7 +92,9 @@ impl Profile {
         update: impl FnOnce(&mut Vec<PathBuf>) -> bool,
     ) -> disk::Disk<Vec<PathBuf>> {
         let path = self.recent_file(home);
-        let directory = path.parent().ok_or("Missing settings directory")?;
+        let directory = path
+            .parent()
+            .ok_or(Message::new("skill_error.missing_settings_directory"))?;
         fs::create_dir_all(directory)?;
         // Merge with the list last committed by any other window of this profile.
         let lock = fs::File::open(directory)?;
@@ -106,11 +109,17 @@ impl Profile {
 
 fn read_setting<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|e| format!("Invalid setting {}: {e}", path.display())),
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|error| {
+            Message::new("skill_error.invalid_setting")
+                .with("path", path.display().to_string())
+                .with("detail", error.to_string())
+                .into()
+        }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("Cannot read {}: {e}", path.display())),
+        Err(error) => Err(Message::new("skill_error.read_setting")
+            .with("path", path.display().to_string())
+            .with("detail", error.to_string())
+            .into()),
     }
 }
 
@@ -123,14 +132,16 @@ fn stage_setting(directory: &Path, value: &impl Serialize) -> disk::Disk<NamedTe
 }
 
 fn write_setting(path: &Path, value: &impl Serialize) -> disk::Disk<()> {
-    let directory = path.parent().ok_or("Missing settings directory")?;
+    let directory = path
+        .parent()
+        .ok_or(Message::new("skill_error.missing_settings_directory"))?;
     fs::create_dir_all(directory)?;
     let before = disk::stamp(path)?;
     let next = stage_setting(directory, value)?;
     let lock = fs::File::open(directory)?;
     lock.lock()?;
     if before != disk::stamp(path)? {
-        return Err("Setting changed in another window. Try again.".into());
+        return Err(Message::new("skill_error.changed_setting").into());
     }
     next.persist(path)?;
     Ok(())

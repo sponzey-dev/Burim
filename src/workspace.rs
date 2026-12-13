@@ -3,7 +3,8 @@ mod editor;
 #[cfg(target_os = "macos")]
 mod external;
 
-use crate::session::{self, Event, Mode, Output, PendingRequest};
+use crate::i18n::{Locale, Message, Text};
+use crate::session::{self, Event, Mode, Output, PendingRequest, SessionStatus};
 use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ enum Update {
     Line(io::Result<String>, Sender<()>),
     InputClosed,
     Session(usize, Output),
-    Finished(usize, Result<(), String>),
+    Finished(usize, Result<(), Text>),
     #[cfg(target_os = "macos")]
     External(Result<crate::watch::Snapshot, String>),
 }
@@ -26,9 +27,35 @@ struct Session {
     input: Sender<Event>,
     worker: Option<JoinHandle<()>>,
     retired: bool,
-    transcript: Vec<String>,
+    transcript: Vec<TranscriptLine>,
     partial: String,
-    status: String,
+    status: SessionStatus,
+}
+
+enum TranscriptLine {
+    Text(String),
+    Notice(Message),
+    Input(String),
+    Status(SessionStatus),
+}
+
+impl TranscriptLine {
+    fn render(&self, locale: Locale) -> String {
+        match self {
+            Self::Text(line) => line.clone(),
+            Self::Notice(message) => message
+                .render(locale)
+                .split('\n')
+                .map(display_text)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Self::Input(input) => locale.format("tui.raw_input", &[("input", input)]),
+            Self::Status(status) => locale.format(
+                "tui.status",
+                &[("status", &display_text(&status.render(locale)))],
+            ),
+        }
+    }
 }
 
 struct Alert {
@@ -224,7 +251,7 @@ impl Workspace {
     }
 
     fn open(&mut self, path: &Path) -> Result<(), String> {
-        let path = crate::project_directory(path)?;
+        let path = crate::project_directory(path).map_err(|error| error.to_string())?;
         let id = self.register_folder(path);
         self.select_folder(id);
         Ok(())
@@ -293,7 +320,7 @@ impl Workspace {
             session.status
         );
         for line in &session.transcript {
-            println!("[#{}] {line}", id + 1);
+            println!("[#{}] {}", id + 1, line.render(Locale::En));
         }
     }
 
@@ -324,7 +351,7 @@ impl Workspace {
             retired: false,
             transcript: Vec::new(),
             partial: String::new(),
-            status: "Starting".into(),
+            status: SessionStatus::Starting,
         });
         self.select_session(id);
     }
@@ -429,7 +456,7 @@ impl Workspace {
         if self.alerts[id].pending {
             self.select_session(session_id);
             self.print_alert(id);
-            for line in self.alerts[id].request.details.lines() {
+            for line in self.alerts[id].request.command_line_details().lines() {
                 println!("{}", display_text(line));
             }
         } else {
@@ -482,18 +509,47 @@ impl Workspace {
         let session = &mut self.sessions[id];
         let (text, error) = match output {
             Output::Text(text) => (text, false),
-            Output::Error(text) => (text, true),
+            Output::Error(Text::Plain(text)) => (text, true),
+            Output::Notice(message) => {
+                self.record_notice(id, message, false);
+                return;
+            }
+            Output::Error(Text::Localized(message)) => {
+                self.record_notice(id, message, true);
+                return;
+            }
+            Output::Request(request) if self.dashboard => {
+                for line in request.details {
+                    let output = match line {
+                        Text::Plain(line) => Output::Text(format!("{line}\n")),
+                        Text::Localized(message) => Output::Notice(message),
+                    };
+                    self.receive(id, output);
+                }
+                return;
+            }
+            Output::Request(request) => (request.command_line_details(), false),
             Output::Pending(requests) => {
                 self.pending(id, requests);
                 return;
             }
             Output::Status(status) => {
-                let status = display_text(&status);
-                if status != "input required" {
+                if status != SessionStatus::InputRequired {
                     session.status = status.clone();
                 }
-                let separator = if session.partial.is_empty() { "" } else { "\n" };
-                (format!("{separator}Status: {status}\n"), false)
+                if !session.partial.is_empty() {
+                    let partial = std::mem::take(&mut session.partial);
+                    if !self.dashboard && !self.editing && self.selected == Some(id) {
+                        println!("[#{}] {partial}", id + 1);
+                    }
+                    session.transcript.push(TranscriptLine::Text(partial));
+                }
+                let line = TranscriptLine::Status(status);
+                if !self.dashboard && !self.editing && self.selected == Some(id) {
+                    println!("[#{}] {}", id + 1, line.render(Locale::En));
+                }
+                session.transcript.push(line);
+                return;
             }
         };
         for part in text.split_inclusive('\n') {
@@ -503,14 +559,31 @@ impl Workspace {
                 if !self.dashboard && !self.editing && (self.selected == Some(id) || error) {
                     println!("[#{}] {line}", id + 1);
                 }
-                session.transcript.push(line);
+                session.transcript.push(TranscriptLine::Text(line));
             } else {
                 session.partial.push_str(&display_text(part));
             }
         }
     }
 
-    fn finish(&mut self, id: usize, result: Result<(), String>) {
+    fn record_notice(&mut self, id: usize, message: Message, error: bool) {
+        let session = &mut self.sessions[id];
+        let echo = !self.dashboard && !self.editing && (self.selected == Some(id) || error);
+        if !session.partial.is_empty() {
+            let partial = std::mem::take(&mut session.partial);
+            if echo {
+                println!("[#{}] {partial}", id + 1);
+            }
+            session.transcript.push(TranscriptLine::Text(partial));
+        }
+        let line = TranscriptLine::Notice(message);
+        if echo {
+            println!("[#{}] {}", id + 1, line.render(Locale::En));
+        }
+        session.transcript.push(line);
+    }
+
+    fn finish(&mut self, id: usize, result: Result<(), Text>) {
         self.pending(id, Vec::new());
         let session = &mut self.sessions[id];
         if let Some(worker) = session.worker.take() {
@@ -521,11 +594,11 @@ impl Workspace {
             if !self.dashboard && !self.editing && self.selected == Some(id) {
                 println!("[#{}] {line}", id + 1);
             }
-            session.transcript.push(line);
+            session.transcript.push(TranscriptLine::Text(line));
         }
         session.status = match result {
-            Ok(()) => "Ended".into(),
-            Err(error) => format!("Failed · {}", display_text(&error)),
+            Ok(()) => SessionStatus::Ended,
+            Err(error) => SessionStatus::Failed(error),
         };
         if !self.dashboard && !self.editing {
             println!("[#{}] {}", id + 1, session.status);

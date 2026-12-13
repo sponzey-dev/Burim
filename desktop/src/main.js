@@ -4,7 +4,6 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
-import "./style.css";
 import { createCodexPanel } from "./codex.js";
 import { createEditor } from "./editor.js";
 import { confirmDocument } from "./file-dialogs.js";
@@ -14,16 +13,35 @@ import { findGithubSkill } from "./github-skill.js";
 import { createSkillDiagnostics } from "./skill-diagnostics.js";
 import { createSkillsPanel } from "./skills.js";
 import { attachTerminalIme } from "./terminal-ime.js";
+import { bindMessage, bindText, renderMessage, setLocale, t } from "./i18n.js";
 import {
   addActionGroup, closeActionMenu, createActionMenu, decorateButton, describeButton, installIconHints,
 } from "./controls.js";
 
 const element = (id) => document.getElementById(id);
-decorateButton(element("open"), "add", "Open folder", "⌘O");
-decorateButton(element("open-empty"), "folder", "Open folder", "⌘O");
-decorateButton(element("close"), "close", "Close workspace");
-decorateButton(element("recent-toggle"), "recent", "Recent folders");
-decorateButton(element("recent-cancel"), "close", "Close recent folders");
+let receivedLanguageChange = false;
+await listen("language-changed", ({ payload }) => {
+  receivedLanguageChange = true;
+  setLocale(payload.locale);
+}).catch(report);
+await invoke("current_language").then(({ locale }) => {
+  if (!receivedLanguageChange) setLocale(locale);
+}).catch(report);
+updateTerminalStrings();
+listen("language-save-failed", ({ payload }) => report(payload)).catch(report);
+for (const [id, icon, key, shortcut] of [
+  ["open", "add", "ui.open_folder", "⌘O"],
+  ["open-empty", "folder", "ui.open_folder", "⌘O"],
+  ["close", "close", "ui.close_workspace"],
+  ["recent-toggle", "recent", "ui.recent_folders"],
+  ["recent-cancel", "close", "ui.close_recent"],
+]) {
+  const button = element(id);
+  delete button.dataset.i18n;
+  button.dataset.i18nIcon = key;
+  if (shortcut) button.dataset.i18nShortcut = shortcut;
+  decorateButton(button, icon, t(key), shortcut);
+}
 for (const [id, icon] of [
   ["terminal-view", "terminal"], ["codex-view", "codex"], ["editor-view", "editor"],
   ["skills-view", "skills"], ["global-skills-view", "skills"], ["plugins-toggle", "plugins"],
@@ -44,12 +62,26 @@ const globalSkills = createSkillsPanel(
   { id: null }, chooseSkillsRepository, switchSkillsProfile,
   {
     createSkill, importLocalSkill, importSkillArchive, importGithubSkill, exportSkillArchive, diagnostics,
-    chooseTargetDirectory: () => open({ directory: true, title: "Choose a global skill installation folder" }),
+    chooseTargetDirectory: () => open({ directory: true, title: t("ui.global_skill_target") }),
   },
 );
 globalSkills.panel.hidden = false;
 globalSkillsView.append(globalSkills.panel);
 const workspaces = new Map();
+document.addEventListener("burim-language-changed", () => {
+  updateTerminalStrings();
+  for (const workspace of workspaces.values()) {
+    workspace.codex.refreshLanguage();
+    renderExternalActivity(workspace.external, workspace.external.scan, workspace.external.folder);
+  }
+  renderRequests();
+  if (selected) describeButton(element("close"), t("ui.close_workspace_named", { path: selected.path }));
+});
+
+function updateTerminalStrings() {
+  Terminal.strings.promptLabel = t("terminal.input");
+  Terminal.strings.tooMuchOutput = t("terminal.too_much_output");
+}
 const pluginsToggle = element("plugins-toggle");
 const pluginsView = element("plugins");
 let pluginActivity;
@@ -75,7 +107,7 @@ const recentFolders = createRecentFolders(
 function report(error) {
   const alert = element("error");
   alert.hidden = !error;
-  alert.textContent = error ? String(error) : "";
+  bindText(alert, error ? () => renderMessage(error) : "");
 }
 
 async function refreshExternalActivity() {
@@ -106,9 +138,9 @@ function resize(workspace) {
   workspace.fit.fit();
 }
 
-function setStatus(workspace, text) {
-  workspace.status.hidden = !text || workspace.view !== "terminal";
-  workspace.status.firstElementChild.textContent = text;
+function setStatus(workspace, key, values) {
+  workspace.status.hidden = !key || workspace.view !== "terminal";
+  bindMessage(workspace.status.firstElementChild, key, values);
 }
 
 function select(workspace) {
@@ -136,7 +168,7 @@ function select(workspace) {
     const path = element("path");
     path.textContent = workspace.path;
     path.title = workspace.path;
-    describeButton(element("close"), `Close workspace · ${workspace.path}`);
+    describeButton(element("close"), t("ui.close_workspace_named", { path: workspace.path }));
     showView(workspace, workspace.view);
   } else {
     element("open-empty").focus();
@@ -230,7 +262,7 @@ function renderRequests() {
     const pending = workspace.codex.requests();
     const session = workspace.codex.session();
     workspace.badge.hidden = pending.length === 0;
-    workspace.badge.textContent = pending.length ? `${pending.length} waiting` : "";
+    workspace.badge.textContent = pending.length ? t("ui.waiting", { count: pending.length }) : "";
     workspace.tabBadge.hidden = !pending.length;
     workspace.tabBadge.textContent = String(pending.length);
     for (const entry of pending) {
@@ -239,7 +271,7 @@ function renderRequests() {
       existing.delete(key);
       const titled = pluginActivity?.titles.find(({ workspace: id, session: run, request }) =>
         id === workspace.id && run === session && request === entry.key);
-      const title = titled?.title ?? (entry.kind === "question" ? "Question" : "Approval");
+      const title = (titled?.prefix ?? "") + t(entry.kind === "question" ? "ui.question" : "ui.approval");
       const context = workspace.sidebarPath.hidden ? workspace.name
         : `${workspace.sidebarPath.textContent}/${workspace.name}`;
       if (!item) {
@@ -268,7 +300,7 @@ function renderRequests() {
   for (const item of existing.values()) item.remove();
   if (focused?.isConnected && document.activeElement !== focused) focused.focus();
   element("pending").hidden = !count;
-  element("pending").querySelector("h2").textContent = `Codex requests · ${count}`;
+  element("pending").querySelector("h2").textContent = t("ui.request_count", { count });
 }
 
 function renderPlugins() {
@@ -282,12 +314,16 @@ function renderPlugins() {
   const alert = element("plugins-error");
   const notice = element("plugins-notice");
   element("plugins-register").disabled = changingPlugin || !profile || Boolean(error);
-  status.textContent = profile
-    ? `${profile}${plugins.length || error ? "" : " · No registered plugins"}`
-    : error || pluginActionError ? "" : "Loading plugins…";
-  alert.textContent = pluginActionError || error || "";
-  alert.hidden = !alert.textContent;
-  notice.textContent = pluginNotice ?? "";
+  const profileKey = profile === "Work" ? "ui.work" : "ui.personal";
+  if (profile && (plugins.length || error)) bindMessage(status, profileKey);
+  else if (profile) bindMessage(status, "ui.plugin_empty", {
+    get profile() { return t(profileKey); },
+  });
+  else bindMessage(status, error || pluginActionError ? null : "ui.plugin_loading");
+  const problem = pluginActionError || error;
+  bindText(alert, problem ? () => renderMessage(problem) : "");
+  alert.hidden = !problem;
+  bindMessage(notice, pluginNotice);
   notice.hidden = !pluginNotice;
   if (list.querySelector(":popover-open")) closeActionMenu();
   list.replaceChildren();
@@ -298,25 +334,30 @@ function renderPlugins() {
     name.textContent = manifest.name;
     const details = document.createElement("details");
     const summary = document.createElement("summary");
-    summary.textContent = "Details";
+    bindMessage(summary, "ui.details");
     const description = document.createElement("p");
     description.textContent = manifest.description;
     const path = document.createElement("p");
     path.textContent = root;
     const toggle = document.createElement("button");
-    toggle.textContent = plugin.enabled ? "Disable" : "Enable";
-    toggle.setAttribute("aria-label", `${toggle.textContent} ${manifest.name}`);
+    bindMessage(toggle, plugin.enabled ? "ui.disable" : "ui.enable");
+    bindMessage(toggle, plugin.enabled ? "ui.plugin_disable" : "ui.plugin_enable", { name: manifest.name }, "aria-label");
     toggle.dataset.plugin = manifest.id;
     toggle.disabled = changingPlugin;
     toggle.addEventListener("click", () => setPluginEnabled(plugin, revision));
     const remove = document.createElement("button");
-    remove.textContent = "Remove";
-    remove.setAttribute("aria-label", `Remove ${manifest.name}`);
+    bindMessage(remove, "ui.remove");
+    bindMessage(remove, "ui.plugin_remove", { name: manifest.name }, "aria-label");
     remove.disabled = changingPlugin;
     remove.addEventListener("click", () => unregisterPlugin(plugin.entry));
-    const menu = createActionMenu("More actions", { icon: "more", name: `More actions · ${manifest.name}` });
+    const more = { name: manifest.name };
+    const menu = createActionMenu(t("codex.more"), { icon: "more", name: t("ui.plugin_more", more) });
+    bindMessage(menu.trigger, "ui.plugin_more", more, "aria-label");
+    bindMessage(menu.trigger, "ui.plugin_more", more, "title");
+    bindMessage(menu.popover, "ui.plugin_more", more, "aria-label");
     menu.trigger.dataset.removePlugin = manifest.id;
-    addActionGroup(menu.popover, "Registration", remove);
+    addActionGroup(menu.popover, t("ui.registration"), remove);
+    menu.popover.querySelector("strong").dataset.i18n = "ui.registration";
     const actions = document.createElement("div");
     actions.className = "plugin-actions";
     actions.append(toggle, menu.container);
@@ -325,7 +366,7 @@ function renderPlugins() {
     if (plugin.error) {
       const error = document.createElement("p");
       error.className = "plugin-error";
-      error.textContent = plugin.error;
+      bindText(error, () => renderMessage(plugin.error));
       row.append(error);
     }
     list.append(row);
@@ -343,7 +384,7 @@ async function refreshPluginActivity() {
     renderPlugins();
   } catch (error) {
     if (query !== pluginQuery) return;
-    pluginActivity = { error: String(error) };
+    pluginActivity = { error };
     renderRequests();
     renderPlugins();
   }
@@ -358,7 +399,7 @@ async function changePlugin(action, focus) {
   try {
     await action();
   } catch (error) {
-    pluginActionError = String(error);
+    pluginActionError = error;
   } finally {
     changingPlugin = false;
     renderPlugins();
@@ -380,10 +421,10 @@ function registerPlugin() {
   return changePlugin(async () => {
     choosing = true;
     try {
-      const path = await open({ directory: true, title: "Choose a trusted Burim plugin folder" });
+      const path = await open({ directory: true, title: t("ui.plugin_choose") });
       if (path === null) return;
       const added = await invoke("register_plugin", { path });
-      pluginNotice = added ? "Package registered." : "Package already registered.";
+      pluginNotice = added ? "ui.plugin_added" : "ui.plugin_known";
       await refreshPluginActivity();
     } finally {
       choosing = false;
@@ -396,7 +437,7 @@ function unregisterPlugin(entry) {
   const confirmation = element("plugin-remove-dialog");
   const { id, name } = entry.manifest;
   return changePlugin(async () => {
-    element("plugin-remove-title").textContent = `Remove ${name}?`;
+    bindMessage(element("plugin-remove-title"), "ui.plugin_remove_question", { name });
     element("plugin-remove-path").textContent = entry.root;
     confirmation.returnValue = "cancel";
     const closed = new Promise((resolve) => {
@@ -406,7 +447,7 @@ function unregisterPlugin(entry) {
     await closed;
     if (confirmation.returnValue !== "remove") return;
     await invoke("unregister_plugin", { selected: entry });
-    pluginNotice = "Registration removed.";
+    pluginNotice = "ui.plugin_removed";
     await refreshPluginActivity();
   }, () => [...element("plugins-list").querySelectorAll("button[data-remove-plugin]")]
     .find((button) => button.dataset.removePlugin === id) ?? element("plugins-register"));
@@ -416,7 +457,7 @@ async function start(workspace) {
   if (workspace.starting || workspace.running) return;
   workspace.starting = true;
   workspace.terminal.reset();
-  setStatus(workspace, "Starting shell…");
+  setStatus(workspace, "ui.shell_starting");
   workspace.status.lastElementChild.hidden = true;
   resize(workspace);
   const output = new Channel();
@@ -428,7 +469,7 @@ async function start(workspace) {
     } else {
       ended = true;
       workspace.running = false;
-      setStatus(workspace, data || "Shell exited.");
+      setStatus(workspace, data ? "ui.shell_exited_with_detail" : "ui.shell_exited", { detail: data });
       workspace.status.lastElementChild.hidden = false;
     }
   };
@@ -443,7 +484,7 @@ async function start(workspace) {
       focusTerminal(workspace);
     }
   } catch (error) {
-    setStatus(workspace, `Cannot start shell. ${error}`);
+    setStatus(workspace, "ui.shell_failed", { detail: error });
     workspace.status.lastElementChild.hidden = false;
   } finally {
     workspace.starting = false;
@@ -502,7 +543,7 @@ function createWorkspace(folder) {
   status.setAttribute("role", "status");
   const statusText = document.createElement("span");
   const restart = document.createElement("button");
-  restart.textContent = "Restart shell";
+  bindMessage(restart, "ui.shell_restart");
   status.append(statusText, restart);
   panel.append(container, status);
   panels.append(panel);
@@ -524,12 +565,12 @@ function createWorkspace(folder) {
   workspace.skills = createSkillsPanel(workspace, chooseSkillsRepository, switchSkillsProfile, {
     diagnostics,
     chooseTargetDirectory: () => open({
-      directory: true, title: "Choose a skill installation folder inside this workspace", defaultPath: workspace.path,
+      directory: true, title: t("ui.project_skill_target"), defaultPath: workspace.path,
     }),
   });
   const externalPanel = document.createElement("details");
   externalPanel.className = "external-activity";
-  externalPanel.setAttribute("aria-label", "External CLIs");
+  bindMessage(externalPanel, "external.label", undefined, "aria-label");
   const externalHeading = document.createElement("summary");
   const externalStatus = document.createElement("p");
   externalStatus.setAttribute("role", "status");
@@ -593,12 +634,13 @@ async function openWorkspace(path, revision = null) {
     updateTabLabels();
     select(workspace);
     workspace.terminal.open(workspace.container);
+    if (workspace.terminal.textarea) bindMessage(workspace.terminal.textarea, "terminal.input", undefined, "aria-label");
     workspace.disposeIme = attachTerminalIme(workspace.terminal);
     void refreshExternalActivity();
     await start(workspace);
   }
   if (folder.history_error) {
-    report(`Opened workspace. Cannot save recent folders: ${folder.history_error}`);
+    report({ key: "ui.recent_save_failed", args: { detail: folder.history_error } });
   }
 }
 
@@ -619,7 +661,7 @@ async function openFolder() {
   choosing = true;
   report();
   try {
-    const path = await open({ directory: true, title: "Open a workspace folder" });
+    const path = await open({ directory: true, title: t("ui.open_workspace_dialog") });
     if (path === null) return;
     await openWorkspace(path);
     void recentFolders.refresh();
@@ -655,7 +697,7 @@ async function chooseSkillsRepository(revision) {
   if (!canOpenFolder()) return;
   choosing = true;
   try {
-    const path = await open({ directory: true, title: "Choose Main Repository" });
+    const path = await open({ directory: true, title: t("ui.repository_choose") });
     if (path === null) return;
     await invoke("skills_choose_repository", { path, revision });
     await refreshSkillsContext();
@@ -669,7 +711,7 @@ async function importLocalSkill(repository, revision) {
   if (!canOpenFolder()) return;
   choosing = true;
   try {
-    const path = await open({ directory: true, title: "Choose a local skill folder" });
+    const path = await open({ directory: true, title: t("ui.skill_folder_choose") });
     if (path === null) return;
     return await invoke("skills_import_folder", { path, repository, revision });
   } finally {
@@ -706,7 +748,7 @@ async function exportSkillArchive(name, repository, revision) {
   choosing = true;
   try {
     const path = await save({
-      title: "Export skill archive",
+      title: t("ui.skill_archive_export"),
       defaultPath: `${name}.json`,
       filters: [{ name: "Skill archive", extensions: ["json"] }],
     });
@@ -722,7 +764,7 @@ async function importSkillArchive(repository, revision) {
   if (!canOpenFolder()) return;
   choosing = true;
   try {
-    const path = await open({ title: "Choose a skill archive" });
+    const path = await open({ title: t("ui.skill_archive_choose") });
     if (path === null) return;
     const suggestedName = await invoke("skills_archive_name", { path });
     const name = await askSkillName(archiveDialog, element("skill-archive-name"), suggestedName);
@@ -744,9 +786,9 @@ async function importGithubSkill(repository, revision, profile) {
 }
 
 function confirmClose(quit, workspaces) {
-  element("confirm-title").textContent = quit ? "Quit Burim?" : "Close this workspace?";
+  bindMessage(element("confirm-title"), quit ? "ui.quit_question" : "ui.close_question");
   element("confirm-paths").textContent = workspaces.map(({ path }) => path).join("\n");
-  element("confirm-action").textContent = quit ? "Quit Burim" : "Close workspace";
+  bindMessage(element("confirm-action"), quit ? "app.quit" : "ui.close_workspace");
   dialog.returnValue = "cancel";
   dialog.showModal();
   return new Promise((resolve) => {
@@ -839,7 +881,7 @@ pluginsToggle.addEventListener("click", async () => {
   try {
     await invoke("refresh_plugins");
   } catch (error) {
-    pluginActionError = String(error);
+    pluginActionError = error;
   }
   await refreshPluginActivity();
 });

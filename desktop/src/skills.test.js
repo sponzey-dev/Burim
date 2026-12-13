@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createSkillsPanel } from "./skills.js";
+import { setLocale } from "./i18n.js";
 
 class Element extends EventTarget {
   children = [];
@@ -14,6 +15,10 @@ class Element extends EventTarget {
   append(...items) { this.children.push(...items); }
   replaceChildren(...items) { this.children = items; }
   setAttribute(name, value) { this.attributes[name] = value; }
+  toggleAttribute(name, enabled) {
+    if (enabled) this.attributes[name] = "";
+    else delete this.attributes[name];
+  }
   get firstElementChild() { return this.children[0]; }
   add(option) { this.value ||= option.value; }
   focus() {}
@@ -32,8 +37,10 @@ class Element extends EventTarget {
     return new Element();
   }
   querySelectorAll(tag) {
+    const attribute = /^\[([\w-]+)\]$/.exec(tag)?.[1];
     return this.children.flatMap((item) => [
-      ...(item.tag === tag ? [item] : []), ...item.querySelectorAll(tag),
+      ...(item.tag === tag || attribute && attribute in item.attributes ? [item] : []),
+      ...item.querySelectorAll(tag),
     ]);
   }
 }
@@ -581,6 +588,19 @@ test("cleanup previews the selected broken link and abandons outdated confirmati
   press("Clean up broken link");
   await tick();
   const previous = button("Confirm cleanup");
+  document.documentElement = {};
+  document.querySelectorAll = view.panel.querySelectorAll.bind(view.panel);
+  document.dispatchEvent = () => {};
+  try {
+    setLocale("ko");
+    assert.equal(document.documentElement.lang, "ko");
+    assert.equal(button("정리 확인"), previous);
+    assert.match(preview(), /기존 대상  \.\.\/missing/);
+    assert.match(preview(), /링크와 해당 전역 설치 기록을 제거합니다/);
+    assert.deepEqual(commits, []);
+  } finally {
+    setLocale("en");
+  }
   const client = view.panel.querySelectorAll("select")[1];
   client.value = "claude";
   client.dispatchEvent(new Event("change"));

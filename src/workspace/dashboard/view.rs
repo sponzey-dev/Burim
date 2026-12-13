@@ -1,4 +1,5 @@
 use super::{CloseTarget, Dashboard, Prompt, Purpose, selection, tree};
+use crate::i18n::Locale;
 use crate::workspace::{Workspace, editor};
 use crossterm::cursor::{Hide, MoveTo};
 use crossterm::queue;
@@ -10,11 +11,16 @@ use unicode_width::UnicodeWidthStr;
 
 #[derive(PartialEq, Eq)]
 pub(in crate::workspace) struct Sidebar {
+    locale: Locale,
     labels: Vec<String>,
     selected: usize,
 }
 
 impl Sidebar {
+    pub(in crate::workspace) fn locale(&self) -> Locale {
+        self.locale
+    }
+
     pub(super) fn new(dashboard: &Dashboard, workspace: &Workspace) -> Self {
         let rows = tree(dashboard, workspace);
         let selected = rows
@@ -22,6 +28,7 @@ impl Sidebar {
             .position(|(node, _)| Some(*node) == selection(workspace))
             .unwrap_or(0);
         Self {
+            locale: dashboard.language.locale,
             labels: rows.into_iter().map(|(_, label)| label).collect(),
             selected,
         }
@@ -39,7 +46,7 @@ impl Sidebar {
             width,
             height: bottom,
         };
-        canvas.line(0, top, width, " WORKSPACES")?;
+        canvas.line(0, top, width, self.locale.text("tui.sidebar"))?;
         let room = usize::from(bottom.saturating_sub(top + 1));
         let start = (self.selected + 1).saturating_sub(room);
         for y in top..bottom {
@@ -69,6 +76,7 @@ impl Dashboard {
             return Ok(());
         }
         let mut canvas = Canvas { out, width, height };
+        let locale = self.language.locale;
         queue!(
             canvas.out,
             Hide,
@@ -80,14 +88,22 @@ impl Dashboard {
             0,
             0,
             width,
-            &format!(
-                " Burim   /   Workspaces    U Profile · {}",
-                self.profile.label()
+            &locale.format(
+                "tui.header",
+                &[("profile", locale.profile(self.profile.label()))],
             ),
         )?;
         queue!(canvas.out, ResetColor, SetAttribute(Attribute::Reset))?;
         if let Some(id) = w.folder {
-            canvas.line(0, 1, width, &format!(" Workspace · {}", w.folder_label(id)))?;
+            canvas.line(
+                0,
+                1,
+                width,
+                &locale.format(
+                    "tui.workspace",
+                    &[("path", &w.folder_label(id).to_string())],
+                ),
+            )?;
             let side = width / 3;
             let room = usize::from(height.saturating_sub(7));
             Sidebar::new(self, w).draw(canvas.out, side, 2, height.saturating_sub(4))?;
@@ -97,15 +113,25 @@ impl Dashboard {
                     side,
                     2,
                     width - side,
-                    &format!("Session #{} · {}", sid + 1, session.status),
+                    &locale.format(
+                        "tui.session",
+                        &[
+                            ("number", &(sid + 1).to_string()),
+                            ("status", &session.status.render(locale)),
+                        ],
+                    ),
                 )?;
                 let lines = session
                     .transcript
                     .iter()
-                    .chain((!session.partial.is_empty()).then_some(&session.partial));
-                let mut recent = lines
-                    .rev()
-                    .flat_map(|line| wrap(line, usize::from(width - side)).into_iter().rev());
+                    .map(|line| line.render(locale))
+                    .chain((!session.partial.is_empty()).then(|| session.partial.clone()));
+                let mut recent = lines.rev().flat_map(|line| {
+                    line.split('\n')
+                        .rev()
+                        .flat_map(|part| wrap(part, usize::from(width - side)).into_iter().rev())
+                        .collect::<Vec<_>>()
+                });
                 let oldest_skipped = recent.by_ref().take(self.history_offset).last();
                 let mut body: Vec<_> = recent.take(room).collect();
                 if body.is_empty() {
@@ -115,22 +141,24 @@ impl Dashboard {
                 body
             } else {
                 #[cfg(target_os = "macos")]
-                let mut body = w.external.dashboard_rows(id, &self.opened, &w.folders);
+                let mut body = w
+                    .external
+                    .dashboard_rows(id, &self.opened, &w.folders, locale);
                 #[cfg(not(target_os = "macos"))]
                 let mut body = Vec::new();
-                body.insert(0, "Select a session or start Codex".into());
+                body.insert(0, locale.text("tui.select_session").into());
                 body
             };
             for (row, line) in body.iter().take(room).enumerate() {
                 canvas.line(side, 3 + row as u16, width - side, line)?;
             }
         } else {
-            canvas.line(0, 2, width, " No open workspaces")?;
+            canvas.line(0, 2, width, locale.text("tui.empty"))?;
         }
         if let Some((target, row)) = self.confirm {
             let title = match target {
-                CloseTarget::Folder(_) => "End sessions and close workspace?",
-                CloseTarget::App => "End sessions and quit Burim?",
+                CloseTarget::Folder(_) => locale.text("tui.confirm_close"),
+                CloseTarget::App => locale.text("tui.confirm_quit"),
             };
             let items: Vec<_> = target
                 .sessions(w)
@@ -141,22 +169,26 @@ impl Dashboard {
             let titles: Vec<_> = picker
                 .items
                 .iter()
-                .map(|(label, choice)| match (&self.plugins, choice) {
-                    (_, super::Choice::Alert(id)) if !w.alerts[*id].pending => {
-                        format!("Ended · {label}")
+                .map(|(text, choice)| {
+                    let label = text.render(locale);
+                    match (&self.plugins, choice) {
+                        (_, super::Choice::Alert(id)) if !w.alerts[*id].pending => {
+                            locale.format("tui.ended_label", &[("label", &label)])
+                        }
+                        (Some(plugins), super::Choice::Alert(id)) => plugins.decorate(*id, &label),
+                        (
+                            Some(plugins),
+                            super::Choice::Plugin(super::plugins_ui::Action::Detail(id)),
+                        ) => plugins
+                            .error(id)
+                            .map_or_else(|| label.clone(), |e| format!("{label} · {e}")),
+                        _ => label,
                     }
-                    (Some(plugins), super::Choice::Alert(id)) => plugins.decorate(*id, label),
-                    (
-                        Some(plugins),
-                        super::Choice::Plugin(super::plugins_ui::Action::Detail(id)),
-                    ) => plugins
-                        .error(id)
-                        .map_or_else(|| label.clone(), |e| format!("{label} · {e}")),
-                    _ => label.clone(),
                 })
                 .collect();
-            let mut title = picker.title.clone();
-            if let Some((path, super::Choice::Recent(_))) = picker.items.get(picker.selected)
+            let mut title = picker.title.render(locale);
+            if let Some(path) = picker.recent_path()
+                && let Some(path) = path.to_str()
                 && path.width() + 2 > usize::from(width)
             {
                 // The title wraps, so the full highlighted path stays readable.
@@ -169,14 +201,24 @@ impl Dashboard {
             ..
         }) = &self.prompt
         {
-            let details: Vec<_> = w.alerts[*id]
-                .request
-                .details
+            let request = &w.alerts[*id].request;
+            let hint = if request.kind == "question" {
+                "codex.multiple_answers"
+            } else {
+                "tui.approval_answer"
+            };
+            let request_details = request.render_details(locale);
+            let details: Vec<_> = request_details
                 .lines()
+                .chain(std::iter::once(locale.text(hint)))
                 .flat_map(|line| wrap(line, usize::from(width.saturating_sub(2))))
                 .collect();
             let selected = self.detail_row.min(details.len().saturating_sub(1));
-            canvas.panel("Request", details.iter().map(String::as_str), selected)?;
+            canvas.panel(
+                locale.text("tui.request_details"),
+                details.iter().map(String::as_str),
+                selected,
+            )?;
         }
         let pending = w.alerts.iter().filter(|a| a.pending).count();
         if w.folder.is_some()
@@ -184,26 +226,32 @@ impl Dashboard {
             && self.picker.is_none()
             && self.prompt.is_none()
         {
-            let actions = format!(
-                " N Start Codex   I Message   A Alerts ({pending} pending)   F Files   E Resume"
+            let actions = locale.format(
+                if width < 100 {
+                    "tui.workspace_actions_short"
+                } else {
+                    "tui.workspace_actions"
+                },
+                &[("count", &pending.to_string())],
             );
             canvas.line(0, height.saturating_sub(3), width, &actions)?;
         }
         let status = self.prompt.as_ref().map(|p| {
-            let label = format!("{} › ", p.purpose.label(w));
+            let label = format!("{} › ", p.purpose.label(w, locale));
             let space = usize::from(width).saturating_sub(label.width());
             let value = p.value.replace(['\n', '\r', '\t'], " ");
             let left = value.width().saturating_sub(space);
             format!("{label}{}", editor::visible(&value, left, space))
         });
+        let notice = self.notice.render(locale);
         let hints = if self.notice.is_empty()
             && w.selected.is_some()
             && self.confirm.is_none()
             && self.picker.is_none()
         {
-            " D End session   PgUp/PgDn History"
+            locale.text("tui.session_actions")
         } else {
-            &self.notice
+            &notice
         };
         canvas.line(
             0,
@@ -211,19 +259,23 @@ impl Dashboard {
             width,
             status.as_deref().unwrap_or(hints),
         )?;
-        let alert_hint = format!(" {pending} pending · F2 Answer and return    Esc Cancel");
+        let alert_hint = locale.format("tui.alert_actions", &[("count", &pending.to_string())]);
         canvas.line(
             0,
             height.saturating_sub(1),
             width,
             if self.confirm.is_some() {
-                " Y End sessions and continue    Esc Cancel"
+                locale.text("tui.close_keys")
             } else if self.skills_visible() && pending > 0 {
                 &alert_hint
-            } else if self.picker.as_ref().is_some_and(|p| p.recent_path().is_some()) {
-                " d Forget from list    ↑↓ Select    Enter Open    Esc Cancel"
+            } else if self
+                .picker
+                .as_ref()
+                .is_some_and(|p| p.recent_path().is_some())
+            {
+                locale.text("tui.recent_keys")
             } else if self.picker.is_some() {
-                " ↑↓ Select    Enter Open    Esc Cancel"
+                locale.text("tui.picker_keys")
             } else if matches!(
                 self.prompt,
                 Some(Prompt {
@@ -231,13 +283,17 @@ impl Dashboard {
                     ..
                 })
             ) {
-                " ↑↓ Review request    Enter Send answer    Esc Cancel"
+                locale.text("tui.answer_keys")
             } else if self.prompt.is_some() {
-                " Enter Confirm    Esc Cancel"
+                locale.text("tui.prompt_keys")
             } else if w.folder.is_some() {
-                " O Open workspace  R Recent folders  X Close workspace  Q Quit Burim  ↑↓ Select  S Skills  P Plugins"
+                locale.text(if width < 100 {
+                    "tui.open_actions_short"
+                } else {
+                    "tui.open_actions"
+                })
             } else {
-                " O Open workspace    R Recent folders    Q Quit Burim    S Skills    P Plugins"
+                locale.text("tui.empty_actions")
             },
         )?;
         canvas.out.flush()

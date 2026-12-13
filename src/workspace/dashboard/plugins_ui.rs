@@ -1,5 +1,6 @@
 use super::{Choice, Dashboard, Picker, Prompt, Purpose, Workspace};
-use crate::plugins::{Plugins, registry::Result};
+use crate::i18n::{Message, Text};
+use crate::plugins::Plugins;
 use std::path::Path;
 
 pub(super) enum Action {
@@ -7,52 +8,76 @@ pub(super) enum Action {
     Detail(String),
     Toggle(String, bool),
     Remove(String, bool),
-    Info(String),
+    Info(Text),
 }
 impl Dashboard {
-    pub(super) fn refresh_plugins(&mut self) -> Result<()> {
+    pub(super) fn refresh_plugins(&mut self) -> Result<(), Text> {
         match self.plugins.as_mut() {
             Some(plugins) => plugins.refresh(self.profile)?,
             None => self.plugins = Some(Plugins::open()?),
         }
         Ok(())
     }
-    pub(super) fn plugin_list(&mut self) -> Result<()> {
+    pub(super) fn plugin_list(&mut self) -> Result<(), Text> {
         self.refresh_plugins()?;
         let plugins = self.plugins.as_ref().unwrap();
         let mut items = vec![];
         for entry in &plugins.registry.entries {
             let manifest = &entry.manifest;
             let state = if entry.enabled(self.profile) {
-                "On"
+                "tui.plugin_on"
             } else {
-                "Off"
+                "tui.plugin_off"
             };
-            let mut label = format!("{} · {state}", manifest.name);
-            if let Err(err) = manifest.compatible() {
-                label.push_str(&format!(" · {err}"))
-            }
-            items.push((label, Choice::Plugin(Action::Detail(manifest.id.clone()))));
+            let label = match manifest.compatible() {
+                Ok(()) => Message::new("tui.plugin_row"),
+                Err(err) => Message::new("tui.plugin_row_problem").with_text("detail", err.into()),
+            };
+            let label = label
+                .with("name", &manifest.name)
+                .with_message("state", state);
+            items.push((
+                label.into(),
+                Choice::Plugin(Action::Detail(manifest.id.clone())),
+            ));
         }
         items.push((
-            "Register local package".into(),
+            Message::new("tui.plugin_register").into(),
             Choice::Plugin(Action::Register),
         ));
         self.picker = Some(Picker {
-            title: format!("Plugins · {}", self.profile.label()),
+            pending_requests: false,
+            title: Message::new("tui.plugins")
+                .with_message(
+                    "profile",
+                    if self.profile == crate::skills::profiles::Profile::Work {
+                        "ui.work"
+                    } else {
+                        "ui.personal"
+                    },
+                )
+                .into(),
             items,
             selected: 0,
         });
         Ok(())
     }
-    pub(super) fn register_plugin(&mut self, folder: &str) -> Result<()> {
-        let plugins = self.plugins.as_mut().ok_or("Open Plugins first")?;
+    pub(super) fn register_plugin(&mut self, folder: &str) -> Result<(), Text> {
+        let plugins = self
+            .plugins
+            .as_mut()
+            .ok_or(Message::new("plugins.open_first"))?;
         plugins.registry.register(Path::new(folder))?;
-        self.notice = format!("Registered · {folder}");
+        self.notice = Message::new("tui.plugin_registered")
+            .with("target", folder)
+            .into();
         Ok(())
     }
-    pub(super) fn plugin_action(&mut self, action: Action) -> Result<()> {
-        let plugins = self.plugins.as_mut().ok_or("Open Plugins first")?;
+    pub(super) fn plugin_action(&mut self, action: Action) -> Result<(), Text> {
+        let plugins = self
+            .plugins
+            .as_mut()
+            .ok_or(Message::new("plugins.open_first"))?;
         match action {
             Action::Register => {
                 self.prompt = Some(Prompt {
@@ -64,58 +89,72 @@ impl Dashboard {
                 let entry = plugins.registry.find(&id)?;
                 let manifest = &entry.manifest;
                 let verb = if entry.enabled(self.profile) {
-                    "Disable"
+                    "ui.disable"
                 } else {
-                    "Enable"
+                    "ui.enable"
                 };
                 let mut items = vec![
                     (
-                        verb.into(),
+                        Message::new(verb).into(),
                         Choice::Plugin(Action::Toggle(id.clone(), !entry.enabled(self.profile))),
                     ),
                     (
-                        "Remove".into(),
+                        Message::new("ui.remove").into(),
                         Choice::Plugin(Action::Remove(id.clone(), false)),
                     ),
                 ];
                 for info in [
-                    format!("ID · {id}"),
-                    "Runs as current user".to_owned(),
-                    format!(
-                        "Executable · {}",
-                        entry.root.join(&manifest.executable).display()
-                    ),
+                    Text::from(format!("ID · {id}")),
+                    Message::new("tui.plugin_account").into(),
+                    Message::new("tui.plugin_executable")
+                        .with(
+                            "path",
+                            entry.root.join(&manifest.executable).display().to_string(),
+                        )
+                        .into(),
                 ] {
                     items.push((info.clone(), Choice::Plugin(Action::Info(info))))
                 }
                 if let Some(reason) = plugins
                     .error(&id)
-                    .map(str::to_owned)
-                    .or_else(|| manifest.compatible().err().map(|e| e.to_string()))
+                    .cloned()
+                    .or_else(|| manifest.compatible().err().map(Text::from))
                 {
                     items.push((reason.clone(), Choice::Plugin(Action::Info(reason))))
                 }
                 self.picker = Some(Picker {
-                    title: format!("{} · {}", manifest.name, manifest.description),
+                    pending_requests: false,
+                    title: format!("{} · {}", manifest.name, manifest.description).into(),
                     items,
                     selected: 0,
                 })
             }
             Action::Toggle(id, value) => {
                 plugins.change(&id, self.profile, Some(value))?;
-                self.notice = format!("{} · {id}", if value { "Enabled" } else { "Disabled" })
+                self.notice = Message::new(if value {
+                    "tui.plugin_enabled"
+                } else {
+                    "tui.plugin_disabled"
+                })
+                .with("target", id)
+                .into()
             }
             Action::Remove(id, false) => {
                 self.picker = Some(Picker {
-                    title: format!("Remove registration from both profiles · {id}?"),
+                    pending_requests: false,
+                    title: Message::new("tui.plugin_remove_question")
+                        .with("target", &id)
+                        .into(),
                     selected: 0,
                     items: vec![
                         (
-                            "Cancel".into(),
-                            Choice::Plugin(Action::Info("Cancelled".into())),
+                            Message::new("ui.cancel").into(),
+                            Choice::Plugin(Action::Info(
+                                Message::new("tui.plugin_cancelled").into(),
+                            )),
                         ),
                         (
-                            "Remove registration".into(),
+                            Message::new("ui.remove_registration").into(),
                             Choice::Plugin(Action::Remove(id, true)),
                         ),
                     ],
@@ -123,7 +162,7 @@ impl Dashboard {
             }
             Action::Remove(id, true) => {
                 plugins.change(&id, self.profile, None)?;
-                self.notice = format!("Removed · {id}")
+                self.notice = Message::new("tui.plugin_removed").with("target", id).into()
             }
             Action::Info(info) => self.notice = info,
         }

@@ -1,4 +1,5 @@
 use super::{Ask, Dashboard, SkillAction};
+use crate::i18n::Message;
 use crate::skills::{
     Repository,
     analysis::{Risk, analyze},
@@ -30,29 +31,36 @@ impl Dashboard {
         match op {
             Targets(project) => {
                 let targets = repo.targets(project.as_deref())?;
-                let title = project.as_ref().map_or("Global targets".into(), |p| {
-                    format!("Project targets · {}", p.display())
-                });
+                let title = project.as_ref().map_or_else(
+                    || Message::new("tui.skill_global_targets"),
+                    |p| {
+                        Message::new("tui.skill_project_targets")
+                            .with("path", p.display().to_string())
+                    },
+                );
                 let mut items = targets
                     .iter()
-                    .map(|t| (t.label(), Target(t.clone()).action()))
+                    .map(|t| (t.label().into(), Target(t.clone()).action()))
                     .collect::<Vec<_>>();
                 if project.is_none() {
                     items.push((
-                        "Enroll source in all global targets".into(),
+                        Message::new("tui.skill_enroll_all").into(),
                         Sources(targets, true).action(),
                     ))
                 }
-                items.push(("Add target".into(), Add(project).action()));
+                items.push((
+                    Message::new("tui.skill_target_add").into(),
+                    Add(project).action(),
+                ));
                 self.skill_menu(title, items)
             }
             Add(project) => self.skill_menu(
-                "Choose client",
+                Message::new("tui.skill_choose_client"),
                 ["codex", "claude"]
                     .iter()
                     .map(|c| {
                         (
-                            c.to_string(),
+                            c.to_string().into(),
                             SkillAction::Ask(Ask::Target(project.clone(), c.to_string())),
                         )
                     })
@@ -60,7 +68,7 @@ impl Dashboard {
             ),
             Target(target) => {
                 let mut items = vec![(
-                    "Install source".into(),
+                    Message::new("tui.skill_install_source").into(),
                     Sources(vec![target.clone()], false).action(),
                 )];
                 for n in target.names()? {
@@ -72,10 +80,16 @@ impl Dashboard {
                                 &n,
                                 i.source.as_deref().unwrap_or(&n),
                             )?;
-                            items.push((format!("{n} · {}", i.state), Detail(sel).action()));
+                            items.push((
+                                Message::new("tui.skill_installation_state")
+                                    .with("name", &n)
+                                    .with_message("state", crate::i18n::skill_state_key(i.state))
+                                    .into(),
+                                Detail(sel).action(),
+                            ));
                         }
                         Err(e) => {
-                            items.push((format!("{n} · {e}"), SkillAction::Info(e.to_string())))
+                            items.push((format!("{n} · {e}").into(), SkillAction::Info(e.into())))
                         }
                     }
                 }
@@ -89,58 +103,59 @@ impl Dashboard {
                         .map(|t| Selection::new(repo, t, &n, &n))
                         .collect::<Disk<_>>()?;
                     if enroll || selected.iter().all(|s| s.target_stamp.is_none()) {
-                        items.push((n, Modes(selected, enroll).action()))
+                        items.push((n.into(), Modes(selected, enroll).action()))
                     }
                 }
-                self.skill_menu("Choose source", items)
+                self.skill_menu(Message::new("tui.skill_choose_source"), items)
             }
             Modes(s, enroll) => {
-                let first = s.first().ok_or("No targets selected")?;
+                let first = s
+                    .first()
+                    .ok_or(Message::new("tui.skill_no_targets_selected"))?;
                 let r = analyze(&repo.source(&first.source)?, &first.source)?;
                 if r.risk == Risk::Critical {
                     r.gate(false)?
                 }
-                let title = format!(
-                    "Install {} · {} · {:?}",
-                    first.source,
-                    if enroll {
-                        "All global targets".into()
-                    } else {
-                        first.target.label()
-                    },
-                    r.risk
-                );
+                let title = Message::new("tui.skill_install_review")
+                    .with("name", &first.source)
+                    .with_message("risk", r.risk.label_key());
+                let title = if enroll {
+                    title.with_message("target", "tui.skill_all_global")
+                } else {
+                    title.with("target", first.target.label())
+                };
                 self.skill_menu(
                     title,
                     vec![
                         (
-                            "Copy".into(),
+                            Message::new("tui.skill_copy").into(),
                             Apply(s.clone(), enroll, "copy", false).action(),
                         ),
                         (
-                            "Symbolic link".into(),
+                            Message::new("tui.skill_link").into(),
                             Apply(s, enroll, "symlink", false).action(),
                         ),
                     ],
                 )
             }
             Apply(s, enroll, mode, confirmed) => {
-                let first = s.first().ok_or("No targets")?;
+                let first = s.first().ok_or(Message::new("tui.skill_no_targets"))?;
                 first.check(repo)?;
                 let report = analyze(&repo.source(&first.source)?, &first.source)?;
                 let overwrite = !enroll && first.target_stamp.is_some();
                 if !confirmed && (report.risk == Risk::High || overwrite) {
                     let reason = report
-                        .gate(false)
-                        .err()
-                        .map(|e| e.to_string())
-                        .unwrap_or_else(|| "Replace selected installation".into());
+                        .warning(false)
+                        .unwrap_or_else(|| Message::new("tui.skill_replace"));
                     self.skill_menu(
-                        format!("{reason} · {} · {}", first.source, first.target.label()),
+                        Message::new("tui.skill_install_warning")
+                            .with_nested("reason", reason)
+                            .with("name", &first.source)
+                            .with("target", first.target.label()),
                         vec![
-                            ("Cancel".into(), SkillAction::Cancel),
+                            (Message::new("tui.skill_cancel").into(), SkillAction::Cancel),
                             (
-                                "Confirm installation".into(),
+                                Message::new("tui.skill_confirm_install").into(),
                                 Apply(s, enroll, mode, true).action(),
                             ),
                         ],
@@ -151,15 +166,13 @@ impl Dashboard {
                     } else {
                         repo.apply(first, mode, confirmed)?
                     }
-                    self.notice = format!(
-                        "Installed · {} · {}",
-                        first.source,
-                        if enroll {
-                            "All global targets".into()
-                        } else {
-                            first.target.label()
-                        }
-                    );
+                    let message = Message::new("tui.skill_installed").with("name", &first.source);
+                    self.notice = if enroll {
+                        message.with_message("target", "tui.skill_all_global")
+                    } else {
+                        message.with("target", first.target.label())
+                    }
+                    .into();
                 }
             }
             CompareSource(sel) => {
@@ -168,16 +181,20 @@ impl Dashboard {
                 let rows = crate::skills::backups::compare_contents(
                     &repo.source(&sel.source)?,
                     &target,
-                    "Only in source",
+                    "effect.only_source",
                 )?;
                 sel.check(repo)?;
                 let rows = if rows.is_empty() {
-                    vec!["Identical contents".to_owned()]
+                    vec![Message::new("tui.skill_identical").into()]
                 } else {
-                    rows
+                    rows.into_iter()
+                        .map(Into::into)
+                        .collect::<Vec<crate::i18n::Text>>()
                 };
                 self.skill_menu(
-                    format!("Compare source · {} · {}", sel.source, sel.target.label()),
+                    Message::new("tui.skill_compare_source")
+                        .with("name", &sel.source)
+                        .with("target", sel.target.label()),
                     rows.into_iter()
                         .map(|r| (r.clone(), SkillAction::Info(r)))
                         .collect(),
@@ -189,63 +206,76 @@ impl Dashboard {
                 let mut items = vec![];
                 if i.source.is_some() {
                     items.push((
-                        "Sync or change installation mode".into(),
+                        Message::new("tui.skill_sync_or_mode").into(),
                         Modes(vec![sel.clone()], false).action(),
                     ));
                     items.push((
-                        "Remove installation".into(),
+                        Message::new("tui.skill_remove_installation").into(),
                         Remove(sel.clone(), false).action(),
                     ));
                 }
                 if i.supports_codex_invocation(&sel.target) {
                     items.push((
-                        "Copy Codex invocation".into(),
+                        Message::new("tui.skill_copy_invocation").into(),
                         Invocation(sel.clone()).action(),
                     ))
                 }
                 items.extend([
                     (
-                        "Back up installation".into(),
+                        Message::new("tui.skill_backup_installation").into(),
                         SkillAction::Ask(Ask::Snapshot(Box::new(sel.clone()))),
                     ),
                     (
-                        "Copy installation to source".into(),
+                        Message::new("tui.skill_copy_installation").into(),
                         SkillAction::Ask(Ask::Transfer(Box::new(sel.clone()), false)),
                     ),
                     (
-                        "Move installation to source".into(),
+                        Message::new("tui.skill_move_installation").into(),
                         SkillAction::Ask(Ask::Transfer(Box::new(sel.clone()), true)),
                     ),
                     (
-                        "Analyze installation".into(),
+                        Message::new("tui.skill_analyze_installation").into(),
                         SkillAction::Analyze(super::Subject::Target(Box::new(sel.clone()))),
                     ),
                 ]);
                 if i.link.is_none() && i.source.is_some() {
                     items.push((
-                        "Compare with source".into(),
+                        Message::new("tui.skill_compare_with_source").into(),
                         CompareSource(sel.clone()).action(),
                     ))
                 }
                 self.skill_menu(
-                    format!("{} · {} · {}", sel.installed, i.state, sel.target.label()),
+                    Message::new("tui.skill_detail")
+                        .with("name", &sel.installed)
+                        .with_message("state", crate::i18n::skill_state_key(i.state))
+                        .with("target", sel.target.label()),
                     items,
                 )
             }
             Remove(sel, false) => self.skill_menu(
-                format!("Remove {} · {}?", sel.installed, sel.target.label()),
+                Message::new("tui.skill_remove_review")
+                    .with("name", &sel.installed)
+                    .with("target", sel.target.label()),
                 vec![
-                    ("Cancel".into(), SkillAction::Cancel),
-                    ("Remove installation".into(), Remove(sel, true).action()),
+                    (Message::new("tui.skill_cancel").into(), SkillAction::Cancel),
+                    (
+                        Message::new("tui.skill_remove_installation").into(),
+                        Remove(sel, true).action(),
+                    ),
                 ],
             ),
             Remove(sel, true) => {
                 repo.remove(&sel)?;
-                self.notice = format!("Removed · {} · {}", sel.installed, sel.target.label())
+                self.notice = Message::new("tui.skill_removed")
+                    .with("name", &sel.installed)
+                    .with("target", sel.target.label())
+                    .into()
             }
             Invocation(sel) => {
                 copy_text(&sel.codex_invocation(repo)?)?;
-                self.notice = format!("Copied invocation · {}", sel.target.label())
+                self.notice = Message::new("tui.skill_invocation_done")
+                    .with("target", sel.target.label())
+                    .into()
             }
         }
         Ok(())

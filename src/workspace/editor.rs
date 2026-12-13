@@ -1,6 +1,7 @@
 mod document;
 
 use super::dashboard::Sidebar;
+use crate::i18n::{Locale, Message};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -33,7 +34,7 @@ pub(super) struct Editor {
     pub session: Option<usize>,
     top: usize,
     left: usize,
-    message: String,
+    message: Option<Message>,
     close: Option<Exit>,
     conflict: Option<String>,
     compare_top: usize,
@@ -53,7 +54,7 @@ impl Editor {
             session,
             top: 0,
             left: 0,
-            message: String::new(),
+            message: None,
             close: None,
             conflict: None,
             compare_top: 0,
@@ -129,7 +130,7 @@ impl Editor {
                 KeyCode::Esc => {
                     self.conflict = None;
                     self.close = None;
-                    self.message = "Kept both versions.".into();
+                    self.message = Some(Message::new("tui.editor_kept"));
                 }
                 KeyCode::Up => self.compare_top = self.compare_top.saturating_sub(1),
                 KeyCode::Down => {
@@ -161,7 +162,7 @@ impl Editor {
             match key.code {
                 KeyCode::Esc => {
                     self.close = None;
-                    self.message = "Close cancelled.".into();
+                    self.message = Some(Message::new("tui.editor_cancelled"));
                 }
                 KeyCode::Char('d') => return Some(exit),
                 KeyCode::Char('s') => return self.save(false, false),
@@ -214,28 +215,28 @@ impl Editor {
         match result {
             Ok(SaveResult::Saved) => {
                 self.conflict = None;
-                self.message = if use_disk {
-                    "Loaded disk version."
+                self.message = Some(Message::new(if use_disk {
+                    "tui.editor_loaded"
                 } else {
-                    "Saved."
-                }
-                .into();
+                    "tui.editor_saved"
+                }));
                 self.close.take()
             }
             Ok(SaveResult::Conflict(current)) => {
                 self.conflict = Some(current);
                 self.compare_top = 0;
                 self.compare_left = 0;
-                self.message = "Disk changed. Review both versions.".into();
+                self.message = Some(Message::new("tui.editor_changed"));
                 None
             }
             Err(error) => {
                 if self.conflict.take().is_some() {
                     self.close = None;
                 }
-                self.message = format!(
-                    "Save failed for {}. {error}",
-                    self.document.relative.display()
+                self.message = Some(
+                    Message::new("tui.editor_failed")
+                        .with("path", self.document.relative.display().to_string())
+                        .with("detail", error.to_string()),
                 );
                 None
             }
@@ -249,6 +250,11 @@ impl Editor {
         sidebar: Option<&Sidebar>,
     ) -> io::Result<()> {
         let (columns, rows) = terminal::size()?;
+        let locale = sidebar.map_or(Locale::En, Sidebar::locale);
+        let message = self
+            .message
+            .as_ref()
+            .map_or_else(String::new, |message| message.render(locale));
         let x = if sidebar.is_some() && columns >= 60 {
             columns / 3
         } else {
@@ -262,7 +268,11 @@ impl Editor {
         {
             sidebar.draw(out, x, 0, rows.saturating_sub(2))?;
         }
-        let dirty = if self.dirty() { "Modified" } else { "Saved" };
+        let dirty = locale.text(if self.dirty() {
+            "tui.editor_modified"
+        } else {
+            "tui.editor_saved_state"
+        });
         queue!(out, SetAttribute(Attribute::Reverse))?;
         row(
             out,
@@ -285,12 +295,14 @@ impl Editor {
         if let Some(disk) = &self.conflict {
             let left = width.saturating_sub(3) / 2;
             let right = width.saturating_sub(left + 3);
+            let buffer = visible(locale.text("tui.editor_buffer"), 0, left);
+            let padding = " ".repeat(left.saturating_sub(buffer.width()));
             row(
                 out,
                 x,
                 2,
                 width,
-                &format!("{:<left$} │ {}", "Edited buffer", "Disk version"),
+                &format!("{buffer}{padding} │ {}", locale.text("tui.editor_disk")),
             )?;
             let mut edited = self.document.text.split('\n').skip(self.compare_top);
             let mut changed = disk.split('\n').skip(self.compare_top);
@@ -306,22 +318,16 @@ impl Editor {
                     &format!("{first}{padding} │ {second}"),
                 )?;
             }
-            controls = "↑↓←→ Review   S Save edit   R Load disk   Esc Keep both";
+            controls = locale.text("tui.editor_conflict_keys");
         } else if let Some(exit) = self.close {
             let action = match exit {
-                Exit::Quit => "quit workspace",
-                Exit::QuitApp => "quit Burim",
-                Exit::CloseWorkspace => "close workspace",
-                _ => "close file",
+                Exit::Quit => "tui.editor_before_quit_workspace",
+                Exit::QuitApp => "tui.editor_before_quit_app",
+                Exit::CloseWorkspace => "tui.editor_before_close_workspace",
+                _ => "tui.editor_before_close_file",
             };
-            row(
-                out,
-                x,
-                2,
-                width,
-                &format!("Save changes before you {action}?"),
-            )?;
-            controls = "S Save   D Discard   Esc Cancel";
+            row(out, x, 2, width, locale.text(action))?;
+            controls = locale.text("tui.editor_close_keys");
         } else {
             let text = &self.document.text;
             let start = self.document.line_start();
@@ -336,19 +342,21 @@ impl Editor {
                 let shown = visible(text, self.left, width);
                 queue!(out, MoveTo(x, index as u16 + 2), Print(shown))?;
             }
-            controls = "Ctrl+S Save   Ctrl+G Workspace / alerts   Ctrl+Q Close";
+            controls = locale.text("tui.editor_keys");
             if rows >= 5 {
                 row(
                     out,
                     x,
                     footer,
                     width,
-                    &format!(
-                        "Ln {}, Col {}  {}  {}",
-                        line + 1,
-                        column + 1,
-                        alerts,
-                        self.message
+                    &locale.format(
+                        "tui.editor_position",
+                        &[
+                            ("line", &(line + 1).to_string()),
+                            ("column", &(column + 1).to_string()),
+                            ("alerts", alerts),
+                            ("message", &message),
+                        ],
                     ),
                 )?;
                 row(out, x, footer + 1, width, controls)?;
@@ -363,13 +371,7 @@ impl Editor {
                 return out.flush();
             }
         }
-        row(
-            out,
-            x,
-            footer,
-            width,
-            &format!("{}  {}", self.message, alerts),
-        )?;
+        row(out, x, footer, width, &format!("{message}  {alerts}"))?;
         row(out, x, footer + 1, width, controls)?;
         out.flush()
     }

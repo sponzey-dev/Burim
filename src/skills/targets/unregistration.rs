@@ -4,6 +4,7 @@
 )]
 
 use super::*;
+use crate::i18n::Message;
 use serde::Serialize;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -58,7 +59,7 @@ impl Repository {
             .iter()
             .any(|client| path == base.join(client.relative_path()))
         {
-            return Err("Default installation folders cannot be unregistered.".into());
+            return Err(Message::new("skill_error.default_target").into());
         }
 
         let config_stamp = disk::stamp(&self.child(Path::new(CONFIG))?)?;
@@ -71,9 +72,9 @@ impl Repository {
         });
         let (index, _) = matches
             .next()
-            .ok_or("Installation folder is not registered for this client.")?;
+            .ok_or(Message::new("skill_error.target_not_registered"))?;
         if matches.next().is_some() {
-            return Err("Multiple registrations match this installation folder.".into());
+            return Err(Message::new("skill_error.multiple_registrations").into());
         }
         registrations.remove(index);
 
@@ -160,22 +161,19 @@ impl Repository {
                 references_target(entry, "placements", other) > 0
                     || references_target(entry, "remainingCleanupPlacements", other) > 0
             }) {
-                return Err(
-                    "Ambiguous global placements for a redirected folder. Review the records."
-                        .into(),
-                );
+                return Err(Message::new("skill_error.redirected_global_ambiguous").into());
             }
             let count = references_target(entry, "placements", id);
             if references_target(entry, "remainingCleanupPlacements", id) > 0
                 || (count > 0 && entry["lifecycle"] == "deletion-pending")
             {
-                return Err("Finish the pending global installation cleanup before unregistering this folder.".into());
+                return Err(Message::new("skill_error.global_cleanup_pending").into());
             }
             if count > 1
                 || (count == 1
                     && !sources.insert(entry["sourceSkillId"].as_str().unwrap().to_owned()))
             {
-                return Err("Ambiguous global installation placements. Review the records.".into());
+                return Err(Message::new("skill_error.ambiguous_placements").into());
             }
         }
         if sources.is_empty() {
@@ -187,7 +185,7 @@ impl Repository {
             .count()
             != sources.len()
         {
-            return Err("Ambiguous global installation enrollment. Review the records.".into());
+            return Err(Message::new("skill_error.ambiguous_enrollment").into());
         }
 
         let index = self.index()?;
@@ -255,10 +253,7 @@ impl Unregistration {
                 &self.stored_path,
             )?;
             if current != self {
-                return Err(
-                    "Installation folder or records changed. Refresh and review the selection."
-                        .into(),
-                );
+                return Err(Message::new("skill_error.unregistration_records_changed").into());
             }
             Ok(())
         };

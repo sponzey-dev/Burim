@@ -2,7 +2,7 @@
 mod process;
 #[path = "plugins/registry.rs"]
 pub mod registry;
-use crate::skills::profiles::Profile;
+use crate::{i18n::Text, skills::profiles::Profile};
 use process::Job;
 use registry::{Registry, Result};
 use std::{
@@ -17,7 +17,7 @@ enum Outcome {
 pub struct Plugins {
     pub registry: Registry,
     runs: BTreeMap<(String, usize), Outcome>,
-    errors: BTreeMap<String, String>,
+    errors: BTreeMap<String, Text>,
 }
 impl Plugins {
     pub fn open() -> Result<Self> {
@@ -73,7 +73,7 @@ impl Plugins {
                             active += 1;
                         }
                         Err(e) => {
-                            self.errors.insert(key.0.clone(), e.to_string());
+                            self.errors.insert(key.0.clone(), e.into());
                             self.runs.insert(key, Outcome::Done(String::new()));
                             changed = true;
                             continue;
@@ -85,7 +85,7 @@ impl Plugins {
                         Ok(Some(prefix)) => prefix,
                         Ok(None) => continue,
                         Err(e) => {
-                            self.errors.insert(key.0.clone(), e.to_string());
+                            self.errors.insert(key.0.clone(), e.into());
                             String::new()
                         }
                     };
@@ -98,6 +98,12 @@ impl Plugins {
         changed
     }
     pub fn decorate(&self, alert: usize, base: &str) -> String {
+        let mut title = self.prefix(alert);
+        title.push_str(base);
+        title
+    }
+
+    pub fn prefix(&self, alert: usize) -> String {
         let mut title = String::new();
         for entry in &self.registry.entries {
             if let Some(Outcome::Done(prefix)) = self.runs.get(&(entry.manifest.id.clone(), alert))
@@ -107,10 +113,9 @@ impl Plugins {
                 title.push(' ');
             }
         }
-        title.push_str(base);
         title
     }
-    pub fn error(&self, id: &str) -> Option<&str> {
-        self.errors.get(id).map(String::as_str)
+    pub fn error(&self, id: &str) -> Option<&Text> {
+        self.errors.get(id)
     }
 }

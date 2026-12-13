@@ -1,3 +1,4 @@
+mod i18n;
 mod local;
 mod plugins;
 mod project_path;
@@ -54,7 +55,7 @@ fn run(args: Vec<OsString>) -> Result<(), String> {
         Some("attach") => session::Mode::Attach,
         _ => return Err(USAGE.into()),
     };
-    let directory = project_directory(Path::new(project))?;
+    let directory = project_directory(Path::new(project)).map_err(|error| error.to_string())?;
     let executable = executable_path(executable)?;
     session::run(&executable, &directory, mode)
 }

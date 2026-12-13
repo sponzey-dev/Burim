@@ -5,6 +5,8 @@ export function bindTerminalIme(terminal, preview) {
   let draft = "";
   let nativeReplacement = false;
   let composing = false;
+  let compositionText = "";
+  let settling = false;
 
   function show(text) {
     draft = text;
@@ -18,6 +20,10 @@ export function bindTerminalIme(terminal, preview) {
   }
 
   function onInput(event) {
+    if (settling) {
+      event.stopPropagation();
+      return;
+    }
     if (composing || event.isComposing) return;
     const text = event.data ?? "";
     if (event.inputType === "insertText" && hangul.test(text)) {
@@ -60,8 +66,9 @@ export function bindTerminalIme(terminal, preview) {
     input: onInput,
     keydown: onKeydown,
     keypress(event) { if (isHangulKey(event)) event.stopPropagation(); },
-    compositionstart() { commit(); composing = true; },
-    compositionend() { composing = false; },
+    compositionstart() { commit(); composing = true; compositionText = ""; },
+    compositionupdate(event) { compositionText = event.data ?? ""; },
+    compositionend() { composing = false; compositionText = ""; },
     blur() { composing = nativeReplacement = false; show(""); },
   };
   const listeners = Object.entries(handlers).map(([type, handler]) => {
@@ -69,7 +76,28 @@ export function bindTerminalIme(terminal, preview) {
     element.addEventListener(type, listener, true);
     return [type, listener];
   });
+  const document = element.ownerDocument;
+  function preserveComposition() {
+    if (document.activeElement !== textarea) return;
+    if (nativeReplacement) {
+      commit();
+      return;
+    }
+    if (!composing) return;
+
+    // AppKit menus can reset marked text without a final composition event.
+    // Send the marked text once, then reset WebKit and xterm before input resumes.
+    if (compositionText) terminal.input(compositionText, true);
+    settling = true;
+    textarea.blur();
+    textarea.value = "";
+    textarea.dispatchEvent(new document.defaultView.CompositionEvent("compositionend", { bubbles: true }));
+    textarea.focus({ preventScroll: true });
+    settling = false;
+  }
+  document?.addEventListener("burim-language-changed", preserveComposition);
   return () => {
+    document?.removeEventListener("burim-language-changed", preserveComposition);
     for (const [type, listener] of listeners) element.removeEventListener(type, listener, true);
   };
 }

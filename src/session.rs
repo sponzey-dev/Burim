@@ -1,6 +1,9 @@
+use crate::i18n::{Locale, Message, Text};
 use crate::local::Connection;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::fmt;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -9,14 +12,14 @@ use std::thread;
 
 pub(crate) enum Event {
     Server(Value),
-    ServerClosed(Result<(), String>),
+    ServerClosed(Result<(), Text>),
     Input(io::Result<String>),
     InputClosed,
     Diagnostic(String),
     Answer {
         request: u64,
         text: String,
-        reply: Option<Sender<Result<(), String>>>,
+        reply: Option<Sender<Result<(), Text>>>,
     },
 }
 
@@ -43,7 +46,7 @@ impl Server {
         directory: &Path,
         events: Sender<Event>,
         mode: Mode,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Text> {
         let mut command = Command::new(executable);
         command.arg("app-server");
         if mode == Mode::Workspace {
@@ -55,7 +58,11 @@ impl Server {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .map_err(|error| format!("start Codex {}: {error}", executable.display()))?;
+            .map_err(|error| {
+                Message::new("codex.launch_failed")
+                    .with("path", executable.display().to_string())
+                    .with("detail", error.to_string())
+            })?;
         let output = child.stdout.take().expect("piped stdout");
         let input = child.stdin.take().expect("piped stdin");
         if let Some(stderr) = child.stderr.take() {
@@ -70,10 +77,15 @@ impl Server {
         }
         thread::spawn(move || {
             for line in BufReader::new(output).lines() {
-                let message = line.map_err(|error| error.to_string()).and_then(|line| {
-                    serde_json::from_str(&line)
-                        .map_err(|error| format!("invalid Codex message: {error}"))
-                });
+                let message = line
+                    .map_err(|error| Text::from(error.to_string()))
+                    .and_then(|line| {
+                        serde_json::from_str(&line).map_err(|error| {
+                            Message::new("codex.invalid_message")
+                                .with("detail", error.to_string())
+                                .into()
+                        })
+                    });
                 match message {
                     Ok(message) => {
                         if events.send(Event::Server(message)).is_err() {
@@ -101,16 +113,18 @@ impl Server {
         })
     }
 
-    fn send(&mut self, message: Value) -> Result<(), String> {
+    fn send(&mut self, message: Value) -> Result<(), Text> {
         match &mut self.transport {
-            Transport::Owned { input, .. } => {
-                writeln!(input, "{message}").map_err(|error| format!("send to Codex: {error}"))
-            }
-            Transport::External(connection) => connection.send(message),
+            Transport::Owned { input, .. } => writeln!(input, "{message}").map_err(|error| {
+                Message::new("codex.write_failed")
+                    .with("detail", error.to_string())
+                    .into()
+            }),
+            Transport::External(connection) => connection.send(message).map_err(Text::from),
         }
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Result<u64, String> {
+    fn request(&mut self, method: &str, params: Value) -> Result<u64, Text> {
         let id = self.next_id;
         self.next_id += 1;
         self.send(json!({"id": id, "method": method, "params": params}))?;
@@ -145,8 +159,8 @@ struct Request {
 
 impl Request {
     fn show(&self, output: &mut impl FnMut(Output)) {
-        output(Output::Status("input required".into()));
-        output(Output::Text(self.details()));
+        output(Output::Status(SessionStatus::InputRequired));
+        output(Output::Request(self.pending()));
     }
 
     fn pending(&self) -> PendingRequest {
@@ -161,38 +175,42 @@ impl Request {
         }
     }
 
-    fn details(&self) -> String {
-        let mut details = String::new();
-        macro_rules! println {
-            ($($arg:tt)*) => { details.push_str(&format!("{}\n", format_args!($($arg)*))) };
-        }
+    fn details(&self) -> Vec<Text> {
+        let mut details = Vec::new();
         match self.method.as_str() {
             "item/tool/requestUserInput" => {
                 if let Some(questions) = self.params["questions"].as_array() {
                     for question in questions {
-                        println!("{}", question["question"].as_str().unwrap_or("Question"));
+                        details.push(match question["question"].as_str() {
+                            Some(text) => text.into(),
+                            None => Message::new("codex.request_question").into(),
+                        });
                         if let Some(options) = question["options"].as_array() {
                             for (index, option) in options.iter().enumerate() {
-                                println!(
-                                    "  {}. {}",
-                                    index + 1,
-                                    option["label"].as_str().unwrap_or("")
+                                details.push(
+                                    format!(
+                                        "  {}. {}",
+                                        index + 1,
+                                        option["label"].as_str().unwrap_or("")
+                                    )
+                                    .into(),
                                 );
                             }
                         }
                     }
                 }
-                println!(
-                    "Use /answer followed by your answer. Separate answers with | for multiple questions."
-                );
             }
             _ => {
-                for key in ["reason", "command", "cwd", "itemId"] {
-                    if let Some(value) = self.params[key].as_str() {
-                        println!("{key}: {value}");
+                for (field, key) in [
+                    ("reason", "codex.request_reason"),
+                    ("command", "codex.request_command"),
+                    ("cwd", "codex.request_cwd"),
+                    ("itemId", "codex.request_item"),
+                ] {
+                    if let Some(value) = self.params[field].as_str() {
+                        details.push(Message::new(key).with("value", value).into());
                     }
                 }
-                println!("Use /answer accept or /answer decline.");
             }
         }
         details
@@ -247,24 +265,162 @@ pub fn run(executable: &Path, directory: &Path, mode: Mode) -> Result<(), String
                 print!("{text}");
                 let _ = io::stdout().flush();
             }
-            Output::Error(error) => eprint!("{error}"),
+            Output::Notice(message) => println!("{message}"),
+            Output::Error(Text::Plain(error)) => eprint!("{error}"),
+            Output::Error(Text::Localized(error)) => eprintln!("{error}"),
             Output::Status(status) => println!("Status: {status}"),
+            Output::Request(request) => {
+                print!("{}", request.command_line_details());
+                let _ = io::stdout().flush();
+            }
             Output::Pending(_) => {}
         },
     )
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) enum Output {
     Text(String),
-    Error(String),
-    Status(String),
+    Notice(Message),
+    Error(Text),
+    Status(SessionStatus),
+    Request(PendingRequest),
     Pending(Vec<PendingRequest>),
 }
 
+#[derive(Clone)]
 pub(crate) struct PendingRequest {
     pub key: u64,
     pub kind: &'static str,
-    pub details: String,
+    pub details: Vec<Text>,
+}
+
+impl PendingRequest {
+    pub(crate) fn render_details(&self, locale: Locale) -> String {
+        let mut details = String::new();
+        for line in &self.details {
+            details.push_str(&line.render(locale));
+            details.push('\n');
+        }
+        details
+    }
+
+    pub(crate) fn command_line_details(&self) -> String {
+        let hint = if self.kind == "question" {
+            "Use /answer followed by your answer. Separate answers with | for multiple questions."
+        } else {
+            "Use /answer accept or /answer decline."
+        };
+        format!("{}{hint}\n", self.render_details(Locale::En))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "camelCase")]
+pub(crate) enum SessionStatus {
+    Starting,
+    Ready,
+    Working,
+    InputRequired,
+    Unknown,
+    SessionEnded,
+    Disconnected,
+    Turn(String),
+    Unsupported(String),
+    Ended,
+    Failed(Text),
+}
+
+impl fmt::Display for SessionStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            Self::Starting => "Starting",
+            Self::Ready => "ready",
+            Self::Working => "working",
+            Self::InputRequired => "input required",
+            Self::Unknown => "unknown",
+            Self::SessionEnded => "session ended",
+            Self::Disconnected => "disconnected",
+            Self::Turn(status) => return write!(f, "turn {status}"),
+            Self::Unsupported(method) => {
+                return write!(f, "unknown (unsupported Codex request {method})");
+            }
+            Self::Ended => "Ended",
+            Self::Failed(detail) => return write!(f, "Failed · {detail}"),
+        };
+        f.write_str(text)
+    }
+}
+
+impl SessionStatus {
+    pub(crate) fn render(&self, locale: crate::i18n::Locale) -> String {
+        if locale == Locale::En {
+            return self.to_string();
+        }
+        let key = match self {
+            Self::Starting => "tui.status_starting",
+            Self::Ready => "codex.ready",
+            Self::Working => "codex.working",
+            Self::InputRequired => "codex.inputRequired",
+            Self::Unknown => "codex.unknown",
+            Self::SessionEnded => "codex.sessionEnded",
+            Self::Disconnected => "codex.disconnected",
+            Self::Ended => "tui.status_ended",
+            Self::Failed(detail) => {
+                return locale.format("tui.status_failed", &[("detail", &detail.render(locale))]);
+            }
+            Self::Unsupported(detail) => {
+                return locale.format("codex.unsupported", &[("detail", detail)]);
+            }
+            Self::Turn(detail) => match detail.as_str() {
+                "completed" => "codex.turn_completed",
+                "failed" => "codex.turn_failed",
+                "interrupted" => "codex.turn_interrupted",
+                "finished" => "codex.turn_finished",
+                _ => return locale.format("codex.turn_other", &[("detail", detail)]),
+            },
+        };
+        locale.text(key).to_owned()
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_agent_text_that_matches_burim_command_help() {
+        let original = "Use /answer followed by your answer. This is the agent's question.";
+        let request = Request {
+            key: 1,
+            id: json!(99),
+            method: "item/tool/requestUserInput".into(),
+            params: json!({"questions": [{"id": "test", "question": original}]}),
+        };
+        let request = request.pending();
+        assert_eq!(request.render_details(Locale::Ko), format!("{original}\n"));
+        assert_eq!(
+            request.command_line_details(),
+            format!(
+                "{original}\nUse /answer followed by your answer. Separate answers with | for multiple questions.\n"
+            )
+        );
+    }
+
+    #[test]
+    fn codex_status_codes_are_separate_from_the_display_text() {
+        let ready = SessionStatus::Ready;
+        assert_eq!(
+            serde_json::to_value(&ready).unwrap(),
+            json!({"kind": "ready"})
+        );
+        let turn = SessionStatus::Turn("completed".into());
+        assert_eq!(
+            serde_json::to_value(&turn).unwrap(),
+            json!({"kind": "turn", "detail": "completed"})
+        );
+        assert_eq!(turn.to_string(), "turn completed");
+    }
 }
 
 pub(crate) fn read_input(mut send: impl FnMut(Event) -> bool + Send + 'static) {
@@ -285,12 +441,12 @@ pub(crate) fn drive(
     send: Sender<Event>,
     events: mpsc::Receiver<Event>,
     mut output: impl FnMut(Output),
-) -> Result<(), String> {
+) -> Result<(), Text> {
     macro_rules! println {
         ($($arg:tt)*) => { output(Output::Text(format!("{}\n", format_args!($($arg)*)))) };
     }
     macro_rules! eprintln {
-        ($($arg:tt)*) => { output(Output::Error(format!("{}\n", format_args!($($arg)*)))) };
+        ($($arg:tt)*) => { output(Output::Error(format!("{}\n", format_args!($($arg)*)).into())) };
     }
     let mut server = match mode {
         Mode::Start | Mode::Workspace => Server::start(executable, directory, send.clone(), mode)?,
@@ -316,17 +472,19 @@ pub(crate) fn drive(
 
     for event in events {
         match event {
-            Event::Diagnostic(line) => output(Output::Error(format!("{line}\n"))),
+            Event::Diagnostic(line) => output(Output::Error(format!("{line}\n").into())),
             Event::ServerClosed(Ok(())) => {
                 let Transport::Owned { child, .. } = &mut server.transport else {
                     return Err("external Codex connection closed".into());
                 };
                 let status = child.wait().map_err(|error| error.to_string())?;
                 if status.success() && thread_id.is_some() {
-                    output(Output::Status("session ended".into()));
+                    output(Output::Status(SessionStatus::SessionEnded));
                     return Ok(());
                 }
-                return Err(format!("Codex session failed ({status})"));
+                return Err(Message::new("codex.session_failed")
+                    .with("status", status.to_string())
+                    .into());
             }
             Event::ServerClosed(Err(error)) => return Err(error),
             Event::InputClosed => {
@@ -384,11 +542,11 @@ pub(crate) fn drive(
                             next.show(&mut output);
                         }
                     } else {
-                        let message = "No pending request accepts that answer.";
+                        let message = Message::new("codex.answer_rejected");
                         if let Some(reply) = reply {
                             let _ = reply.send(Err(message.into()));
                         } else {
-                            eprintln!("{message}");
+                            output(Output::Error(message.into()));
                         }
                     }
                 } else if let Some(thread_id) = &thread_id
@@ -401,9 +559,9 @@ pub(crate) fn drive(
                         }),
                     )?);
                     state = State::Working;
-                    output(Output::Status("working".into()));
+                    output(Output::Status(SessionStatus::Working));
                 } else {
-                    eprintln!("Codex cannot start a new turn in the current state.");
+                    output(Output::Error(Message::new("codex.turn_unavailable").into()));
                 }
             }
             Event::Server(message) => {
@@ -462,7 +620,8 @@ pub(crate) fn drive(
                             return Err(format!(
                                 "no running Codex sessions in {}",
                                 directory.display()
-                            ));
+                            )
+                            .into());
                         }
                         println!("Select a session with /attach <session id>, or /quit.");
                     }
@@ -484,10 +643,10 @@ pub(crate) fn drive(
                     let thread = &result["thread"];
                     let actual = thread["id"]
                         .as_str()
-                        .ok_or("Codex did not return a session ID")?;
+                        .ok_or(Message::new("codex.missing_session_id"))?;
                     let cwd = thread["cwd"]
                         .as_str()
-                        .ok_or("Codex did not return a project directory")?;
+                        .ok_or(Message::new("codex.missing_working_directory"))?;
                     if mode == Mode::Attach
                         && (selected.as_deref() != Some(actual) || Path::new(cwd) != directory)
                     {
@@ -496,12 +655,17 @@ pub(crate) fn drive(
                     thread_id = Some(actual.to_owned());
                     let status = if mode != Mode::Attach {
                         state = State::Ready;
-                        "ready"
+                        SessionStatus::Ready
                     } else {
                         observe_status(&mut state, &thread["status"])
                     };
-                    println!("Session: {actual}\nProject: {cwd}");
-                    output(Output::Status(status.into()));
+                    output(Output::Notice(
+                        Message::new("codex.session_record").with("id", actual),
+                    ));
+                    output(Output::Notice(
+                        Message::new("codex.workspace_record").with("path", cwd),
+                    ));
+                    output(Output::Status(status));
                     match mode {
                         Mode::Attach => {
                             println!("Use /answer for a displayed request, or /quit to disconnect.")
@@ -513,7 +677,7 @@ pub(crate) fn drive(
                     turn_request = None;
                     if let Err(error) = rpc_result(&message) {
                         state = State::Ready;
-                        eprintln!("{error}");
+                        output(Output::Error(error));
                     }
                 } else if thread_id
                     .as_deref()
@@ -542,10 +706,10 @@ pub(crate) fn drive(
                             if status["type"] == "notLoaded" && mode == Mode::Attach {
                                 return Err("the external Codex session is no longer loaded".into());
                             }
-                            output(Output::Status(observe_status(&mut state, status).into()));
+                            output(Output::Status(observe_status(&mut state, status)));
                         }
                         Some("thread/closed") => {
-                            return Err("Codex closed the selected session".into());
+                            return Err(Message::new("codex.closed_thread").into());
                         }
                         Some("turn/completed") => {
                             if !requests.is_empty() {
@@ -556,9 +720,11 @@ pub(crate) fn drive(
                             streamed_messages.clear();
                             state = State::Ready;
                             output(Output::Text("\n".into()));
-                            output(Output::Status(format!(
-                                "turn {}",
-                                params["turn"]["status"].as_str().unwrap_or("finished")
+                            output(Output::Status(SessionStatus::Turn(
+                                params["turn"]["status"]
+                                    .as_str()
+                                    .unwrap_or("finished")
+                                    .into(),
                             )));
                         }
                         Some("serverRequest/resolved") => {
@@ -603,9 +769,7 @@ pub(crate) fn drive(
                                     requests.iter().map(Request::pending).collect(),
                                 ));
                             } else {
-                                output(Output::Status(format!(
-                                    "unknown (unsupported Codex request {method})"
-                                )));
+                                output(Output::Status(SessionStatus::Unsupported(method.into())));
                                 if mode != Mode::Attach {
                                     server.send(json!({"id": message["id"], "error": {"code": -32601, "message": "Unsupported Codex request"}}))?;
                                 }
@@ -617,7 +781,7 @@ pub(crate) fn drive(
             }
         }
     }
-    Err("Codex connection ended".into())
+    Err(Message::new("codex.connection_ended").into())
 }
 
 fn read_loaded(result: &Value) -> Result<HashSet<String>, String> {
@@ -636,24 +800,24 @@ fn detach(
     mode: Mode,
     target: Option<&str>,
     output: &mut impl FnMut(Output),
-) -> Result<(), String> {
+) -> Result<(), Text> {
     match mode {
-        Mode::Start | Mode::Workspace => output(Output::Status("session ended".into())),
+        Mode::Start | Mode::Workspace => output(Output::Status(SessionStatus::SessionEnded)),
         Mode::Attach => {
             if let Some(target) = target {
                 server.request("thread/unsubscribe", json!({"threadId": target}))?;
             }
-            output(Output::Status("disconnected".into()));
+            output(Output::Status(SessionStatus::Disconnected));
         }
     }
     Ok(())
 }
 
-fn observe_status(state: &mut State, status: &Value) -> &'static str {
+fn observe_status(state: &mut State, status: &Value) -> SessionStatus {
     match status["type"].as_str() {
         Some("idle") => {
             *state = State::Ready;
-            "ready"
+            SessionStatus::Ready
         }
         Some("active") => {
             *state = State::Working;
@@ -662,25 +826,24 @@ fn observe_status(state: &mut State, status: &Value) -> &'static str {
                     .iter()
                     .any(|flag| flag == "waitingOnApproval" || flag == "waitingOnUserInput")
             }) {
-                "input required"
+                SessionStatus::InputRequired
             } else {
-                "working"
+                SessionStatus::Working
             }
         }
         _ => {
             *state = State::Unknown;
-            "unknown"
+            SessionStatus::Unknown
         }
     }
 }
 
-fn rpc_result(message: &Value) -> Result<&Value, String> {
+fn rpc_result(message: &Value) -> Result<&Value, Text> {
     message.get("result").ok_or_else(|| {
-        format!(
-            "Codex: {}",
-            message["error"]["message"]
-                .as_str()
-                .unwrap_or("invalid response")
-        )
+        match message["error"]["message"].as_str() {
+            Some(detail) => Message::new("codex.rpc_error").with("detail", detail),
+            None => Message::new("codex.invalid_response"),
+        }
+        .into()
     })
 }

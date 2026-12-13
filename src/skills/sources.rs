@@ -1,5 +1,6 @@
 use super::disk::{self, Change, Disk};
 use super::{Repository, skill_name};
+use crate::i18n::Message;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -13,16 +14,21 @@ pub fn now() -> String {
 }
 
 fn read_archive(path: &Path) -> Disk<Value> {
-    let data = disk::json_file(path).map_err(|err| format!("Cannot read skill archive: {err}"))?;
+    let data = disk::json_file(path)
+        .map_err(|err| Message::new("skill_error.read_archive").with_text("detail", err.into()))?;
     if data["format"] != "sponzey-skill-archive-v1" {
-        return Err("Unknown Sponzey archive format.".into());
+        return Err(Message::new("skill_error.archive_format").into());
     }
     Ok(data)
 }
 
 impl Repository {
     pub fn source_stamp(&self, name: &str) -> Disk<String> {
-        disk::stamp(&self.source(name)?)?.ok_or_else(|| format!("Missing source: {name}").into())
+        disk::stamp(&self.source(name)?)?.ok_or_else(|| {
+            Message::new("skill_error.source_missing")
+                .with("name", name)
+                .into()
+        })
     }
 
     pub(super) fn index_change(
@@ -37,7 +43,7 @@ impl Repository {
         edit(
             index["sources"]
                 .as_array_mut()
-                .ok_or("Invalid index entries")?,
+                .ok_or(Message::new("skill_error.index_entries"))?,
         )?;
         index["indexedAt"] = now().into();
         disk::write_json(&change.staged(), &index)?;
@@ -56,14 +62,16 @@ impl Repository {
         self.index()?;
         let dest = self.source(name)?;
         if dest.symlink_metadata().is_ok() {
-            return Err(format!("Source already exists: {name}").into());
+            return Err(Message::new("skill_error.source_exists")
+                .with("name", name)
+                .into());
         }
         let mut change = Change::new(&dest, None)?;
         let staged = change.staged();
         write(&staged)?;
         let manifest = staged.join("SKILL.md");
         if !manifest.symlink_metadata()?.is_file() {
-            return Err("Expected a regular SKILL.md".into());
+            return Err(Message::new("skill_error.regular_skill_manifest").into());
         }
         fs::read_to_string(manifest)?;
         let hash = super::hash::content_hash(&staged)?;
@@ -72,7 +80,9 @@ impl Repository {
                 .iter()
                 .any(|s| s["sourceName"] == name || s["sourceId"] == name)
             {
-                return Err(format!("Name or identity already registered: {name}").into());
+                return Err(Message::new("skill_error.source_registration_exists")
+                    .with("name", name)
+                    .into());
             }
             entries.push(json!({
                 "sourceId": name, "sourceName": name, "sourcePath": dest,
@@ -94,7 +104,7 @@ impl Repository {
     pub fn import_folder(&self, path: &Path, name: &str, origin: &Value) -> Disk<()> {
         let source = path.canonicalize()?;
         if self.source(name)?.starts_with(&source) {
-            return Err("The source cannot contain the destination.".into());
+            return Err(Message::new("skill_error.source_contains_destination").into());
         }
         self.add_source(name, |dst| {
             disk::copy_tree(&source, dst)?;
@@ -113,7 +123,9 @@ impl Repository {
 
     pub fn import_archive(&self, archive: &Path, name: &str) -> Disk<()> {
         let data = read_archive(archive)?;
-        let files = data["files"].as_object().ok_or("Missing archive files")?;
+        let files = data["files"]
+            .as_object()
+            .ok_or(Message::new("skill_error.archive_files_missing"))?;
         self.add_source(name, |stage| {
             fs::create_dir(stage)?;
             for (relative, body) in files {
@@ -124,7 +136,7 @@ impl Repository {
                         .components()
                         .any(|part| !matches!(part, Component::Normal(_)))
                 {
-                    return Err("Invalid archive entry path.".into());
+                    return Err(Message::new("skill_error.invalid_archive_entry").into());
                 }
                 let dest = stage.join(path);
                 fs::create_dir_all(dest.parent().unwrap())?;
@@ -132,7 +144,7 @@ impl Repository {
                 std::io::Write::write_all(
                     &mut out,
                     body.as_str()
-                        .ok_or("Archive entry must contain text")?
+                        .ok_or(Message::new("skill_error.archive_requires_text"))?
                         .as_bytes(),
                 )?;
             }
@@ -149,10 +161,14 @@ impl Repository {
     pub fn export(&self, name: &str, archive: &Path) -> Disk<()> {
         let root = self.source(name)?;
         if !archive.is_absolute() || super::resolved(archive)?.starts_with(&root) {
-            return Err("Choose an archive path outside the skill.".into());
+            return Err(Message::new("skill_error.export_outside_skill").into());
         }
         match archive.symlink_metadata() {
-            Ok(_) => return Err(format!("Archive already exists: {}", archive.display()).into()),
+            Ok(_) => {
+                return Err(Message::new("skill_error.archive_exists")
+                    .with("path", archive.display().to_string())
+                    .into());
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
@@ -167,12 +183,17 @@ impl Repository {
                     let key = path
                         .strip_prefix(root)?
                         .to_str()
-                        .ok_or("Non-UTF-8 archive path")?;
-                    let body = fs::read_to_string(&path)
-                        .map_err(|error| format!("Cannot archive {key}: {error}"))?;
+                        .ok_or(Message::new("skill_error.archive_utf8"))?;
+                    let body = fs::read_to_string(&path).map_err(|error| {
+                        Message::new("skill_error.archive_read_entry")
+                            .with("path", key)
+                            .with("detail", error.to_string())
+                    })?;
                     map.insert(key.to_owned(), body.into());
                 } else {
-                    return Err(format!("Archive cannot represent {}", path.display()).into());
+                    return Err(Message::new("skill_error.archive_unsupported_entry")
+                        .with("path", path.display().to_string())
+                        .into());
                 }
             }
             Ok(())
@@ -180,7 +201,7 @@ impl Repository {
         let mut entries = serde_json::Map::new();
         files(&root, &root, &mut entries)?;
         if self.source_stamp(name)? != before {
-            return Err("Source changed during export.".into());
+            return Err(Message::new("skill_error.source_changed_export").into());
         }
         let mut change = Change::new(archive, None)?;
         disk::write_json(
@@ -200,7 +221,7 @@ impl Repository {
     }
     pub fn delete_source(&self, name: &str, observed: &str) -> Disk<()> {
         if self.deletion_stamp(name)? != observed {
-            return Err("Changed since selection. Review source and records.".into());
+            return Err(Message::new("skill_error.remove_source_review").into());
         }
         let dest = self.source(name)?;
         let change = Change::new(&dest, Some(self.source_stamp(name)?))?;
@@ -213,7 +234,7 @@ impl Repository {
             changes.push(record)
         }
         if self.deletion_stamp(name)? != observed {
-            return Err("Source or installation records changed during deletion".into());
+            return Err(Message::new("skill_error.source_changed_deletion").into());
         }
         disk::commit(changes)
     }
@@ -235,10 +256,10 @@ impl ImportSource {
                         skill_name(s).is_err() || s.starts_with('-') || s.contains(['?', '#'])
                     })
                 {
-                    return Err("Expected a GitHub repository or tree URL.".into());
+                    return Err(Message::new("skill_error.github_url").into());
                 }
                 if parts.len() > 2 && (parts[2] != "tree" || parts.len() < 4) {
-                    return Err("Expected /tree/branch/folder in GitHub URL.".into());
+                    return Err(Message::new("skill_error.github_tree").into());
                 }
                 let url = format!(
                     "https://github.com/{}/{}.git",
@@ -261,13 +282,13 @@ impl ImportSource {
                     .env("GIT_TERMINAL_PROMPT", "0")
                     .output()?;
                 if !status.status.success() {
-                    return Err("GitHub clone failed. Check the repository and branch.".into());
+                    return Err(Message::new("skill_error.github_clone").into());
                 }
                 fs::remove_dir_all(cloned.join(".git"))?;
                 let sub = parts.get(4..).unwrap_or(&[]).join("/");
                 let root = cloned.join(sub).canonicalize()?;
                 if !root.starts_with(cloned.canonicalize()?) {
-                    return Err("Selected directory leaves the Git checkout.".into());
+                    return Err(Message::new("skill_error.github_directory").into());
                 }
                 (
                     Some(checkout),
@@ -309,7 +330,7 @@ impl ImportSource {
         let mut candidates = Vec::new();
         find(&root, &root, &mut candidates)?;
         if candidates.is_empty() {
-            return Err("No readable skill roots found.".into());
+            return Err(Message::new("skill_error.readable_source").into());
         }
         Ok(Self {
             _checkout: checkout,

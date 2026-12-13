@@ -17,7 +17,7 @@ export async function saveWithConflict(path, text, commit) {
   let loadDisk = false;
   while (true) {
     const result = await commit({ text, reviewed, loadDisk }).catch((error) => {
-      throw new Error(`Cannot save ${path}. ${error}`);
+      throw { key: "editor.save_failed", args: { path, detail: error } };
     });
     if (result.event === "saved") return result;
 

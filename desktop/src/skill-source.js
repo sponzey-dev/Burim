@@ -1,3 +1,4 @@
+import { bindMessage, bindText, profileName, renderMessage } from "./i18n.js";
 import { confirmDocument, saveWithConflict } from "./file-dialogs.js";
 
 export function createSkillSourceViewer(dialog, invoke) {
@@ -32,7 +33,7 @@ export function createSkillSourceViewer(dialog, invoke) {
     try {
       return await operation();
     } catch (error) {
-      if (dialog.open) status.textContent = String(error);
+      if (dialog.open) bindText(status, () => renderMessage(error));
       return false;
     } finally {
       busy = false;
@@ -41,9 +42,9 @@ export function createSkillSourceViewer(dialog, invoke) {
   }
 
   async function readFile(path) {
-    status.textContent = `Opening ${path}…`;
+    bindMessage(status, "source.opening", { path });
     const document = await invoke("skills_source_open", { ...source, path }).catch((error) => {
-      throw new Error(`Cannot open ${path}. ${error}`);
+      throw { key: "editor.open_failed", args: { path, detail: error } };
     });
     if (!dialog.open) return false;
     opened = document;
@@ -52,7 +53,7 @@ export function createSkillSourceViewer(dialog, invoke) {
     text.wrap = "soft";
     text.scrollTop = 0;
     text.scrollLeft = 0;
-    status.textContent = "";
+    bindText(status, "");
     return true;
   }
 
@@ -63,7 +64,7 @@ export function createSkillSourceViewer(dialog, invoke) {
     if (!result) return false;
     opened.text = result.text;
     if (text.value !== result.text) text.value = result.text;
-    status.textContent = "Saved";
+    bindMessage(status, "editor.saved");
     return true;
   }
 
@@ -81,7 +82,7 @@ export function createSkillSourceViewer(dialog, invoke) {
     });
   });
   text.addEventListener("input", () => {
-    status.textContent = dirty() ? "Modified" : "";
+    bindMessage(status, dirty() ? "editor.modified" : null);
     render();
   });
 
@@ -101,16 +102,16 @@ export function createSkillSourceViewer(dialog, invoke) {
     opened = undefined;
     hasFiles = false;
     title.textContent = name;
-    context.textContent = `${profile} · ${repository}`;
+    bindText(context, () => `${profileName(profile)} · ${repository}`);
     text.value = "";
     files.replaceChildren();
-    status.textContent = "Loading source files…";
+    bindMessage(status, "source.loading");
     dialog.showModal();
     const ready = await perform(async () => {
       const listing = await invoke("skills_source_files", source);
       if (!dialog.open) return;
       sourcePath = listing.path;
-      context.textContent = `${profile} · ${sourcePath}`;
+      bindText(context, () => `${profileName(profile)} · ${sourcePath}`);
       for (const path of listing.files) {
         const option = files.ownerDocument.createElement("option");
         option.textContent = path;
@@ -120,7 +121,7 @@ export function createSkillSourceViewer(dialog, invoke) {
       hasFiles = listing.files.length > 0;
       files.value = "";
       if (!line && !listing.files.includes(path)) {
-        status.textContent = "SKILL.md · File is missing.";
+        bindMessage(status, "source.missing_manifest");
         return;
       }
       return readFile(path);
@@ -128,7 +129,7 @@ export function createSkillSourceViewer(dialog, invoke) {
     if (!ready || !line || !dialog.open) return;
     const lines = text.value.split("\n");
     if (line > lines.length) {
-      status.textContent = `Line ${line} is unavailable. Run diagnostics again.`;
+      bindMessage(status, "source.line_unavailable", { line });
       return;
     }
     const offset = lines.slice(0, line - 1).reduce((total, part) => total + part.length + 1, 0);
@@ -137,7 +138,7 @@ export function createSkillSourceViewer(dialog, invoke) {
     text.setSelectionRange(offset, offset);
     const lineHeight = Number.parseFloat(getComputedStyle(text).lineHeight);
     text.scrollTop = Math.max(0, (line - 1) * lineHeight - text.clientHeight / 2);
-    status.textContent = `Line ${line}`;
+    bindMessage(status, "source.line", { line });
   }
 
   return {

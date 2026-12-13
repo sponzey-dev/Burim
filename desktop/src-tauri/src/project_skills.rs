@@ -1,3 +1,4 @@
+use crate::i18n::{Message, Text};
 use crate::{
     Desktop, Workspaces,
     editor::{Change as EditorChange, Opened, document},
@@ -24,7 +25,7 @@ use std::{
 };
 use tauri::State;
 
-pub struct ActiveProfile(Result<Profile, String>);
+pub struct ActiveProfile(Result<Profile, Text>);
 
 pub(super) struct SkillSourceTarget {
     repository: PathBuf,
@@ -78,20 +79,20 @@ pub struct Inventory {
     registered_path: Option<PathBuf>,
     target_available: bool,
     skills: Vec<Skill>,
-    diagnostics: Vec<String>,
+    diagnostics: Vec<Text>,
     revision: u32,
 }
 
 #[derive(Serialize)]
 pub struct RepositoryInfo {
     profile: Profile,
-    path: Result<String, String>,
+    path: Result<String, Text>,
     overridden: bool,
     revision: u32,
 }
 
 #[tauri::command]
-pub fn skills_repository(desktop: State<'_, Desktop>) -> Result<RepositoryInfo, String> {
+pub fn skills_repository(desktop: State<'_, Desktop>) -> Result<RepositoryInfo, Text> {
     let workspaces = desktop.workspaces.lock().map_err(message)?;
     let profile = workspaces.profile()?;
     let path = Repository::configured_path(profile).map(|path| {
@@ -109,37 +110,37 @@ pub fn skills_repository(desktop: State<'_, Desktop>) -> Result<RepositoryInfo, 
 }
 
 #[tauri::command]
-pub fn skills_switch_profile(desktop: State<'_, Desktop>, profile: Profile) -> Result<(), String> {
+pub fn skills_switch_profile(desktop: State<'_, Desktop>, profile: Profile) -> Result<(), Text> {
     let home = Repository::skills_home()?;
     desktop
         .workspaces
         .lock()
         .map_err(message)?
         .switch_profile(profile, |profile| {
-            profile
-                .select(&home)
-                .map_err(|err| format!("Cannot save profile: {err}"))
+            profile.select(&home).map_err(|err| {
+                Message::new("error.profile_save")
+                    .with_text("detail", Text::from_error(err))
+                    .into()
+            })
         })
 }
 
 impl Workspaces {
-    pub(crate) fn profile(&self) -> Result<Profile, String> {
+    pub(crate) fn profile(&self) -> Result<Profile, Text> {
         self.skills_profile.0.clone()
     }
 
-    fn check_skill_revision(&self, revision: u32) -> Result<(), String> {
+    fn check_skill_revision(&self, revision: u32) -> Result<(), Text> {
         if revision != self.skill_repository_revision {
-            return Err(
-                "Profile or Main Repository changed. Refresh and review the selection.".into(),
-            );
+            return Err(Message::new("error.skill_context_changed").into());
         }
         Ok(())
     }
 
-    fn next_skill_revision(&self) -> Result<u32, String> {
+    fn next_skill_revision(&self) -> Result<u32, Text> {
         self.skill_repository_revision
             .checked_add(1)
-            .ok_or("Too many skill context changes.".into())
+            .ok_or(Message::new("error.skill_context_limit").into())
     }
 
     fn apply_skill_revision(&mut self, revision: u32) {
@@ -154,8 +155,8 @@ impl Workspaces {
     pub(crate) fn switch_profile(
         &mut self,
         profile: Profile,
-        save: impl FnOnce(Profile) -> Result<(), String>,
-    ) -> Result<(), String> {
+        save: impl FnOnce(Profile) -> Result<(), Text>,
+    ) -> Result<(), Text> {
         if self.profile().ok() == Some(profile) {
             return Ok(());
         }
@@ -171,24 +172,27 @@ impl Workspaces {
         &mut self,
         path: &Path,
         current: Option<&Repository>,
-        save: impl FnOnce(&Repository) -> Result<(), String>,
-    ) -> Result<(), String> {
+        save: impl FnOnce(&Repository) -> Result<(), Text>,
+    ) -> Result<(), Text> {
         let repo = Repository::at(path)?;
-        std::fs::read_dir(&repo.root)
-            .map_err(|err| format!("Cannot open repository {}: {err}", repo.root.display()))?;
+        std::fs::read_dir(&repo.root).map_err(|err| {
+            Message::new("error.repository_open")
+                .with("path", repo.root.display().to_string())
+                .with_text("detail", Text::from_error(err))
+        })?;
         repo.inventory()?;
         for project in std::iter::once(None).chain(
             self.folders
                 .values()
                 .map(|folder| Some(folder.path.as_path())),
         ) {
-            repo.targets(project).map_err(message)?;
+            repo.targets(project).map_err(Text::from_error)?;
             if let Some(current) = current {
-                let known_targets = current.targets(project).map_err(message)?;
+                let known_targets = current.targets(project).map_err(Text::from_error)?;
                 if known_targets.iter().any(|target| {
                     target.root.starts_with(&repo.root) || repo.root.starts_with(&target.root)
                 }) {
-                    return Err("Repository overlaps an installation target.".into());
+                    return Err(Message::new("error.repository_overlap").into());
                 }
             }
         }
@@ -202,12 +206,12 @@ impl Workspaces {
         &self,
         repository: &Path,
         revision: u32,
-        configured: impl FnOnce(Profile) -> Result<Repository, String>,
-    ) -> Result<Repository, String> {
+        configured: impl FnOnce(Profile) -> Result<Repository, Text>,
+    ) -> Result<Repository, Text> {
         self.check_skill_revision(revision)?;
         let repo = configured(self.profile()?)?;
         if repo.root != repository {
-            return Err("Main Repository changed. Refresh and review the selection.".into());
+            return Err(Message::new("error.repository_changed").into());
         }
         Ok(repo)
     }
@@ -217,8 +221,8 @@ impl Workspaces {
         name: &str,
         repository: &Path,
         revision: u32,
-        configured: impl FnOnce(Profile) -> Result<Repository, String>,
-    ) -> Result<PathBuf, String> {
+        configured: impl FnOnce(Profile) -> Result<Repository, Text>,
+    ) -> Result<PathBuf, Text> {
         self.checked_skill_repository(repository, revision, configured)?
             .source(name)
     }
@@ -228,18 +232,18 @@ impl Workspaces {
         name: &str,
         repository: &Path,
         revision: u32,
-        configured: impl FnOnce(Profile) -> Result<Repository, String>,
-    ) -> Result<SkillSourceView, String> {
+        configured: impl FnOnce(Profile) -> Result<Repository, Text>,
+    ) -> Result<SkillSourceView, Text> {
         let path = self.checked_skill_source(name, repository, revision, configured)?;
         let mut files = Vec::new();
         let mut directories = vec![PathBuf::new()];
         while let Some(directory) = directories.pop() {
-            for relative in document::files(&path, &directory).map_err(message)? {
+            for relative in document::files(&path, &directory).map_err(Text::from_error)? {
                 if relative.to_str().is_none() || relative == Path::new(".sponzey-source.json") {
                     continue;
                 }
                 let kind = std::fs::symlink_metadata(path.join(&relative))
-                    .map_err(message)?
+                    .map_err(Text::from_error)?
                     .file_type();
                 if kind.is_dir() {
                     directories.push(relative);
@@ -258,12 +262,12 @@ impl Workspaces {
         path: &Path,
         repository: &Path,
         revision: u32,
-        configured: impl FnOnce(Profile) -> Result<Repository, String>,
-    ) -> Result<Opened, String> {
+        configured: impl FnOnce(Profile) -> Result<Repository, Text>,
+    ) -> Result<Opened, Text> {
         let repo = self.checked_skill_repository(repository, revision, configured)?;
         let name = crate::skills::skill_name(name)?;
         if path == Path::new(".sponzey-source.json") {
-            return Err("Choose a skill file rather than repository metadata.".into());
+            return Err(Message::new("error.skill_metadata").into());
         }
         let entry = Path::new("skills").join(name).join(path);
         repo.child(&entry)?;
@@ -282,18 +286,18 @@ impl Workspaces {
         text: &str,
         reviewed: Option<&str>,
         load_disk: bool,
-        configured: impl FnOnce(Profile) -> Result<Repository, String>,
-    ) -> Result<EditorChange, String> {
+        configured: impl FnOnce(Profile) -> Result<Repository, Text>,
+    ) -> Result<EditorChange, Text> {
         let target = self
             .skill_source_target
             .as_ref()
-            .ok_or("No skill source is open.")?;
+            .ok_or(Message::new("error.source_closed"))?;
         let repo =
             self.checked_skill_repository(&target.repository, target.revision, configured)?;
         repo.child(&target.entry)?;
-        repo.targets(None).map_err(message)?;
+        repo.targets(None).map_err(Text::from_error)?;
         for folder in self.folders.values() {
-            repo.targets(Some(&folder.path)).map_err(message)?;
+            repo.targets(Some(&folder.path)).map_err(Text::from_error)?;
         }
         self.skill_source_editor
             .save(document_id, text, reviewed, load_disk)
@@ -304,11 +308,11 @@ impl Workspaces {
         name: &str,
         repository: &Path,
         revision: u32,
-        configured: impl FnOnce(Profile) -> Result<Repository, String>,
-    ) -> Result<SkillSourceResult, String> {
+        configured: impl FnOnce(Profile) -> Result<Repository, Text>,
+    ) -> Result<SkillSourceResult, Text> {
         let repo = self.checked_skill_repository(repository, revision, configured)?;
         let path = repo.source(name)?;
-        repo.create(name).map_err(message)?;
+        repo.create(name).map_err(Text::from_error)?;
         Ok(SkillSourceResult {
             name: name.into(),
             path,
@@ -320,27 +324,32 @@ impl Workspaces {
         folder: &Path,
         repository: &Path,
         revision: u32,
-        configured: impl FnOnce(Profile) -> Result<Repository, String>,
-    ) -> Result<SkillSourceResult, String> {
+        configured: impl FnOnce(Profile) -> Result<Repository, Text>,
+    ) -> Result<SkillSourceResult, Text> {
         let repo = self.checked_skill_repository(repository, revision, configured)?;
         let name = folder
             .file_name()
             .and_then(|name| name.to_str())
-            .ok_or("Choose a folder with a valid skill name.")?;
+            .ok_or(Message::new("error.invalid_local_skill"))?;
         let path = repo.source(name)?;
-        let source = folder.canonicalize().map_err(message)?;
+        let source = folder.canonicalize().map_err(Text::from_error)?;
         let manifest = source.join("SKILL.md");
         match manifest.symlink_metadata() {
             Ok(metadata) if metadata.is_file() => {}
-            Ok(_) => return Err("Choose a folder with a regular SKILL.md at its root.".into()),
+            Ok(_) => return Err(Message::new("error.manifest_not_regular").into()),
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Err("Choose a folder with a SKILL.md at its root.".into());
+                return Err(Message::new("error.manifest_missing").into());
             }
-            Err(err) => return Err(format!("Cannot read {}: {err}", manifest.display())),
+            Err(err) => {
+                return Err(Message::new("error.manifest_read")
+                    .with("path", manifest.display().to_string())
+                    .with_text("detail", Text::from_error(err))
+                    .into());
+            }
         }
         let origin = serde_json::json!({ "type": "local", "sourcePath": source });
         repo.import_folder(&source, name, &origin)
-            .map_err(message)?;
+            .map_err(Text::from_error)?;
         Ok(SkillSourceResult {
             name: name.into(),
             path,
@@ -353,10 +362,10 @@ impl Workspaces {
         name: &str,
         repository: &Path,
         revision: u32,
-        configured: impl FnOnce(Profile) -> Result<Repository, String>,
-    ) -> Result<(), String> {
+        configured: impl FnOnce(Profile) -> Result<Repository, Text>,
+    ) -> Result<(), Text> {
         let repo = self.checked_skill_repository(repository, revision, configured)?;
-        repo.export(name, archive).map_err(message)
+        repo.export(name, archive).map_err(Text::from_error)
     }
 
     fn import_skill_archive(
@@ -365,11 +374,12 @@ impl Workspaces {
         name: &str,
         repository: &Path,
         revision: u32,
-        configured: impl FnOnce(Profile) -> Result<Repository, String>,
-    ) -> Result<SkillSourceResult, String> {
+        configured: impl FnOnce(Profile) -> Result<Repository, Text>,
+    ) -> Result<SkillSourceResult, Text> {
         let repo = self.checked_skill_repository(repository, revision, configured)?;
         let path = repo.source(name)?;
-        repo.import_archive(archive, name).map_err(message)?;
+        repo.import_archive(archive, name)
+            .map_err(Text::from_error)?;
         Ok(SkillSourceResult {
             name: name.into(),
             path,
@@ -381,8 +391,8 @@ impl Workspaces {
         request: u32,
         repository: &Path,
         revision: u32,
-        configured: impl FnOnce(Profile) -> Result<Repository, String>,
-    ) -> Result<(), String> {
+        configured: impl FnOnce(Profile) -> Result<Repository, Text>,
+    ) -> Result<(), Text> {
         self.checked_skill_repository(repository, revision, configured)?;
         self.github_skill_lookup = Some(GithubLookup {
             request,
@@ -397,8 +407,8 @@ impl Workspaces {
         &mut self,
         request: u32,
         source: ImportSource,
-        configured: impl FnOnce(Profile) -> Result<Repository, String>,
-    ) -> Result<Vec<String>, String> {
+        configured: impl FnOnce(Profile) -> Result<Repository, Text>,
+    ) -> Result<Vec<String>, Text> {
         let mut lookup = self.take_github_lookup(request)?;
         self.checked_skill_repository(&lookup.repository, lookup.revision, configured)?;
         let candidates = source
@@ -411,12 +421,12 @@ impl Workspaces {
         Ok(candidates)
     }
 
-    fn take_github_lookup(&mut self, request: u32) -> Result<GithubLookup, String> {
+    fn take_github_lookup(&mut self, request: u32) -> Result<GithubLookup, Text> {
         match &self.github_skill_lookup {
             Some(lookup) if lookup.request == request => {
                 Ok(self.github_skill_lookup.take().unwrap())
             }
-            _ => Err("GitHub selection expired. Find the skills again.".into()),
+            _ => Err(Message::new("error.github_selection_expired").into()),
         }
     }
 
@@ -428,25 +438,25 @@ impl Workspaces {
         &mut self,
         request: u32,
         candidate: usize,
-        configured: impl FnOnce(Profile) -> Result<Repository, String>,
-    ) -> Result<SkillSourceResult, String> {
+        configured: impl FnOnce(Profile) -> Result<Repository, Text>,
+    ) -> Result<SkillSourceResult, Text> {
         let lookup = self.take_github_lookup(request)?;
         let repo =
             self.checked_skill_repository(&lookup.repository, lookup.revision, configured)?;
         let source = lookup
             .source
-            .ok_or("Find GitHub skills before importing.")?;
+            .ok_or(Message::new("error.github_find_first"))?;
         let (_, folder) = source
             .candidates
             .get(candidate)
-            .ok_or("Choose a GitHub skill to import.")?;
+            .ok_or(Message::new("error.github_choose_skill"))?;
         let name = folder
             .file_name()
             .and_then(|name| name.to_str())
-            .ok_or("Invalid skill folder name.")?;
+            .ok_or(Message::new("error.invalid_skill_name"))?;
         let path = repo.source(name)?;
         repo.import_folder(folder, name, &source.origin)
-            .map_err(message)?;
+            .map_err(Text::from_error)?;
         Ok(SkillSourceResult {
             name: name.into(),
             path,
@@ -461,11 +471,11 @@ pub struct GithubLookup {
     source: Option<ImportSource>,
 }
 
-fn discover_github(url: &str) -> Result<ImportSource, String> {
+fn discover_github(url: &str) -> Result<ImportSource, Text> {
     if !url.starts_with("https://github.com/") {
-        return Err("Enter an HTTPS GitHub repository or tree URL.".into());
+        return Err(Message::new("error.github_url_required").into());
     }
-    ImportSource::discover(url).map_err(message)
+    ImportSource::discover(url).map_err(Text::from_error)
 }
 
 #[tauri::command]
@@ -475,7 +485,7 @@ pub async fn skills_lookup_github(
     request: u32,
     repository: PathBuf,
     revision: u32,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, Text> {
     desktop
         .workspaces
         .lock()
@@ -483,7 +493,7 @@ pub async fn skills_lookup_github(
         .begin_github_lookup(request, &repository, revision, Repository::configured)?;
     let result = tauri::async_runtime::spawn_blocking(move || discover_github(&url)).await;
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
-    match result.map_err(message).and_then(|result| result) {
+    match result.map_err(Text::from_error).and_then(|result| result) {
         Ok(source) => workspaces.finish_github_lookup(request, source, Repository::configured),
         Err(error) => {
             workspaces.cancel_github_lookup(request);
@@ -493,7 +503,7 @@ pub async fn skills_lookup_github(
 }
 
 #[tauri::command]
-pub fn skills_cancel_github(desktop: State<'_, Desktop>, request: u32) -> Result<(), String> {
+pub fn skills_cancel_github(desktop: State<'_, Desktop>, request: u32) -> Result<(), Text> {
     desktop
         .workspaces
         .lock()
@@ -507,7 +517,7 @@ pub fn skills_import_github(
     desktop: State<'_, Desktop>,
     request: u32,
     candidate: usize,
-) -> Result<SkillSourceResult, String> {
+) -> Result<SkillSourceResult, Text> {
     desktop
         .workspaces
         .lock()
@@ -520,17 +530,20 @@ pub fn skills_choose_repository(
     desktop: State<'_, Desktop>,
     path: PathBuf,
     revision: u32,
-) -> Result<(), String> {
+) -> Result<(), Text> {
     if std::env::var_os("BURIM_SKILLS_REPOSITORY").is_some() {
-        return Err("Main Repository is set by BURIM_SKILLS_REPOSITORY.".into());
+        return Err(Message::new("error.repository_overridden").into());
     }
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     workspaces.check_skill_revision(revision)?;
     let profile = workspaces.profile()?;
     let current = Repository::configured(profile).ok();
     workspaces.choose_repository(&path, current.as_ref(), |repo| {
-        repo.remember(profile)
-            .map_err(|err| format!("Cannot save repository: {err}"))
+        repo.remember(profile).map_err(|err| {
+            Message::new("error.repository_save")
+                .with_text("detail", Text::from_error(err))
+                .into()
+        })
     })
 }
 
@@ -566,19 +579,23 @@ struct DiagnosticFinding {
     path: String,
     line: Option<usize>,
     message: String,
+    text: crate::i18n::Message,
 }
 
 impl SkillSourceDiagnostics {
-    fn scan(path: PathBuf, name: &str) -> Result<Self, String> {
-        let report = SkillDiagnostics::scan(&path, name)
-            .map_err(|error| format!("Cannot inspect {}. {error}", path.display()))?;
+    fn scan(path: PathBuf, name: &str) -> Result<Self, Text> {
+        let report = SkillDiagnostics::scan(&path, name).map_err(|error| {
+            Message::new("error.skill_inspect")
+                .with("path", path.display().to_string())
+                .with_text("detail", error)
+        })?;
         Ok(Self { path, report })
     }
 }
 
 impl SkillDiagnostics {
-    fn scan(path: &Path, name: &str) -> Result<Self, String> {
-        let report = analysis::analyze(path, name).map_err(message)?;
+    fn scan(path: &Path, name: &str) -> Result<Self, Text> {
+        let report = analysis::analyze(path, name).map_err(Text::from_error)?;
         let findings = report
             .findings
             .into_iter()
@@ -588,7 +605,8 @@ impl SkillDiagnostics {
                 line: (finding.category != "Skipped" && finding.path.to_str().is_some())
                     .then_some(finding.line),
                 path: finding.path.display().to_string(),
-                message: finding.message,
+                message: finding.message.to_string(),
+                text: finding.message,
             })
             .collect();
         Ok(Self {
@@ -604,7 +622,7 @@ pub async fn skills_source_diagnostics(
     name: String,
     repository: PathBuf,
     revision: u32,
-) -> Result<SkillSourceDiagnostics, String> {
+) -> Result<SkillSourceDiagnostics, Text> {
     let path = desktop
         .workspaces
         .lock()
@@ -612,7 +630,7 @@ pub async fn skills_source_diagnostics(
         .checked_skill_source(&name, &repository, revision, Repository::configured)?;
     tauri::async_runtime::spawn_blocking(move || SkillSourceDiagnostics::scan(path, &name))
         .await
-        .map_err(message)?
+        .map_err(Text::from_error)?
 }
 
 #[tauri::command]
@@ -621,7 +639,7 @@ pub fn skills_source_files(
     name: String,
     repository: PathBuf,
     revision: u32,
-) -> Result<SkillSourceView, String> {
+) -> Result<SkillSourceView, Text> {
     desktop
         .workspaces
         .lock()
@@ -636,7 +654,7 @@ pub fn skills_source_open(
     path: PathBuf,
     repository: PathBuf,
     revision: u32,
-) -> Result<Opened, String> {
+) -> Result<Opened, Text> {
     desktop
         .workspaces
         .lock()
@@ -651,7 +669,7 @@ pub fn skills_source_save(
     text: String,
     reviewed: Option<String>,
     load_disk: bool,
-) -> Result<EditorChange, String> {
+) -> Result<EditorChange, Text> {
     desktop
         .workspaces
         .lock()
@@ -671,7 +689,7 @@ pub fn skills_create(
     name: String,
     repository: PathBuf,
     revision: u32,
-) -> Result<SkillSourceResult, String> {
+) -> Result<SkillSourceResult, Text> {
     desktop.workspaces.lock().map_err(message)?.create_skill(
         &name,
         &repository,
@@ -686,7 +704,7 @@ pub fn skills_import_folder(
     path: PathBuf,
     repository: PathBuf,
     revision: u32,
-) -> Result<SkillSourceResult, String> {
+) -> Result<SkillSourceResult, Text> {
     desktop
         .workspaces
         .lock()
@@ -701,7 +719,7 @@ pub fn skills_export_archive(
     name: String,
     repository: PathBuf,
     revision: u32,
-) -> Result<(), String> {
+) -> Result<(), Text> {
     desktop
         .workspaces
         .lock()
@@ -710,8 +728,8 @@ pub fn skills_export_archive(
 }
 
 #[tauri::command]
-pub fn skills_archive_name(path: PathBuf) -> Result<String, String> {
-    Repository::archive_name(&path).map_err(message)
+pub fn skills_archive_name(path: PathBuf) -> Result<String, Text> {
+    Repository::archive_name(&path).map_err(Text::from_error)
 }
 
 #[tauri::command]
@@ -721,7 +739,7 @@ pub fn skills_import_archive(
     name: String,
     repository: PathBuf,
     revision: u32,
-) -> Result<SkillSourceResult, String> {
+) -> Result<SkillSourceResult, Text> {
     desktop
         .workspaces
         .lock()
@@ -743,7 +761,7 @@ impl Scope {
         repo: &Repository,
         client: ProjectClient,
         path: &Path,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Text> {
         if target(repo, self, client)?.root == path {
             return Ok(self.clone());
         }
@@ -756,7 +774,7 @@ impl Scope {
                 project: project.clone(),
                 path: path.into(),
             },
-            _ => return Err("Installation path changed. Refresh and review the selection.".into()),
+            _ => return Err(Message::new("error.target_path_changed").into()),
         };
         target(repo, &scope, client)?;
         Ok(scope)
@@ -770,13 +788,13 @@ impl Scope {
     }
 }
 
-fn registered_targets(repo: &Repository, scope: &Scope) -> Result<Vec<Target>, String> {
+fn registered_targets(repo: &Repository, scope: &Scope) -> Result<Vec<Target>, Text> {
     let default_roots = [ProjectClient::Codex, ProjectClient::Claude]
         .map(|client| target(repo, scope, client).map(|t| t.root));
     let roots = default_roots.into_iter().collect::<Result<Vec<_>, _>>()?;
     let registered: Vec<_> = repo
         .registered_folders(scope.project())
-        .map_err(message)?
+        .map_err(Text::from_error)?
         .into_iter()
         .filter_map(|folder| folder.target(repo).ok())
         .collect();
@@ -800,11 +818,11 @@ fn registered_target(
     scope: &Scope,
     client: ProjectClient,
     path: &Path,
-) -> Result<Target, String> {
+) -> Result<Target, Text> {
     registered_targets(repo, scope)?
         .into_iter()
         .find(|target| target.client == client.id() && target.root == path)
-        .ok_or_else(|| "Installation path changed or is not registered for this client. Refresh and review the selection.".into())
+        .ok_or_else(|| Message::new("error.target_registration_changed").into())
 }
 
 fn current_target(
@@ -812,7 +830,7 @@ fn current_target(
     scope: &Scope,
     client: ProjectClient,
     selected: &Target,
-) -> Result<Target, String> {
+) -> Result<Target, Text> {
     target(
         repo,
         &scope.with_target_path(repo, client, &selected.root)?,
@@ -820,7 +838,7 @@ fn current_target(
     )
 }
 
-fn target(repo: &Repository, scope: &Scope, client: ProjectClient) -> Result<Target, String> {
+fn target(repo: &Repository, scope: &Scope, client: ProjectClient) -> Result<Target, Text> {
     let (target, expected) = match scope {
         Scope::RegisteredGlobal { home, path } => {
             return registered_target(repo, &Scope::Global(home.clone()), client, path);
@@ -829,25 +847,25 @@ fn target(repo: &Repository, scope: &Scope, client: ProjectClient) -> Result<Tar
             return registered_target(repo, &Scope::Project(project.clone()), client, path);
         }
         Scope::Global(home) => (
-            repo.default_global_target(home, client).map_err(message)?,
+            repo.default_global_target(home, client)
+                .map_err(Text::from_error)?,
             crate::skills::resolved(home)?.join(client.relative_path()),
         ),
         Scope::Project(project) => {
             if project_path::project_directory(project)? != *project {
-                return Err("Workspace path changed. Reopen the folder.".into());
+                return Err(Message::new("error.workspace_path_changed").into());
             }
             (
                 repo.default_project_target(project, client)
-                    .map_err(message)?,
+                    .map_err(Text::from_error)?,
                 project.join(client.relative_path()),
             )
         }
     };
     if target.root != expected {
-        return Err(format!(
-            "The default skills directory {} redirects to another location.",
-            expected.display()
-        ));
+        return Err(Message::new("error.installation_redirect")
+            .with("path", expected.display().to_string())
+            .into());
     }
     Ok(target)
 }
@@ -856,48 +874,48 @@ fn target(repo: &Repository, scope: &Scope, client: ProjectClient) -> Result<Tar
 pub struct SkillInstallationDiagnostics {
     installation_path: String,
     destination: Option<String>,
-    report: Result<SkillDiagnostics, String>,
+    report: Result<SkillDiagnostics, Text>,
 }
 
 fn inspect_installation(
     repo: &Repository,
     placement: &Target,
     name: &str,
-) -> Result<SkillInstallationDiagnostics, String> {
-    let path = placement.path(name).map_err(message)?;
+) -> Result<SkillInstallationDiagnostics, Text> {
+    let path = placement.path(name).map_err(Text::from_error)?;
     let mut destination = None;
     let report = (|| {
-        let metadata = path.symlink_metadata().map_err(message)?;
+        let metadata = path.symlink_metadata().map_err(Text::from_error)?;
         let root = if metadata.is_symlink() {
-            let stored = std::fs::read_link(&path).map_err(message)?;
+            let stored = std::fs::read_link(&path).map_err(Text::from_error)?;
             destination = Some(placement.root.join(stored).display().to_string());
-            let item = repo.inspect(placement, name).map_err(message)?;
+            let item = repo.inspect(placement, name).map_err(Text::from_error)?;
             let link = item
                 .link
-                .ok_or("Installation changed during inspection. Run again.")?;
+                .ok_or(Message::new("error.installation_inspection_stale"))?;
             match link.target {
-                LinkTarget::Missing => return Err("Link destination is missing.".into()),
-                LinkTarget::Unknown => return Err("Link destination could not be verified.".into()),
+                LinkTarget::Missing => return Err(Message::new("error.link_missing").into()),
+                LinkTarget::Unknown => return Err(Message::new("error.link_unverified").into()),
                 LinkTarget::Exists => {}
             }
             let source = repo.source(
                 item.source
                     .as_deref()
-                    .ok_or("Unmanaged link: ownership could not be verified.")?,
+                    .ok_or(Message::new("error.link_unmanaged"))?,
             )?;
-            if path.canonicalize().map_err(message)? != source {
-                return Err("Link destination differs from the verified source.".into());
+            if path.canonicalize().map_err(Text::from_error)? != source {
+                return Err(Message::new("error.link_destination_changed").into());
             }
             destination = Some(source.display().to_string());
             source
         } else {
             if !metadata.is_dir() {
-                return Err("Installation is not a directory.".into());
+                return Err(Message::new("error.installation_not_directory").into());
             }
             path.clone()
         };
-        if root.canonicalize().map_err(message)? != root {
-            return Err("Installation directory changed during inspection. Run again.".into());
+        if root.canonicalize().map_err(Text::from_error)? != root {
+            return Err(Message::new("error.installation_directory_changed").into());
         }
         SkillDiagnostics::scan(&root, name)
     })();
@@ -913,19 +931,19 @@ fn list(
     scope: &Scope,
     profile: Profile,
     client: ProjectClient,
-) -> Result<Inventory, String> {
+) -> Result<Inventory, Text> {
     let source = repo.inventory()?;
     let target = target(repo, scope, client)?;
     let names: BTreeSet<_> = target
         .names()
-        .map_err(message)?
+        .map_err(Text::from_error)?
         .into_iter()
         .chain(source.sources.iter().cloned())
         .collect();
     let mut skills = Vec::new();
     for name in names {
         let source = source.sources.binary_search(&name).is_ok();
-        let path = target.path(&name).map_err(message)?;
+        let path = target.path(&name).map_err(Text::from_error)?;
         let (
             state,
             mode,
@@ -940,7 +958,7 @@ fn list(
             link,
         ) = match path.symlink_metadata() {
             Ok(metadata) => {
-                let item = repo.inspect(&target, &name).map_err(message)?;
+                let item = repo.inspect(&target, &name).map_err(Text::from_error)?;
                 let mode = if item.link.is_some() {
                     Some("symlink")
                 } else if item.state != "Unmanaged" {
@@ -983,7 +1001,7 @@ fn list(
                 false,
                 None,
             ),
-            Err(err) => return Err(format!("{}: {err}", path.display())),
+            Err(err) => return Err(format!("{}: {err}", path.display()).into()),
         };
         skills.push(Skill {
             name,
@@ -1051,11 +1069,11 @@ fn can_sync(item: &Installed, name: &str) -> bool {
         )
 }
 
-fn source_warning(path: &Path, name: &str) -> Result<Option<String>, String> {
-    let report = analysis::analyze(path, name).map_err(message)?;
+fn source_warning(path: &Path, name: &str) -> Result<Option<crate::i18n::Message>, Text> {
+    let report = analysis::analyze(path, name).map_err(Text::from_error)?;
     match report.risk {
         Risk::Critical => Err(message(report.gate(false).unwrap_err())),
-        Risk::High => Ok(report.gate(false).err().map(message)),
+        Risk::High => Ok(report.warning(false)),
         _ => Ok(None),
     }
 }
@@ -1065,7 +1083,7 @@ struct SourceChangePreview {
     source_path: PathBuf,
     state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    effects: Option<Vec<String>>,
+    effects: Option<Vec<crate::i18n::Message>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -1092,19 +1110,18 @@ fn managed_copy(item: &Installed, target: &Target) -> bool {
     item.metadata["applyMode"] == "copy" && item.metadata["targetId"] == target.id
 }
 
-fn select_managed_copy(
-    repo: &Repository,
-    target: &Target,
-    name: &str,
-) -> Result<Selection, String> {
-    let selection = Selection::new(repo, target, name, name).map_err(message)?;
-    let path = target.path(name).map_err(message)?;
+fn select_managed_copy(repo: &Repository, target: &Target, name: &str) -> Result<Selection, Text> {
+    let selection = Selection::new(repo, target, name, name).map_err(Text::from_error)?;
+    let path = target.path(name).map_err(Text::from_error)?;
     if !path
         .symlink_metadata()
         .is_ok_and(|metadata| metadata.is_dir())
-        || !managed_copy(&repo.inspect(target, name).map_err(message)?, target)
+        || !managed_copy(
+            &repo.inspect(target, name).map_err(Text::from_error)?,
+            target,
+        )
     {
-        return Err("Select a managed installation copy.".into());
+        return Err(Message::new("error.choose_managed_copy").into());
     }
     Ok(selection)
 }
@@ -1113,20 +1130,20 @@ fn backup_matches(snapshot: &Snapshot, selection: &Selection, path: &Path) -> bo
     snapshot.name == selection.installed && snapshot.matches_target(&selection.target, path)
 }
 
-fn installation_backups(repo: &Repository, selection: &Selection) -> Result<Vec<String>, String> {
+fn installation_backups(repo: &Repository, selection: &Selection) -> Result<Vec<String>, Text> {
     let path = selection
         .target
         .path(&selection.installed)
-        .map_err(message)?;
+        .map_err(Text::from_error)?;
     let backups = repo
         .snapshots_for(&selection.installed)
-        .map_err(message)?
+        .map_err(Text::from_error)?
         .into_iter()
         .filter_map(|(_, snapshot)| snapshot.ok())
         .filter(|snapshot| backup_matches(snapshot, selection, &path))
         .map(|snapshot| snapshot.id)
         .collect();
-    selection.check(repo).map_err(message)?;
+    selection.check(repo).map_err(Text::from_error)?;
     Ok(backups)
 }
 
@@ -1137,11 +1154,11 @@ pub struct RecoveryBackup {
     installation_path: PathBuf,
 }
 
-fn recovery_backups(repo: &Repository, target: &Target) -> Result<Vec<RecoveryBackup>, String> {
+fn recovery_backups(repo: &Repository, target: &Target) -> Result<Vec<RecoveryBackup>, Text> {
     let mut backups = Vec::new();
-    for (_, snapshot) in repo.snapshots().map_err(message)? {
+    for (_, snapshot) in repo.snapshots().map_err(Text::from_error)? {
         let Ok(snapshot) = snapshot else { continue };
-        let installation_path = target.path(&snapshot.name).map_err(message)?;
+        let installation_path = target.path(&snapshot.name).map_err(Text::from_error)?;
         if snapshot.matches_target(target, &installation_path)
             && installation_path
                 .symlink_metadata()
@@ -1160,7 +1177,7 @@ fn recovery_backups(repo: &Repository, target: &Target) -> Result<Vec<RecoveryBa
 
 #[derive(Serialize)]
 pub struct BackupComparison {
-    differences: Vec<String>,
+    differences: Vec<crate::i18n::Message>,
     stamp: String,
 }
 
@@ -1168,9 +1185,11 @@ fn compare_installation_backup(
     repo: &Repository,
     selection: &Selection,
     backup_name: &str,
-) -> Result<BackupComparison, String> {
+) -> Result<BackupComparison, Text> {
     let snapshot = snapshot_for_installation(repo, selection, backup_name)?;
-    let differences = snapshot.compare(repo, selection).map_err(message)?;
+    let differences = snapshot
+        .compare(repo, selection)
+        .map_err(Text::from_error)?;
     Ok(BackupComparison {
         differences,
         stamp: snapshot.stamp,
@@ -1183,13 +1202,15 @@ fn promote_compared_backup(
     backup_name: &str,
     stamp: &str,
     source_name: &str,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, Text> {
     let snapshot = snapshot_for_installation(repo, selection, backup_name)?;
     if snapshot.stamp != stamp {
-        return Err("Backup changed since comparison. Select the backup again.".into());
+        return Err(Message::new("error.backup_changed").into());
     }
     let destination = repo.source(source_name)?;
-    snapshot.promote(repo, source_name).map_err(message)?;
+    snapshot
+        .promote(repo, source_name)
+        .map_err(Text::from_error)?;
     Ok(destination)
 }
 
@@ -1197,15 +1218,18 @@ fn snapshot_for_installation(
     repo: &Repository,
     selection: &Selection,
     backup_name: &str,
-) -> Result<Snapshot, String> {
-    let snapshot = Snapshot::open(repo, &selection.installed, backup_name)
-        .map_err(|error| format!("Could not open backup {backup_name}: {error}"))?;
+) -> Result<Snapshot, Text> {
+    let snapshot = Snapshot::open(repo, &selection.installed, backup_name).map_err(|error| {
+        Message::new("error.backup_open")
+            .with("name", backup_name)
+            .with_text("detail", Text::from_error(error))
+    })?;
     let path = selection
         .target
         .path(&selection.installed)
-        .map_err(message)?;
+        .map_err(Text::from_error)?;
     if !backup_matches(&snapshot, selection, &path) {
-        return Err("This backup belongs to a different installation.".into());
+        return Err(Message::new("error.backup_other_installation").into());
     }
     Ok(snapshot)
 }
@@ -1224,14 +1248,14 @@ impl DeleteBackup {
         client: ProjectClient,
         name: &str,
         backup_name: &str,
-    ) -> Result<Self, String> {
-        let installation_path = target.path(name).map_err(message)?;
-        let snapshot = Snapshot::open(repo, name, backup_name).map_err(message)?;
+    ) -> Result<Self, Text> {
+        let installation_path = target.path(name).map_err(Text::from_error)?;
+        let snapshot = Snapshot::open(repo, name, backup_name).map_err(Text::from_error)?;
         if !snapshot.matches_target(target, &installation_path) {
-            return Err("This backup belongs to a different installation.".into());
+            return Err(Message::new("error.backup_other_installation").into());
         }
-        if !snapshot.is_copy_backup(repo).map_err(message)? {
-            return Err("Select a backup of a managed installation copy.".into());
+        if !snapshot.is_copy_backup(repo).map_err(Text::from_error)? {
+            return Err(Message::new("error.choose_managed_backup").into());
         }
         Ok(Self {
             repository: repo.root.clone(),
@@ -1241,15 +1265,13 @@ impl DeleteBackup {
         })
     }
 
-    fn commit(self, repo: &Repository, scope: &Scope) -> Result<(), String> {
+    fn commit(self, repo: &Repository, scope: &Scope) -> Result<(), Text> {
         if self.repository != repo.root
             || self.target != current_target(repo, scope, self.client, &self.target)?
         {
-            return Err(
-                "Repository or workspace changed. Review the backup deletion again.".into(),
-            );
+            return Err(Message::new("error.review_backup_deletion").into());
         }
-        self.snapshot.delete(repo).map_err(message)
+        self.snapshot.delete(repo).map_err(Text::from_error)
     }
 }
 
@@ -1263,8 +1285,8 @@ struct RestoreChange {
 #[derive(Serialize)]
 struct RestorePreview {
     installation_path: PathBuf,
-    effects: Vec<String>,
-    warning: Option<String>,
+    effects: Vec<crate::i18n::Message>,
+    warning: Option<crate::i18n::Message>,
 }
 
 impl RestoreChange {
@@ -1273,7 +1295,7 @@ impl RestoreChange {
         selection: Selection,
         client: ProjectClient,
         backup_name: &str,
-    ) -> Result<(Self, RestorePreview), String> {
+    ) -> Result<(Self, RestorePreview), Text> {
         let snapshot = snapshot_for_installation(repo, &selection, backup_name)?;
         Self::preview(repo, selection, client, snapshot)
     }
@@ -1283,14 +1305,14 @@ impl RestoreChange {
         selection: Selection,
         client: ProjectClient,
         snapshot: Snapshot,
-    ) -> Result<(Self, RestorePreview), String> {
+    ) -> Result<(Self, RestorePreview), Text> {
         let installation_path = selection
             .target
             .path(&selection.installed)
-            .map_err(message)?;
+            .map_err(Text::from_error)?;
         let (effects, warning) = snapshot
             .restore_preview(repo, &selection)
-            .map_err(message)?;
+            .map_err(Text::from_error)?;
         Ok((
             Self {
                 repository: repo.root.clone(),
@@ -1306,21 +1328,21 @@ impl RestoreChange {
         ))
     }
 
-    fn commit(self, repo: &Repository, scope: &Scope) -> Result<(), String> {
+    fn commit(self, repo: &Repository, scope: &Scope) -> Result<(), Text> {
         if self.repository != repo.root
             || self.selection.target
                 != current_target(repo, scope, self.client, &self.selection.target)?
         {
-            return Err("Repository or workspace changed. Review the restore again.".into());
+            return Err(Message::new("error.review_restore").into());
         }
         if self.selection.target_stamp.is_none() {
             self.snapshot
                 .recover_copy(repo, &self.selection, true)
-                .map_err(message)
+                .map_err(Text::from_error)
         } else {
             self.snapshot
                 .restore(repo, &self.selection, true)
-                .map_err(message)
+                .map_err(Text::from_error)
         }
     }
 }
@@ -1337,7 +1359,7 @@ impl InstallationCopy {
         target: &Target,
         client: ProjectClient,
         name: &str,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Text> {
         Ok(Self {
             repository: repo.root.clone(),
             selection: select_managed_copy(repo, target, name)?,
@@ -1345,23 +1367,21 @@ impl InstallationCopy {
         })
     }
 
-    fn check_context(&self, repo: &Repository, scope: &Scope) -> Result<(), String> {
+    fn check_context(&self, repo: &Repository, scope: &Scope) -> Result<(), Text> {
         if self.repository != repo.root
             || self.selection.target
                 != current_target(repo, scope, self.client, &self.selection.target)?
         {
-            return Err(
-                "Main Repository or installation changed. Select the installation again.".into(),
-            );
+            return Err(Message::new("error.installation_context_changed").into());
         }
         Ok(())
     }
 
-    fn commit(&self, repo: &Repository, scope: &Scope, name: &str) -> Result<PathBuf, String> {
+    fn commit(&self, repo: &Repository, scope: &Scope, name: &str) -> Result<PathBuf, Text> {
         self.check_context(repo, scope)?;
         let destination = repo.source(name)?;
         repo.transfer(&self.selection, name, false)
-            .map_err(message)?;
+            .map_err(Text::from_error)?;
         Ok(destination)
     }
 }
@@ -1379,11 +1399,16 @@ impl InstallationMove {
         client: ProjectClient,
         installed_name: &str,
         source_name: &str,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Text> {
         let installation = InstallationCopy::prepare(repo, target, client, installed_name)?;
-        let source_path = repo.transfer_destination(source_name).map_err(message)?;
-        require_vacant(&source_path).map_err(message)?;
-        installation.selection.check(repo).map_err(message)?;
+        let source_path = repo
+            .transfer_destination(source_name)
+            .map_err(Text::from_error)?;
+        require_vacant(&source_path).map_err(Text::from_error)?;
+        installation
+            .selection
+            .check(repo)
+            .map_err(Text::from_error)?;
         Ok(Self {
             installation,
             source_name: source_name.into(),
@@ -1391,17 +1416,17 @@ impl InstallationMove {
         })
     }
 
-    fn commit(self, repo: &Repository, scope: &Scope) -> Result<(), String> {
+    fn commit(self, repo: &Repository, scope: &Scope) -> Result<(), Text> {
         self.installation.check_context(repo, scope)?;
         if repo
             .transfer_destination(&self.source_name)
-            .map_err(message)?
+            .map_err(Text::from_error)?
             != self.source_path
         {
-            return Err("Destination changed. Review the installation move again.".into());
+            return Err(Message::new("error.review_move").into());
         }
         repo.transfer(&self.installation.selection, &self.source_name, true)
-            .map_err(message)
+            .map_err(Text::from_error)
     }
 }
 
@@ -1420,14 +1445,14 @@ impl BackupChange {
         client: ProjectClient,
         name: &str,
         backup_name: &str,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Text> {
         let target = target(repo, scope, client)?;
         let selection = select_managed_copy(repo, &target, name)?;
         let destination = repo
             .backup_destination(name, backup_name)
-            .map_err(message)?;
-        require_vacant(&destination).map_err(message)?;
-        selection.check(repo).map_err(message)?;
+            .map_err(Text::from_error)?;
+        require_vacant(&destination).map_err(Text::from_error)?;
+        selection.check(repo).map_err(Text::from_error)?;
         Ok(Self {
             repository: repo.root.clone(),
             selection,
@@ -1437,16 +1462,17 @@ impl BackupChange {
         })
     }
 
-    fn commit(self, repo: &Repository, scope: &Scope) -> Result<(), String> {
+    fn commit(self, repo: &Repository, scope: &Scope) -> Result<(), Text> {
         if self.repository != repo.root
             || self.selection.target
                 != current_target(repo, scope, self.client, &self.selection.target)?
         {
-            return Err("Repository or workspace changed. Review the backup again.".into());
+            return Err(Message::new("error.review_backup").into());
         }
-        self.selection.check(repo).map_err(message)?;
-        require_vacant(&self.destination).map_err(message)?;
-        repo.backup(&self.selection, &self.name).map_err(message)?;
+        self.selection.check(repo).map_err(Text::from_error)?;
+        require_vacant(&self.destination).map_err(Text::from_error)?;
+        repo.backup(&self.selection, &self.name)
+            .map_err(Text::from_error)?;
         Ok(())
     }
 }
@@ -1456,7 +1482,7 @@ pub struct Change {
     selection: Selection,
     client: ProjectClient,
     action: Action,
-    confirmation: Option<String>,
+    confirmation: Option<crate::i18n::Message>,
     source_preview: Option<SourceChangePreview>,
     name_sync: Option<NameSyncPreview>,
     reconnect: Option<ReconnectPreview>,
@@ -1464,17 +1490,15 @@ pub struct Change {
 }
 
 impl Change {
-    fn commit(self, repo: &Repository, scope: &Scope) -> Result<(), String> {
+    fn commit(self, repo: &Repository, scope: &Scope) -> Result<(), Text> {
         let target = current_target(repo, scope, self.client, &self.selection.target)?;
         if self.repository != repo.root
             || self.selection.target.id != target.id
             || self.selection.target.root != target.root
         {
-            return Err(
-                "Repository or workspace changed. Refresh and review the selection.".into(),
-            );
+            return Err(Message::new("error.review_skill_selection").into());
         }
-        self.selection.check(repo).map_err(message)?;
+        self.selection.check(repo).map_err(Text::from_error)?;
         let confirmed = self.confirmation.is_some();
         match self.action {
             Action::SyncCopy | Action::ConvertToCopy => {
@@ -1485,7 +1509,7 @@ impl Change {
                 &self.selection,
                 self.name_sync
                     .as_ref()
-                    .ok_or("Missing name change preview.")?
+                    .ok_or(Message::new("error.name_preview_missing"))?
                     .mode,
                 confirmed,
             ),
@@ -1493,7 +1517,9 @@ impl Change {
             Action::ReconnectLink => repo.reconnect(&self.selection, confirmed),
             Action::CleanupLink => repo.cleanup_link(
                 &self.selection,
-                self.cleanup.as_ref().ok_or("Missing cleanup preview.")?,
+                self.cleanup
+                    .as_ref()
+                    .ok_or(Message::new("error.cleanup_preview_missing"))?,
             ),
             Action::Install | Action::InstallLink => {
                 let mode = if matches!(self.action, Action::InstallLink) {
@@ -1508,7 +1534,7 @@ impl Change {
                 }
             }
         }
-        .map_err(message)
+        .map_err(Text::from_error)
     }
 }
 
@@ -1518,34 +1544,34 @@ fn prepare(
     client: ProjectClient,
     name: &str,
     action: Action,
-) -> Result<Change, String> {
+) -> Result<Change, Text> {
     let target = target(repo, scope, client)?;
     let mut name_sync = None;
     let mut reconnect = None;
     let mut cleanup = None;
     let (selection, confirmation, source_preview) = match action {
         Action::Install | Action::InstallLink => {
-            let selection = Selection::new(repo, &target, name, name).map_err(message)?;
+            let selection = Selection::new(repo, &target, name, name).map_err(Text::from_error)?;
             if selection.target_stamp.is_some() {
-                return Err("An entry with this name already exists at this target.".into());
+                return Err(Message::new("error.entry_exists").into());
             }
             (selection, source_warning(&repo.source(name)?, name)?, None)
         }
         Action::SyncCopy | Action::ConvertToLink | Action::ConvertToCopy => {
-            let selection = Selection::new(repo, &target, name, name).map_err(message)?;
-            let item = repo.inspect(&target, name).map_err(message)?;
+            let selection = Selection::new(repo, &target, name, name).map_err(Text::from_error)?;
+            let item = repo.inspect(&target, name).map_err(Text::from_error)?;
             if action == Action::SyncCopy {
                 if !can_sync(&item, name) {
-                    return Err("Select a changed managed copy to sync.".into());
+                    return Err(Message::new("error.choose_changed_copy").into());
                 }
             } else if conversion_action(&item, name) != Some(action) {
-                return Err("The installation cannot be converted in this direction. Refresh and review the selection.".into());
+                return Err(Message::new("error.invalid_conversion").into());
             }
             let source_path = repo.source(name)?;
             let confirmation = source_warning(&source_path, name)?;
             let effects = if action == Action::SyncCopy {
-                let installation = target.path(name).map_err(message)?;
-                Some(sync_copy_effects(&source_path, &installation).map_err(message)?)
+                let installation = target.path(name).map_err(Text::from_error)?;
+                Some(sync_copy_effects(&source_path, &installation).map_err(Text::from_error)?)
             } else {
                 None
             };
@@ -1560,24 +1586,33 @@ fn prepare(
             )
         }
         Action::Remove => {
-            let item = repo.inspect(&target, name).map_err(message)?;
+            let item = repo.inspect(&target, name).map_err(Text::from_error)?;
             let source = item
                 .source
                 .filter(|_| item.state != "Broken link")
-                .ok_or("Select a managed installation to remove.")?;
-            let selection = Selection::new(repo, &target, name, &source).map_err(message)?;
-            let checked = repo.inspect(&target, name).map_err(message)?;
+                .ok_or(Message::new("error.choose_managed_removal"))?;
+            let selection =
+                Selection::new(repo, &target, name, &source).map_err(Text::from_error)?;
+            let checked = repo.inspect(&target, name).map_err(Text::from_error)?;
             if checked.link.is_some() != item.link.is_some()
                 || checked.state == "Broken link"
                 || checked.source.as_deref() != Some(&source)
             {
-                return Err("Installation changed. Refresh and review the selection.".into());
+                return Err(Message::new("error.installation_changed").into());
             }
-            (selection, Some(checked.state.into()), None)
+            (
+                selection,
+                Some(crate::i18n::Message::new(crate::i18n::skill_state_key(
+                    checked.state,
+                ))),
+                None,
+            )
         }
         Action::ReconnectLink => {
-            let selection = Selection::new(repo, &target, name, name).map_err(message)?;
-            let old_destination = repo.reconnect_destination(&selection).map_err(message)?;
+            let selection = Selection::new(repo, &target, name, name).map_err(Text::from_error)?;
+            let old_destination = repo
+                .reconnect_destination(&selection)
+                .map_err(Text::from_error)?;
             let source_path = repo.source(name)?;
             let warning = source_warning(&source_path, name)?;
             reconnect = Some(ReconnectPreview {
@@ -1587,26 +1622,27 @@ fn prepare(
             (selection, warning, None)
         }
         Action::CleanupLink => {
-            let selection = Selection::new(repo, &target, name, name).map_err(message)?;
-            cleanup = Some(repo.cleanup_preview(&selection).map_err(message)?);
+            let selection = Selection::new(repo, &target, name, name).map_err(Text::from_error)?;
+            cleanup = Some(repo.cleanup_preview(&selection).map_err(Text::from_error)?);
             (selection, None, None)
         }
         Action::ApplyName => {
-            let item = repo.inspect(&target, name).map_err(message)?;
+            let item = repo.inspect(&target, name).map_err(Text::from_error)?;
             let source = item
                 .source
                 .filter(|_| item.state == "Name sync pending")
-                .ok_or("Select a managed installation with a pending name change.")?;
-            let selection = Selection::new(repo, &target, name, &source).map_err(message)?;
-            let item = repo.inspect(&target, name).map_err(message)?;
+                .ok_or(Message::new("error.choose_pending_name_change"))?;
+            let selection =
+                Selection::new(repo, &target, name, &source).map_err(Text::from_error)?;
+            let item = repo.inspect(&target, name).map_err(Text::from_error)?;
             if item.state != "Name sync pending" || item.source.as_deref() != Some(&source) {
-                return Err("Installation changed. Refresh and review the selection.".into());
+                return Err(Message::new("error.installation_changed").into());
             }
-            let new_path = target.path(&source).map_err(message)?;
-            require_vacant(&new_path).map_err(message)?;
+            let new_path = target.path(&source).map_err(Text::from_error)?;
+            require_vacant(&new_path).map_err(Text::from_error)?;
             let source_path = repo.source(&source)?;
             let warning = source_warning(&source_path, &source)?;
-            let old_path = target.path(name).map_err(message)?;
+            let old_path = target.path(name).map_err(Text::from_error)?;
             name_sync = Some(NameSyncPreview {
                 source_path,
                 new_path,
@@ -1615,12 +1651,14 @@ fn prepare(
                 } else {
                     "copy"
                 },
-                replaces_local_edits: item.may_replace_local_edits(&old_path).map_err(message)?,
+                replaces_local_edits: item
+                    .may_replace_local_edits(&old_path)
+                    .map_err(Text::from_error)?,
             });
             (selection, warning, None)
         }
     };
-    selection.check(repo).map_err(message)?;
+    selection.check(repo).map_err(Text::from_error)?;
     Ok(Change {
         repository: repo.root.clone(),
         selection,
@@ -1638,7 +1676,7 @@ fn prepare(
 pub struct Preview {
     token: u32,
     target_path: String,
-    confirmation: Option<String>,
+    confirmation: Option<crate::i18n::Message>,
     sync: Option<SourceChangePreview>,
     conversion: Option<SourceChangePreview>,
     name_sync: Option<NameSyncPreview>,
@@ -1661,10 +1699,10 @@ impl SourceRename {
         opened: Vec<(u32, PathBuf)>,
         name: &str,
         new_name: String,
-    ) -> Result<(Self, Vec<RenameImpact>), String> {
+    ) -> Result<(Self, Vec<RenameImpact>), Text> {
         let targets = rename_targets(repo, home, &opened)?;
-        let rename = Rename::observe(repo, name, &targets).map_err(message)?;
-        let impact = rename.impact(repo, &new_name).map_err(message)?;
+        let rename = Rename::observe(repo, name, &targets).map_err(Text::from_error)?;
+        let impact = rename.impact(repo, &new_name).map_err(Text::from_error)?;
         Ok((
             Self {
                 repository: repo.root.clone(),
@@ -1682,20 +1720,20 @@ impl SourceRename {
         repo: &Repository,
         home: PathBuf,
         opened: &[(u32, PathBuf)],
-    ) -> Result<(), String> {
+    ) -> Result<(), Text> {
         if self.repository != repo.root || self.opened != opened {
-            return Err("Repository or open workspaces changed. Review the rename again.".into());
+            return Err(Message::new("error.review_rename").into());
         }
         let targets = rename_targets(repo, home, opened)?;
         if self.targets != targets
-            || self.rename != Rename::observe(repo, &self.rename.name, &targets).map_err(message)?
+            || self.rename
+                != Rename::observe(repo, &self.rename.name, &targets).map_err(Text::from_error)?
         {
-            return Err(
-                "Changed since selection. Refresh and review source, installations and records."
-                    .into(),
-            );
+            return Err(Message::new("error.rename_selection_changed").into());
         }
-        self.rename.run(repo, &self.new_name).map_err(message)?;
+        self.rename
+            .run(repo, &self.new_name)
+            .map_err(Text::from_error)?;
         Ok(())
     }
 }
@@ -1704,7 +1742,7 @@ fn rename_targets(
     repo: &Repository,
     home: PathBuf,
     opened: &[(u32, PathBuf)],
-) -> Result<Vec<Target>, String> {
+) -> Result<Vec<Target>, Text> {
     let scopes = std::iter::once(Scope::Global(home))
         .chain(opened.iter().map(|(_, path)| Scope::Project(path.clone())));
     let mut targets = Vec::new();
@@ -1776,7 +1814,7 @@ impl SkillView {
         }
     }
 
-    fn check_target(&self, client: ProjectClient, path: &Path) -> Result<(), String> {
+    fn check_target(&self, client: ProjectClient, path: &Path) -> Result<(), Text> {
         if self
             .target
             .as_ref()
@@ -1786,13 +1824,13 @@ impl SkillView {
         {
             Ok(())
         } else {
-            Err("The selected installation changed. Refresh and review the selection.".into())
+            Err(Message::new("error.selected_installation_changed").into())
         }
     }
 
-    fn check(&self, generation: u32) -> Result<(), String> {
+    fn check(&self, generation: u32) -> Result<(), Text> {
         if self.generation != generation {
-            return Err("The Skills view changed. Refresh and review the selection.".into());
+            return Err(Message::new("error.skills_view_changed").into());
         }
         Ok(())
     }
@@ -1813,8 +1851,8 @@ impl Workspaces {
         repository: &Path,
         revision: u32,
         generation: u32,
-        configured: impl FnOnce(Profile) -> Result<Repository, String>,
-    ) -> Result<SourceDeletionPreview, String> {
+        configured: impl FnOnce(Profile) -> Result<Repository, Text>,
+    ) -> Result<SourceDeletionPreview, Text> {
         self.global_skills.check(generation)?;
         let repo = self.checked_skill_repository(repository, revision, configured)?;
         let source_path = repo.source(name)?;
@@ -1824,11 +1862,11 @@ impl Workspaces {
             .iter()
             .any(|source| source == name)
         {
-            return Err("Skill source is unavailable. Refresh and review the selection.".into());
+            return Err(Message::new("error.skill_source_unavailable").into());
         }
         let profile = self.profile()?.label();
         let change = SourceDeletion {
-            stamp: repo.deletion_stamp(name).map_err(message)?,
+            stamp: repo.deletion_stamp(name).map_err(Text::from_error)?,
             repository: repo.root,
             revision,
             name: name.into(),
@@ -1847,14 +1885,16 @@ impl Workspaces {
         token: u32,
         repo: &Repository,
         scope: &Scope,
-    ) -> Result<(), String> {
+    ) -> Result<(), Text> {
         let change = self
             .skill_view(id)?
             .take(token)
-            .ok_or("This skill request has expired. Refresh and try again.")?;
+            .ok_or(Message::new("error.skill_request_expired"))?;
         match change {
             PendingChange::Placement(change) => change.commit(repo, scope),
-            PendingChange::InstallationCopy(_) => Err("A new source name is required.".into()),
+            PendingChange::InstallationCopy(_) => {
+                Err(Message::new("error.new_source_name_required").into())
+            }
             PendingChange::InstallationMove(change) => change.commit(repo, scope),
             PendingChange::Backup(change) => change.commit(repo, scope),
             PendingChange::Restore(change) => change.commit(repo, scope),
@@ -1866,30 +1906,27 @@ impl Workspaces {
                 if repository != repo.root
                     || scope.project() != registration.target.project.as_deref()
                 {
-                    return Err(
-                        "Main Repository or workspace changed. Review the registration again."
-                            .into(),
-                    );
+                    return Err(Message::new("error.review_registration").into());
                 }
                 if let Some(project) = scope.project()
                     && project_path::project_directory(project)? != project
                 {
-                    return Err("Workspace path changed. Reopen the folder.".into());
+                    return Err(Message::new("error.workspace_path_changed").into());
                 }
-                registration.commit(repo, true).map_err(message)
+                registration.commit(repo, true).map_err(Text::from_error)
             }
             PendingChange::UnregisterTarget(change) => {
                 if scope.project() != change.preview.project.as_deref() {
-                    return Err("Workspace changed. Review the removal again.".into());
+                    return Err(Message::new("error.review_removal").into());
                 }
                 if let Some(project) = scope.project()
                     && project_path::project_directory(project)? != project
                 {
-                    return Err("Workspace path changed. Reopen the folder.".into());
+                    return Err(Message::new("error.workspace_path_changed").into());
                 }
                 change
                     .commit(repo, &Repository::skills_home()?)
-                    .map_err(message)
+                    .map_err(Text::from_error)
             }
             PendingChange::SourceRename(rename) => rename.commit(
                 repo,
@@ -1901,7 +1938,7 @@ impl Workspaces {
                     Ok(repo.clone())
                 })?;
                 repo.delete_source(&change.name, &change.stamp)
-                    .map_err(message)
+                    .map_err(Text::from_error)
             }
         }
     }
@@ -1913,20 +1950,22 @@ impl Workspaces {
             .collect()
     }
 
-    fn keep_skill_change(&mut self, id: Option<u32>, change: PendingChange) -> Result<u32, String> {
+    fn keep_skill_change(&mut self, id: Option<u32>, change: PendingChange) -> Result<u32, Text> {
         let token = self.next_skill_change;
-        self.next_skill_change = token.checked_add(1).ok_or("Too many skill operations.")?;
+        self.next_skill_change = token
+            .checked_add(1)
+            .ok_or(Message::new("error.skill_operation_limit"))?;
         self.skill_view(id)?.pending = Some((token, change));
         Ok(token)
     }
-    fn skill_view(&mut self, id: Option<u32>) -> Result<&mut SkillView, String> {
+    fn skill_view(&mut self, id: Option<u32>) -> Result<&mut SkillView, Text> {
         match id {
             Some(id) => Ok(&mut self.folder_mut(id)?.skills),
             None => Ok(&mut self.global_skills),
         }
     }
 
-    fn skill_scope(&mut self, id: Option<u32>) -> Result<Scope, String> {
+    fn skill_scope(&mut self, id: Option<u32>) -> Result<Scope, Text> {
         match id {
             Some(id) => Ok(Scope::Project(self.folder_mut(id)?.path.clone())),
             None => Ok(Scope::Global(Repository::skills_home()?)),
@@ -1946,7 +1985,7 @@ pub struct SkillScopeRequest {
 }
 
 impl SkillScopeRequest {
-    fn selected_view(&self, workspaces: &mut Workspaces) -> Result<(Repository, Scope), String> {
+    fn selected_view(&self, workspaces: &mut Workspaces) -> Result<(Repository, Scope), Text> {
         workspaces.check_skill_revision(self.revision)?;
         let view = workspaces.skill_view(self.id)?;
         view.check(self.generation)?;
@@ -1954,20 +1993,20 @@ impl SkillScopeRequest {
         view.check_target(self.client, path)?;
         let repo = Repository::configured(workspaces.profile()?)?;
         if repo.root != Path::new(&self.repository) {
-            return Err("Main Repository changed. Refresh and review the selection.".into());
+            return Err(Message::new("error.repository_changed").into());
         }
         Ok((repo, workspaces.skill_scope(self.id)?))
     }
 
-    fn context(&self, workspaces: &mut Workspaces) -> Result<(Repository, Scope), String> {
+    fn context(&self, workspaces: &mut Workspaces) -> Result<(Repository, Scope), Text> {
         let (repo, scope) = self.selected_view(workspaces)?;
         let scope = scope.with_target_path(&repo, self.client, Path::new(&self.target_path))?;
         Ok((repo, scope))
     }
 
-    fn check_target(&self, target: &Target) -> Result<(), String> {
+    fn check_target(&self, target: &Target) -> Result<(), Text> {
         if target.root != Path::new(&self.target_path) {
-            return Err("Installation path changed. Refresh and review the selection.".into());
+            return Err(Message::new("error.target_path_changed").into());
         }
         Ok(())
     }
@@ -1985,20 +2024,20 @@ fn copy_codex_invocation(
     placement: &Target,
     name: &str,
     write: impl FnOnce(&str) -> Disk<()>,
-) -> Result<(), String> {
-    let item = repo.inspect(placement, name).map_err(message)?;
+) -> Result<(), Text> {
+    let item = repo.inspect(placement, name).map_err(Text::from_error)?;
     let source = item
         .source
-        .ok_or("Select a managed global Codex installation.")?;
-    let selected = Selection::new(repo, placement, name, &source).map_err(message)?;
-    write(&selected.codex_invocation(repo).map_err(message)?).map_err(message)
+        .ok_or(Message::new("error.choose_global_codex"))?;
+    let selected = Selection::new(repo, placement, name, &source).map_err(Text::from_error)?;
+    write(&selected.codex_invocation(repo).map_err(Text::from_error)?).map_err(Text::from_error)
 }
 
 #[tauri::command]
 pub async fn skills_copy_codex_invocation(
     desktop: State<'_, Desktop>,
     request: PlacementRequest,
-) -> Result<(), String> {
+) -> Result<(), Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let (repo, scope) = request.view.context(&mut workspaces)?;
     let placement = target(&repo, &scope, request.view.client)?;
@@ -2010,7 +2049,7 @@ pub async fn skills_copy_codex_invocation(
 pub async fn skills_installation_diagnostics(
     desktop: State<'_, Desktop>,
     request: PlacementRequest,
-) -> Result<SkillInstallationDiagnostics, String> {
+) -> Result<SkillInstallationDiagnostics, Text> {
     let (repo, scope) = {
         let mut workspaces = desktop.workspaces.lock().map_err(message)?;
         request.view.context(&mut workspaces)?
@@ -2021,7 +2060,7 @@ pub async fn skills_installation_diagnostics(
         inspect_installation(&repo, &placement, &request.name)
     })
     .await
-    .map_err(message)?
+    .map_err(Text::from_error)?
 }
 
 #[derive(Serialize)]
@@ -2045,24 +2084,24 @@ fn prepare_target_registration(
     scope: &Scope,
     client: ProjectClient,
     path: &Path,
-) -> Result<Registration, String> {
+) -> Result<Registration, Text> {
     let path = crate::skills::resolved(path)?;
     if !path.is_dir() {
-        return Err("Choose an existing installation directory.".into());
+        return Err(Message::new("error.existing_installation_directory").into());
     }
     let path_in_scope = if let Some(project) = scope.project() {
         if project_path::project_directory(project)? != project {
-            return Err("Workspace path changed. Reopen the folder.".into());
+            return Err(Message::new("error.workspace_path_changed").into());
         }
         path.strip_prefix(project)
             .ok()
             .filter(|relative| !relative.as_os_str().is_empty())
-            .ok_or("Choose an installation folder inside this workspace.")?
+            .ok_or(Message::new("error.local_installation_directory"))?
     } else {
         &path
     };
     repo.registration(scope.project(), client.id(), path_in_scope)
-        .map_err(message)
+        .map_err(Text::from_error)
 }
 
 #[tauri::command]
@@ -2070,13 +2109,13 @@ pub fn skills_preview_target_registration(
     desktop: State<'_, Desktop>,
     request: SkillScopeRequest,
     path: PathBuf,
-) -> Result<TargetRegistrationPreview, String> {
+) -> Result<TargetRegistrationPreview, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let (repo, scope) = request.context(&mut workspaces)?;
     let registration = prepare_target_registration(&repo, &scope, request.client, &path)?;
     let installations = registration
         .installations()
-        .map_err(message)?
+        .map_err(Text::from_error)?
         .into_iter()
         .map(|(name, mode, path)| TargetInstallation {
             name: name.into(),
@@ -2115,13 +2154,13 @@ pub fn skills_preview_target_unregistration(
     desktop: State<'_, Desktop>,
     request: SkillScopeRequest,
     stored_path: PathBuf,
-) -> Result<TargetUnregistrationPreview, String> {
+) -> Result<TargetUnregistrationPreview, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let (repo, scope) = request.selected_view(&mut workspaces)?;
     if let Some(project) = scope.project()
         && project_path::project_directory(project)? != project
     {
-        return Err("Workspace path changed. Reopen the folder.".into());
+        return Err(Message::new("error.workspace_path_changed").into());
     }
     let change = repo
         .unregistration(
@@ -2130,11 +2169,9 @@ pub fn skills_preview_target_unregistration(
             request.client,
             &stored_path,
         )
-        .map_err(message)?;
+        .map_err(Text::from_error)?;
     if change.preview.path != Path::new(&request.target_path) {
-        return Err(
-            "The selected installation folder changed. Refresh and review the selection.".into(),
-        );
+        return Err(Message::new("error.installation_directory_stale").into());
     }
     let impact = change.preview.clone();
     let token = workspaces.keep_skill_change(
@@ -2152,10 +2189,7 @@ pub struct SkillRequest {
 }
 
 #[tauri::command]
-pub fn skills_prepare(
-    desktop: State<'_, Desktop>,
-    request: SkillRequest,
-) -> Result<Preview, String> {
+pub fn skills_prepare(desktop: State<'_, Desktop>, request: SkillRequest) -> Result<Preview, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let placement = request.placement;
     let (repo, scope) = placement.view.context(&mut workspaces)?;
@@ -2177,7 +2211,7 @@ pub fn skills_prepare(
         .selection
         .target
         .path(&placement.name)
-        .map_err(message)?
+        .map_err(Text::from_error)?
         .display()
         .to_string();
     let name_sync = change.name_sync.clone();
@@ -2214,13 +2248,13 @@ pub struct InstallationCopyPreview {
 pub fn skills_prepare_installation_copy(
     desktop: State<'_, Desktop>,
     request: PlacementRequest,
-) -> Result<InstallationCopyPreview, String> {
+) -> Result<InstallationCopyPreview, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let (repo, scope) = request.view.context(&mut workspaces)?;
     let target = target(&repo, &scope, request.view.client)?;
     request.view.check_target(&target)?;
     let change = InstallationCopy::prepare(&repo, &target, request.view.client, &request.name)?;
-    let installation_path = target.path(&request.name).map_err(message)?;
+    let installation_path = target.path(&request.name).map_err(Text::from_error)?;
     let token =
         workspaces.keep_skill_change(request.view.id, PendingChange::InstallationCopy(change))?;
     Ok(InstallationCopyPreview {
@@ -2235,18 +2269,18 @@ pub fn skills_copy_installation_to_source(
     request: PlacementRequest,
     token: u32,
     source_name: String,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let (repo, scope) = request.view.context(&mut workspaces)?;
     let view = workspaces.skill_view(request.view.id)?;
     let Some((pending, PendingChange::InstallationCopy(change))) = &view.pending else {
-        return Err("This copy request has expired. Select the installation again.".into());
+        return Err(Message::new("error.copy_request_expired").into());
     };
     if *pending != token
         || change.client != request.view.client
         || change.selection.installed != request.name
     {
-        return Err("This copy request has expired. Select the installation again.".into());
+        return Err(Message::new("error.copy_request_expired").into());
     }
     request.view.check_target(&change.selection.target)?;
     let destination = change.commit(&repo, &scope, &source_name)?;
@@ -2266,7 +2300,7 @@ pub fn skills_preview_installation_move(
     desktop: State<'_, Desktop>,
     request: PlacementRequest,
     source_name: String,
-) -> Result<InstallationMovePreview, String> {
+) -> Result<InstallationMovePreview, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let (repo, scope) = request.view.context(&mut workspaces)?;
     let target = target(&repo, &scope, request.view.client)?;
@@ -2278,7 +2312,7 @@ pub fn skills_preview_installation_move(
         &request.name,
         &source_name,
     )?;
-    let installation_path = target.path(&request.name).map_err(message)?;
+    let installation_path = target.path(&request.name).map_err(Text::from_error)?;
     let source_path = change.source_path.clone();
     let token =
         workspaces.keep_skill_change(request.view.id, PendingChange::InstallationMove(change))?;
@@ -2301,7 +2335,7 @@ pub fn skills_preview_backup(
     desktop: State<'_, Desktop>,
     request: PlacementRequest,
     backup_name: String,
-) -> Result<BackupPreview, String> {
+) -> Result<BackupPreview, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let (repo, scope) = request.view.context(&mut workspaces)?;
     let change = BackupChange::prepare(
@@ -2316,7 +2350,7 @@ pub fn skills_preview_backup(
         .selection
         .target
         .path(&request.name)
-        .map_err(message)?;
+        .map_err(Text::from_error)?;
     let backup_path = change.destination.clone();
     let token = workspaces.keep_skill_change(request.view.id, PendingChange::Backup(change))?;
     Ok(BackupPreview {
@@ -2329,7 +2363,7 @@ pub fn skills_preview_backup(
 fn backup_context(
     desktop: &Desktop,
     request: &PlacementRequest,
-) -> Result<(Repository, Selection), String> {
+) -> Result<(Repository, Selection), Text> {
     let (repo, scope) = {
         let mut workspaces = desktop.workspaces.lock().map_err(message)?;
         request.view.context(&mut workspaces)?
@@ -2350,10 +2384,13 @@ pub struct InstallationBackups {
 pub async fn skills_list_backups(
     desktop: State<'_, Desktop>,
     request: PlacementRequest,
-) -> Result<InstallationBackups, String> {
+) -> Result<InstallationBackups, Text> {
     let (repo, selection) = backup_context(&desktop, &request)?;
     Ok(InstallationBackups {
-        installation_path: selection.target.path(&request.name).map_err(message)?,
+        installation_path: selection
+            .target
+            .path(&request.name)
+            .map_err(Text::from_error)?,
         names: installation_backups(&repo, &selection)?,
     })
 }
@@ -2363,7 +2400,7 @@ pub async fn skills_compare_backup(
     desktop: State<'_, Desktop>,
     request: PlacementRequest,
     backup_name: String,
-) -> Result<BackupComparison, String> {
+) -> Result<BackupComparison, Text> {
     let (repo, selection) = backup_context(&desktop, &request)?;
     compare_installation_backup(&repo, &selection, &backup_name)
 }
@@ -2375,7 +2412,7 @@ pub fn skills_promote_backup(
     backup_name: String,
     stamp: String,
     source_name: String,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let (repo, scope) = request.view.context(&mut workspaces)?;
     let placement = target(&repo, &scope, request.view.client)?;
@@ -2403,7 +2440,7 @@ pub fn skills_preview_backup_deletion(
     desktop: State<'_, Desktop>,
     request: PlacementRequest,
     backup_name: String,
-) -> Result<DeleteBackupPreview, String> {
+) -> Result<DeleteBackupPreview, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let (repo, scope) = request.view.context(&mut workspaces)?;
     let target = target(&repo, &scope, request.view.client)?;
@@ -2415,10 +2452,10 @@ pub fn skills_preview_backup_deletion(
         &request.name,
         &backup_name,
     )?;
-    let installation_path = target.path(&request.name).map_err(message)?;
+    let installation_path = target.path(&request.name).map_err(Text::from_error)?;
     let backup_path = repo
         .backup_destination(&request.name, &backup_name)
-        .map_err(message)?;
+        .map_err(Text::from_error)?;
     let token =
         workspaces.keep_skill_change(request.view.id, PendingChange::DeleteBackup(change))?;
     Ok(DeleteBackupPreview {
@@ -2432,7 +2469,7 @@ pub fn skills_preview_backup_deletion(
 pub async fn skills_recovery_backups(
     desktop: State<'_, Desktop>,
     request: SkillScopeRequest,
-) -> Result<Vec<RecoveryBackup>, String> {
+) -> Result<Vec<RecoveryBackup>, Text> {
     let (repo, scope) = {
         let mut workspaces = desktop.workspaces.lock().map_err(message)?;
         request.context(&mut workspaces)?
@@ -2447,15 +2484,15 @@ pub fn skills_preview_recovery(
     desktop: State<'_, Desktop>,
     request: PlacementRequest,
     backup_name: String,
-) -> Result<PendingRestore, String> {
+) -> Result<PendingRestore, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let (repo, scope) = request.view.context(&mut workspaces)?;
     let target = target(&repo, &scope, request.view.client)?;
     request.view.check_target(&target)?;
-    let snapshot = Snapshot::open(&repo, &request.name, &backup_name).map_err(message)?;
+    let snapshot = Snapshot::open(&repo, &request.name, &backup_name).map_err(Text::from_error)?;
     let selection = snapshot
         .recovery_selection(&repo, &target)
-        .map_err(message)?;
+        .map_err(Text::from_error)?;
     let (change, preview) =
         RestoreChange::preview(&repo, selection, request.view.client, snapshot)?;
     let token = workspaces.keep_skill_change(request.view.id, PendingChange::Restore(change))?;
@@ -2467,7 +2504,7 @@ pub fn skills_preview_restore(
     desktop: State<'_, Desktop>,
     request: PlacementRequest,
     backup_name: String,
-) -> Result<PendingRestore, String> {
+) -> Result<PendingRestore, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let (repo, scope) = request.view.context(&mut workspaces)?;
     let target = target(&repo, &scope, request.view.client)?;
@@ -2495,13 +2532,13 @@ pub fn skills_preview_rename(
     revision: u32,
     generation: u32,
     repository: String,
-) -> Result<RenamePreview, String> {
+) -> Result<RenamePreview, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     workspaces.check_skill_revision(revision)?;
     workspaces.global_skills.check(generation)?;
     let repo = Repository::configured(workspaces.profile()?)?;
     if repo.root != Path::new(&repository) {
-        return Err("Main Repository changed. Refresh and review the selection.".into());
+        return Err(Message::new("error.repository_changed").into());
     }
     let old_path = repo.source(&name)?;
     let new_path = repo.source(&new_name)?;
@@ -2529,7 +2566,7 @@ pub fn skills_preview_source_deletion(
     repository: PathBuf,
     revision: u32,
     generation: u32,
-) -> Result<SourceDeletionPreview, String> {
+) -> Result<SourceDeletionPreview, Text> {
     desktop
         .workspaces
         .lock()
@@ -2551,11 +2588,7 @@ pub struct SourceDeletionPreview {
 }
 
 #[tauri::command]
-pub fn skills_commit(
-    desktop: State<'_, Desktop>,
-    id: Option<u32>,
-    token: u32,
-) -> Result<(), String> {
+pub fn skills_commit(desktop: State<'_, Desktop>, id: Option<u32>, token: u32) -> Result<(), Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let repo = Repository::configured(workspaces.profile()?)?;
     let scope = workspaces.skill_scope(id)?;
@@ -2563,11 +2596,7 @@ pub fn skills_commit(
 }
 
 #[tauri::command]
-pub fn skills_cancel(
-    desktop: State<'_, Desktop>,
-    id: Option<u32>,
-    token: u32,
-) -> Result<(), String> {
+pub fn skills_cancel(desktop: State<'_, Desktop>, id: Option<u32>, token: u32) -> Result<(), Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     if let Ok(view) = workspaces.skill_view(id) {
         view.take(token);
@@ -2580,7 +2609,7 @@ pub fn skills_leave(
     desktop: State<'_, Desktop>,
     id: Option<u32>,
     generation: u32,
-) -> Result<(), String> {
+) -> Result<(), Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     if let Ok(view) = workspaces.skill_view(id) {
         view.advance(generation);
@@ -2595,7 +2624,7 @@ pub fn skills_list(
     client: ProjectClient,
     generation: u32,
     target_path: Option<PathBuf>,
-) -> Result<Inventory, String> {
+) -> Result<Inventory, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let view = workspaces.skill_view(id)?;
     view.advance(generation);
@@ -2604,7 +2633,9 @@ pub fn skills_list(
     let repo = Repository::configured(profile)?;
     let scope = workspaces.skill_scope(id)?;
     let default = target(&repo, &scope, client)?.root;
-    let registered = repo.registered_folders(scope.project()).map_err(message)?;
+    let registered = repo
+        .registered_folders(scope.project())
+        .map_err(Text::from_error)?;
     let mut paths = vec![default.clone()];
     let mut seen = BTreeSet::from([default.clone()]);
     let requested = target_path.unwrap_or_else(|| default.clone());
@@ -2635,7 +2666,11 @@ pub fn skills_list(
             registered_path: None,
             target_available: false,
             skills: Vec::new(),
-            diagnostics: vec![format!("Installation folder unavailable. {error}")],
+            diagnostics: vec![
+                Message::new("error.installation_unavailable")
+                    .with_text("detail", error)
+                    .into(),
+            ],
             revision: 0,
         },
         Err(error) => return Err(error),
@@ -2708,6 +2743,7 @@ mod tests {
             pending
                 .commit(&repo, &workspace)
                 .unwrap_err()
+                .to_string()
                 .contains("directory changed")
         );
         assert!(custom.join("guide/SKILL.md").is_file());
@@ -2931,7 +2967,10 @@ mod tests {
             let error = state
                 .commit_skill_change(None, token, &repo, &scope)
                 .unwrap_err();
-            assert!(error.contains("Changed since selection"), "{error}");
+            assert!(
+                error.to_string().contains("Changed since selection"),
+                "{error}"
+            );
             assert_eq!(fs::read(path).unwrap(), body);
             assert!(
                 state
@@ -2944,7 +2983,10 @@ mod tests {
         let error = state
             .commit_skill_change(None, token, &work, &scope)
             .unwrap_err();
-        assert!(error.contains("Main Repository changed"), "{error}");
+        assert!(
+            error.to_string().contains("Main Repository changed"),
+            "{error}"
+        );
         let token = preview(&mut state);
         state.switch_profile(Profile::Work, |_| Ok(())).unwrap();
         assert!(
@@ -3020,6 +3062,7 @@ mod tests {
             stale
                 .commit(&repo, &scope)
                 .unwrap_err()
+                .to_string()
                 .contains("Backup changed")
         );
         assert_eq!(
@@ -3097,8 +3140,20 @@ mod tests {
         );
         let (first_files, _) = first.restore_preview(&repo, &select(&a)).unwrap();
         let (second_files, _) = second.restore_preview(&repo, &select(&a)).unwrap();
-        assert_eq!(first_files, ["Restore · SKILL.md"]);
-        assert_eq!(second_files, ["Restore · SKILL.md", "Restore · notes.md"]);
+        assert_eq!(
+            first_files
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["Restore · SKILL.md"]
+        );
+        assert_eq!(
+            second_files
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["Restore · SKILL.md", "Restore · notes.md"]
+        );
         assert!(!installed.exists());
     }
 
@@ -3307,7 +3362,11 @@ mod tests {
         assert!(RestoreChange::prepare(&repo, select(), client, "global").is_err());
         let (stale, preview) = prepare().unwrap();
         assert_eq!(
-            preview.effects,
+            preview
+                .effects
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
             [
                 "Overwrite · SKILL.md",
                 "Overwrite · references/link",
@@ -3359,9 +3418,9 @@ mod tests {
         )
         .unwrap();
         let (_, high) = prepare().unwrap();
-        assert!(high.warning.unwrap().contains("High"));
+        assert!(high.warning.unwrap().to_string().contains("High"));
         fs::remove_file(backup_path.join("SKILL.md")).unwrap();
-        assert!(prepare().err().unwrap().contains("Critical"));
+        assert!(prepare().err().unwrap().to_string().contains("Critical"));
     }
 
     #[test]
@@ -3411,7 +3470,10 @@ mod tests {
         assert_eq!(
             compare_installation_backup(&repo, &selection, "first")
                 .unwrap()
-                .differences,
+                .differences
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
             [
                 "Modified · SKILL.md",
                 "Only in installation · references/new.md",
@@ -3468,6 +3530,7 @@ mod tests {
             BackupChange::prepare(&repo, &global, client, "guide", "review")
                 .err()
                 .unwrap()
+                .to_string()
                 .contains("Name already exists")
         );
         assert!(BackupChange::prepare(&repo, &project, client, "guide", "bad/name").is_err());
@@ -3480,6 +3543,7 @@ mod tests {
         assert!(
             old.commit(&repo, &project)
                 .unwrap_err()
+                .to_string()
                 .contains("Changed since selection")
         );
         assert!(!repo.root.join("backups/guide/another").exists());
@@ -3496,6 +3560,7 @@ mod tests {
             placeholder
                 .commit(&repo, &project)
                 .unwrap_err()
+                .to_string()
                 .contains("Name already exists")
         );
         assert_eq!(
@@ -3578,10 +3643,17 @@ mod tests {
         symlink(&outside, claude.path(name).unwrap()).unwrap();
         let unmanaged = inspect_installation(&repo, &claude, name).unwrap();
         assert_eq!(unmanaged.destination.as_deref(), outside.to_str());
-        assert!(unmanaged.report.err().unwrap().contains("ownership"));
+        assert!(
+            unmanaged
+                .report
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("ownership")
+        );
         symlink("missing-folder", claude.path("broken").unwrap()).unwrap();
         let broken = inspect_installation(&repo, &claude, "broken").unwrap();
-        assert!(broken.report.err().unwrap().contains("missing"));
+        assert!(broken.report.err().unwrap().to_string().contains("missing"));
         let removed = inspect_installation(&repo, &claude, "removed").unwrap();
         assert_eq!(
             removed.installation_path,
@@ -3649,6 +3721,7 @@ mod tests {
                 .context(&mut workspaces)
                 .err()
                 .unwrap()
+                .to_string()
                 .contains("Skills view changed")
         );
         assert!(request.check_target(&claude).is_err());
@@ -3795,7 +3868,13 @@ mod tests {
         let mut read_only = permissions.clone();
         read_only.set_readonly(true);
         fs::set_permissions(&file, read_only).unwrap();
-        assert!(save(None, false).err().unwrap().contains("read-only"));
+        assert!(
+            save(None, false)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("read-only")
+        );
         assert_eq!(fs::read_to_string(&file).unwrap(), "두 번째 외부 수정\n");
         fs::set_permissions(&file, permissions).unwrap();
         assert!(matches!(save(None, false).unwrap(), EditorChange::Saved { text } if text == mine));
@@ -3903,7 +3982,8 @@ mod tests {
             assert_eq!(result.risk, format!("{:?}", finding.risk));
             assert_eq!(result.category, finding.category);
             assert_eq!(result.path, finding.path.display().to_string());
-            assert_eq!(result.message, finding.message);
+            assert_eq!(result.message, finding.message.to_string());
+            assert_eq!(result.text.key, finding.message.key);
         }
         assert!(
             report
@@ -4202,19 +4282,19 @@ mod tests {
             ("review-notes", "Source already exists"),
         ] {
             let result = workspaces.create_skill(name, &work.root, revision, configured);
-            assert!(matches!(result, Err(message) if message.contains(error)));
+            assert!(matches!(result, Err(message) if message.to_string().contains(error)));
         }
         let wrong_repository =
             workspaces.create_skill("release-notes", &personal.root, revision, configured);
         assert!(
-            matches!(wrong_repository, Err(message) if message.contains("Main Repository changed"))
+            matches!(wrong_repository, Err(message) if message.to_string().contains("Main Repository changed"))
         );
         workspaces
             .switch_profile(Profile::Personal, |_| Ok(()))
             .unwrap();
         let stale = workspaces.create_skill("release-notes", &work.root, revision, configured);
         assert!(
-            matches!(stale, Err(message) if message.contains("Profile or Main Repository changed"))
+            matches!(stale, Err(message) if message.to_string().contains("Profile or Main Repository changed"))
         );
         assert_eq!(reopened.index().unwrap(), Some(index));
         assert_eq!(reopened.source_stamp("review-notes").unwrap(), stamp);
@@ -4280,6 +4360,7 @@ mod tests {
             state
                 .export_skill_archive(&stale, name, &personal.root, revision, |_| Ok(work.clone()))
                 .unwrap_err()
+                .to_string()
                 .contains("Main Repository changed")
         );
         state.switch_profile(Profile::Work, |_| Ok(())).unwrap();
@@ -4287,6 +4368,7 @@ mod tests {
             state
                 .export_skill_archive(&stale, name, &personal.root, revision, configured)
                 .unwrap_err()
+                .to_string()
                 .contains("Profile or Main Repository changed")
         );
         let work_revision = state.skill_repository_revision;
@@ -4299,6 +4381,7 @@ mod tests {
                     personal.clone()
                 ))
                 .unwrap_err()
+                .to_string()
                 .contains("Profile or Main Repository changed")
         );
         assert!(!stale.exists());
@@ -4358,6 +4441,7 @@ mod tests {
             duplicate
                 .err()
                 .unwrap()
+                .to_string()
                 .contains("already exists: review-notes")
         );
         let moved = workspaces.import_skill_archive(
@@ -4367,7 +4451,13 @@ mod tests {
             revision,
             configured,
         );
-        assert!(moved.err().unwrap().contains("Main Repository changed"));
+        assert!(
+            moved
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Main Repository changed")
+        );
         workspaces
             .switch_profile(Profile::Personal, |_| Ok(()))
             .unwrap();
@@ -4377,6 +4467,7 @@ mod tests {
             stale
                 .err()
                 .unwrap()
+                .to_string()
                 .contains("Profile or Main Repository changed")
         );
         assert_eq!(repo.index().unwrap(), Some(index));
@@ -4491,16 +4582,23 @@ mod tests {
         std::fs::create_dir_all(parent.join("nested")).unwrap();
         std::fs::write(parent.join("nested/SKILL.md"), manifest).unwrap();
         let missing = workspaces.import_skill_folder(&parent, &work, revision, configured);
-        assert!(missing.err().unwrap().contains("SKILL.md"));
+        assert!(missing.err().unwrap().to_string().contains("SKILL.md"));
         let duplicate = workspaces.import_skill_folder(&input, &work, revision, configured);
         assert!(
             duplicate
                 .err()
                 .unwrap()
+                .to_string()
                 .contains("already exists: review-notes")
         );
         let moved = workspaces.import_skill_folder(&parent, &personal, revision, configured);
-        assert!(moved.err().unwrap().contains("Main Repository changed"));
+        assert!(
+            moved
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Main Repository changed")
+        );
         workspaces
             .switch_profile(Profile::Personal, |_| Ok(()))
             .unwrap();
@@ -4509,6 +4607,7 @@ mod tests {
             stale
                 .err()
                 .unwrap()
+                .to_string()
                 .contains("Profile or Main Repository changed")
         );
         assert_eq!(std::fs::read(index).unwrap(), before);
@@ -4564,6 +4663,7 @@ mod tests {
             rename("occupied")
                 .err()
                 .unwrap()
+                .to_string()
                 .contains(&repo.source("occupied").unwrap().display().to_string())
         );
         let collision = global_copy.path("atlas").unwrap();
@@ -4572,6 +4672,7 @@ mod tests {
             rename("atlas")
                 .err()
                 .unwrap()
+                .to_string()
                 .contains(&collision.display().to_string())
         );
         fs::remove_dir(&collision).unwrap();
@@ -4595,6 +4696,7 @@ mod tests {
             scope_stale
                 .commit(&repo, root.clone(), &[(2, b)])
                 .unwrap_err()
+                .to_string()
                 .contains("open workspaces changed")
         );
         fs::write(&a_file, "later edit").unwrap();
@@ -4602,6 +4704,7 @@ mod tests {
             stale
                 .commit(&repo, root.clone(), &opened)
                 .unwrap_err()
+                .to_string()
                 .contains("Changed since selection")
         );
         assert!(source.is_dir());
@@ -4615,7 +4718,12 @@ mod tests {
         fs::set_permissions(records_dir, fs::Permissions::from_mode(0o500)).unwrap();
         let result = denied.commit(&repo, root.clone(), &opened);
         fs::set_permissions(records_dir, original).unwrap();
-        assert!(result.unwrap_err().contains("Permission denied"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Permission denied")
+        );
         assert_eq!(fs::read(&index_path).unwrap(), index);
         assert!(source.is_dir());
         assert!(!collision.exists());
@@ -4774,6 +4882,7 @@ mod tests {
                     outdated
                         .commit(&repo, scope)
                         .unwrap_err()
+                        .to_string()
                         .contains("Changed since selection")
                 );
                 let convert = change(Action::ConvertToLink).unwrap();
@@ -4788,7 +4897,12 @@ mod tests {
                     fs::set_permissions(records_dir, fs::Permissions::from_mode(0o500)).unwrap();
                     let denied = convert.commit(&repo, scope);
                     fs::set_permissions(records_dir, permissions).unwrap();
-                    assert!(denied.unwrap_err().contains("Permission denied"));
+                    assert!(
+                        denied
+                            .unwrap_err()
+                            .to_string()
+                            .contains("Permission denied")
+                    );
                     assert!(path.symlink_metadata().unwrap().is_dir());
                     assert_eq!(fs::read_to_string(&guide).unwrap(), "late local change");
                     assert_eq!(records(), initial_record);
@@ -4820,6 +4934,7 @@ mod tests {
                     outdated
                         .commit(&repo, scope)
                         .unwrap_err()
+                        .to_string()
                         .contains("Changed since selection")
                 );
                 assert_eq!(fs::read_link(&path).unwrap(), source);
@@ -5004,17 +5119,27 @@ mod tests {
                 let before = selection();
                 let preview = || prepare(&repo, scope, client, name, Action::SyncCopy).unwrap();
                 let effects = |change: &Change| {
-                    serde_json::to_value(change.source_preview.as_ref().unwrap()).unwrap()["effects"].clone()
+                    change
+                        .source_preview
+                        .as_ref()
+                        .unwrap()
+                        .effects
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
                 };
 
                 let original = preview();
-                assert_eq!(effects(&original), serde_json::json!(expected));
+                assert_eq!(effects(&original), expected);
                 assert_eq!(selection(), before);
                 fs::write(source.join("late.md"), "latest source").unwrap();
                 assert!(
                     original
                         .commit(&repo, scope)
                         .unwrap_err()
+                        .to_string()
                         .contains("Changed since selection")
                 );
                 assert_eq!(
@@ -5022,12 +5147,7 @@ mod tests {
                     "local only"
                 );
                 let refreshed = preview();
-                assert!(
-                    effects(&refreshed)
-                        .as_array()
-                        .unwrap()
-                        .contains(&serde_json::json!("Add · late.md"))
-                );
+                assert!(effects(&refreshed).contains(&"Add · late.md".to_string()));
                 refreshed.commit(&repo, scope).unwrap();
                 assert_eq!(repo.inspect(&target, name).unwrap().state, "In sync");
                 assert_eq!(
@@ -5061,9 +5181,9 @@ mod tests {
         assert_eq!(
             preview["effects"],
             serde_json::json!([
-                "Overwrite · alias",
-                "Overwrite · type-change",
-                "Delete · type-change/old.md",
+                {"key": "effect.overwrite", "args": {"path": "alias"}},
+                {"key": "effect.overwrite", "args": {"path": "type-change"}},
+                {"key": "effect.delete", "args": {"path": "type-change/old.md"}},
             ])
         );
         change.commit(&repo, scope).unwrap();
@@ -5121,7 +5241,12 @@ mod tests {
         std::fs::set_permissions(records_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
         let result = attempt.commit(&repo, &global);
         std::fs::set_permissions(records_dir, permissions).unwrap();
-        assert!(result.unwrap_err().contains("Permission denied"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Permission denied")
+        );
         let linked = claude.path("example").unwrap();
         assert!(linked.symlink_metadata().is_err());
         assert_eq!(record(), before);
@@ -5207,7 +5332,12 @@ mod tests {
             std::fs::set_permissions(records_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
             let result = change.commit(&repo, &global);
             std::fs::set_permissions(records_dir, permissions.clone()).unwrap();
-            assert!(result.unwrap_err().contains("Permission denied"));
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Permission denied")
+            );
         };
         attempt(Action::Install);
         assert!(!codex.join("example").exists());
@@ -5331,7 +5461,7 @@ mod tests {
         assert_eq!(Profile::last_used(home).unwrap(), Profile::Personal);
         assert!(state.check_skill_revision(revision).is_ok());
         assert!(state.folders[&1].skills.pending.is_some());
-        let save = |profile: Profile| profile.select(home).map_err(message);
+        let save = |profile: Profile| profile.select(home).map_err(Text::from_error);
         state.switch_profile(Profile::Work, save).unwrap();
         assert_eq!(state.profile().unwrap(), Profile::Work);
         assert_eq!(Profile::last_used(home).unwrap(), Profile::Work);
@@ -5386,14 +5516,14 @@ mod tests {
             },
         );
         let failure = workspaces.choose_repository(&second, None, |_| Err("Cannot save".into()));
-        assert_eq!(failure.unwrap_err(), "Cannot save");
+        assert_eq!(failure.unwrap_err().to_string(), "Cannot save");
         assert_eq!(Profile::Personal.saved_root(&home).unwrap(), first);
         assert!(workspaces.folder_mut(1).unwrap().skills.pending.is_some());
         let change = |workspaces: &mut crate::Workspaces, path: &Path| {
             workspaces.choose_repository(path, None, |repo| {
                 Profile::Personal
                     .remember_root(&home, &repo.root)
-                    .map_err(message)
+                    .map_err(Text::from_error)
             })
         };
         change(&mut workspaces, &second).unwrap();

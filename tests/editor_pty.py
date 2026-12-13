@@ -29,10 +29,20 @@ DELETE = b"\x1b[3~"
 
 
 class Terminal:
-    def __init__(self, *paths, fixture=True, bare=False, shell=False, agent=None, cwd=None):
+    def __init__(self, *paths, fixture=True, bare=False, shell=False, agent=None, cwd=None, columns=140):
         args = [str(BINARY)] if bare else [str(BINARY), "workspace", *map(str, paths)]
         env = os.environ.copy()
         env.setdefault("BURIM_SKILLS_HOME", _TEST_HOME.name)
+        settings_home = Path(env["BURIM_SKILLS_HOME"]).resolve()
+        temp_roots = {Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve()}
+        if not agent and any(root in settings_home.parents for root in temp_roots):
+            language = settings_home / "Library/Application Support/Burim/language.json"
+            language.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with language.open("x") as file:
+                    file.write('"en"')
+            except FileExistsError:
+                pass
         env["TERM"] = "xterm-256color"
         if fixture and not bare:
             args += ["--codex", str(ROOT / "tests/fixtures/codex")]
@@ -44,7 +54,7 @@ class Terminal:
             args = [which(agent)]
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
-            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 140, 0, 0))
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
             if cwd:
                 os.chdir(cwd)
             os.execve(args[0], args, env)

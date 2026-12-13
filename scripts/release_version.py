@@ -20,9 +20,9 @@ def read_json(path):
 
 
 def release_version(tag):
-    if not re.fullmatch(r"v\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag):
-        raise ValueError(f"Invalid release tag: {tag!r}. Use v.MAJOR.MINOR.PATCH.")
-    version = tag[2:]
+    if not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag):
+        raise ValueError(f"Invalid release tag: {tag!r}. Use vMAJOR.MINOR.PATCH.")
+    version = tag[1:]
 
     for folder, name in (("", "burim"), ("desktop/src-tauri/", "burim-desktop")):
         manifest = folder + "Cargo.toml"

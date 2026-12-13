@@ -1,77 +1,77 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-language-loading>
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Burim</title>
   </head>
   <body>
-    <aside class="sidebar" aria-label="Workspaces">
+    <aside class="sidebar" aria-label="Workspaces" data-i18n-aria="ui.workspaces">
       <div class="sidebar-heading">
-        <h1>Workspaces</h1>
+        <h1 data-i18n="ui.workspaces">Workspaces</h1>
         <div class="sidebar-actions">
-          <button id="recent-toggle" aria-expanded="false" aria-controls="recent-folders">Recent folders</button>
-          <button id="open">Open folder</button>
+          <button id="recent-toggle" aria-expanded="false" aria-controls="recent-folders" data-i18n="ui.recent_folders">Recent folders</button>
+          <button id="open" data-i18n="ui.open_folder">Open folder</button>
         </div>
       </div>
-      <section id="pending" aria-label="Codex requests" hidden>
-        <h2>Codex requests</h2>
+      <section id="pending" aria-label="Codex requests" data-i18n-aria="ui.codex_requests" hidden>
+        <h2 data-i18n="ui.codex_requests">Codex requests</h2>
         <ul id="requests"></ul>
       </section>
-      <ul id="workspaces" aria-label="Open folders"></ul>
+      <ul id="workspaces" aria-label="Open folders" data-i18n-aria="ui.open_folders"></ul>
       <div class="sidebar-utilities">
-      <section id="recent-folders" aria-label="Recent folders" hidden>
+      <section id="recent-folders" aria-label="Recent folders" data-i18n-aria="ui.recent_folders" hidden>
         <h2 id="recent-profile">Recent folders</h2>
         <p id="recent-status" role="status"></p>
         <p id="recent-error" role="alert" hidden></p>
         <ul id="recent-list"></ul>
-        <button id="recent-cancel">Close recent folders</button>
+        <button id="recent-cancel" data-i18n="ui.close_recent">Close recent folders</button>
       </section>
-      <section id="plugins" aria-label="Plugins" hidden>
+      <section id="plugins" aria-label="Plugins" data-i18n-aria="ui.plugins" hidden>
         <p id="plugins-profile"></p>
-        <button id="plugins-register">Register local package…</button>
+        <button id="plugins-register" data-i18n="ui.register_package">Register local package…</button>
         <p id="plugins-notice" role="status" hidden></p>
         <p id="plugins-error" role="alert" hidden></p>
         <ul id="plugins-list"></ul>
       </section>
-      <nav class="global-tools" aria-label="Global tools">
-        <button id="global-skills-view" class="workspace" aria-pressed="false" aria-controls="global-skills">Global Skills</button>
-        <button id="plugins-toggle" class="workspace" aria-expanded="false" aria-controls="plugins">Plugins</button>
+      <nav class="global-tools" aria-label="Global tools" data-i18n-aria="ui.global_tools">
+        <button id="global-skills-view" class="workspace" aria-pressed="false" aria-controls="global-skills" data-i18n="ui.global_skills">Global Skills</button>
+        <button id="plugins-toggle" class="workspace" aria-expanded="false" aria-controls="plugins" data-i18n="ui.plugins">Plugins</button>
       </nav>
       </div>
     </aside>
     <main>
       <div id="tab-bar" hidden>
-        <div id="workspace-tabs" role="tablist" aria-label="Open workspaces"></div>
-        <button id="close">Close workspace</button>
+        <div id="workspace-tabs" role="tablist" aria-label="Open workspaces" data-i18n-aria="ui.open_workspaces"></div>
+        <button id="close" data-i18n="ui.close_workspace">Close workspace</button>
       </div>
       <header id="workspace-bar" hidden>
         <div id="path" tabindex="0"></div>
         <div class="workspace-actions">
-          <button id="terminal-view" aria-pressed="true">Terminal</button>
+          <button id="terminal-view" aria-pressed="true" data-i18n="ui.terminal">Terminal</button>
           <button id="codex-view" aria-pressed="false">Codex</button>
-          <button id="editor-view" aria-pressed="false">Editor</button>
-          <button id="skills-view" aria-pressed="false">Skills</button>
+          <button id="editor-view" aria-pressed="false" data-i18n="ui.editor">Editor</button>
+          <button id="skills-view" aria-pressed="false" data-i18n="ui.skills">Skills</button>
         </div>
       </header>
       <div id="error" role="alert" hidden></div>
       <section id="empty">
-        <h2>Open a workspace</h2>
-        <p>Choose a folder to start a terminal.</p>
-        <button id="open-empty" class="primary">Open folder</button>
+        <h2 data-i18n="ui.open_workspace">Open a workspace</h2>
+        <p data-i18n="ui.open_workspace_help">Choose a folder to start a terminal.</p>
+        <button id="open-empty" class="primary" data-i18n="ui.open_folder">Open folder</button>
       </section>
       <section id="global-skills" aria-labelledby="global-skills-title" hidden>
-        <header><h2 id="global-skills-title">Global Skills</h2></header>
+        <header><h2 id="global-skills-title" data-i18n="ui.global_skills">Global Skills</h2></header>
       </section>
       <div id="panels"></div>
     </main>
     <dialog id="confirm">
       <form method="dialog">
         <h2 id="confirm-title"></h2>
-        <p>Running terminals and Codex sessions in this selection will end.</p>
+        <p data-i18n="ui.close_workspace_warning">Running terminals and Codex sessions in this selection will end.</p>
         <p id="confirm-paths"></p>
         <div class="dialog-buttons">
-          <button value="cancel" autofocus>Cancel</button>
+          <button value="cancel" autofocus data-i18n="ui.cancel">Cancel</button>
           <button class="danger" value="confirm" id="confirm-action">Close</button>
         </div>
       </form>
@@ -80,50 +80,50 @@
       <form method="dialog">
         <h2 id="plugin-remove-title"></h2>
         <p id="plugin-remove-path"></p>
-        <p id="plugin-remove-scope">This removes the registration from Personal and Work. The package files stay in this folder.</p>
+        <p id="plugin-remove-scope" data-i18n="ui.remove_plugin_warning">This removes the registration from Personal and Work. The package files stay in this folder.</p>
         <div class="dialog-buttons">
-          <button value="cancel" autofocus>Cancel</button>
-          <button class="danger" value="remove">Remove registration</button>
+          <button value="cancel" autofocus data-i18n="ui.cancel">Cancel</button>
+          <button class="danger" value="remove" data-i18n="ui.remove_registration">Remove registration</button>
         </div>
       </form>
     </dialog>
     <dialog id="skill-create-dialog" aria-labelledby="skill-create-title">
       <form method="dialog">
-        <h2 id="skill-create-title">Create skill</h2>
-        <label for="skill-create-name">Skill name</label>
+        <h2 id="skill-create-title" data-i18n="ui.create_skill">Create skill</h2>
+        <label for="skill-create-name" data-i18n="ui.skill_name">Skill name</label>
         <input id="skill-create-name" type="text" required autofocus>
         <div class="dialog-buttons">
-          <button id="skill-create-cancel" type="button">Cancel</button>
-          <button class="primary" value="confirm">Create</button>
+          <button id="skill-create-cancel" type="button" data-i18n="ui.cancel">Cancel</button>
+          <button class="primary" value="confirm" data-i18n="ui.create">Create</button>
         </div>
       </form>
     </dialog>
     <dialog id="skill-archive-dialog" aria-labelledby="skill-archive-title">
       <form method="dialog">
-        <h2 id="skill-archive-title">Import skill archive</h2>
-        <label for="skill-archive-name">Save as</label>
+        <h2 id="skill-archive-title" data-i18n="ui.import_archive">Import skill archive</h2>
+        <label for="skill-archive-name" data-i18n="ui.save_as">Save as</label>
         <input id="skill-archive-name" type="text" required autofocus>
         <div class="dialog-buttons">
-          <button id="skill-archive-cancel" type="button">Cancel</button>
-          <button class="primary" value="confirm">Import</button>
+          <button id="skill-archive-cancel" type="button" data-i18n="ui.cancel">Cancel</button>
+          <button class="primary" value="confirm" data-i18n="ui.import">Import</button>
         </div>
       </form>
     </dialog>
     <dialog id="skill-github-dialog" aria-labelledby="skill-github-title" aria-describedby="skill-github-destination">
       <form>
-        <h2 id="skill-github-title">Import from GitHub</h2>
+        <h2 id="skill-github-title" data-i18n="ui.import_github">Import from GitHub</h2>
         <p id="skill-github-destination"></p>
-        <label for="skill-github-url">GitHub repository or folder URL</label>
+        <label for="skill-github-url" data-i18n="ui.github_url">GitHub repository or folder URL</label>
         <input id="skill-github-url" type="url" required autofocus>
-        <button id="skill-github-find" type="submit">Find skills</button>
+        <button id="skill-github-find" type="submit" data-i18n="ui.find_skills">Find skills</button>
         <div id="skill-github-candidates" hidden>
-          <label for="skill-github-choice">Skill folder</label>
+          <label for="skill-github-choice" data-i18n="ui.skill_folder">Skill folder</label>
           <select id="skill-github-choice"></select>
         </div>
         <p id="skill-github-status" role="status"></p>
         <div class="dialog-buttons">
-          <button id="skill-github-cancel" type="button">Cancel</button>
-          <button id="skill-github-import" class="primary" type="button" disabled>Import</button>
+          <button id="skill-github-cancel" type="button" data-i18n="ui.cancel">Cancel</button>
+          <button id="skill-github-import" class="primary" type="button" disabled data-i18n="ui.import">Import</button>
         </div>
       </form>
     </dialog>
@@ -133,48 +133,48 @@
       <p id="skill-diagnostics-status" role="status"></p>
       <ul id="skill-diagnostics-results"></ul>
       <div class="dialog-buttons">
-        <button id="skill-diagnostics-close" type="button" autofocus>Close diagnostics</button>
-        <button id="skill-diagnostics-recheck" type="button">Run again</button>
+        <button id="skill-diagnostics-close" type="button" autofocus data-i18n="ui.close_diagnostics">Close diagnostics</button>
+        <button id="skill-diagnostics-recheck" type="button" data-i18n="ui.check_again">Run again</button>
       </div>
     </dialog>
     <dialog id="skill-source-dialog" aria-labelledby="skill-source-title" aria-describedby="skill-source-context">
       <h2 id="skill-source-title"></h2>
       <p id="skill-source-context"></p>
-      <label for="skill-source-file">Source file</label>
+      <label for="skill-source-file" data-i18n="ui.source_file">Source file</label>
       <select id="skill-source-file"></select>
       <p id="skill-source-status" role="status"></p>
-      <textarea id="skill-source-text" aria-label="File contents" spellcheck="false" hidden></textarea>
+      <textarea id="skill-source-text" aria-label="File contents" data-i18n-aria="ui.file_contents" spellcheck="false" hidden></textarea>
       <div class="dialog-buttons">
-        <button id="skill-source-close" type="button" autofocus>Close source</button>
-        <button id="skill-source-save" class="primary" type="button" disabled>Save</button>
+        <button id="skill-source-close" type="button" autofocus data-i18n="ui.close_source">Close source</button>
+        <button id="skill-source-save" class="primary" type="button" disabled data-i18n="ui.save">Save</button>
       </div>
     </dialog>
     <dialog id="unsaved" aria-labelledby="unsaved-title">
       <form method="dialog">
-        <h2 id="unsaved-title">Save changes?</h2>
+        <h2 id="unsaved-title" data-i18n="ui.save_changes">Save changes?</h2>
         <p></p>
         <div class="dialog-buttons">
-          <button value="cancel" autofocus>Cancel</button>
-          <button value="discard" class="danger">Discard</button>
-          <button value="save" class="primary">Save</button>
+          <button value="cancel" autofocus data-i18n="ui.cancel">Cancel</button>
+          <button value="discard" class="danger" data-i18n="ui.discard">Discard</button>
+          <button value="save" class="primary" data-i18n="ui.save">Save</button>
         </div>
       </form>
     </dialog>
     <dialog id="file-conflict" aria-labelledby="conflict-title">
       <form method="dialog">
-        <h2 id="conflict-title">File changed on disk</h2>
+        <h2 id="conflict-title" data-i18n="ui.file_changed">File changed on disk</h2>
         <p class="conflict-path"></p>
         <div class="conflict-versions">
-          <section><h3>Your edits</h3><pre class="editor-version" tabindex="0"></pre></section>
-          <section><h3>On disk</h3><pre class="disk-version" tabindex="0"></pre></section>
+          <section><h3 data-i18n="ui.your_edits">Your edits</h3><pre class="editor-version" tabindex="0"></pre></section>
+          <section><h3 data-i18n="ui.on_disk">On disk</h3><pre class="disk-version" tabindex="0"></pre></section>
         </div>
         <div class="dialog-buttons">
-          <button value="cancel" autofocus>Continue editing</button>
-          <button value="disk">Load disk version</button>
-          <button value="save" class="danger">Save my edits</button>
+          <button value="cancel" autofocus data-i18n="ui.continue_editing">Continue editing</button>
+          <button value="disk" data-i18n="ui.load_disk">Load disk version</button>
+          <button value="save" class="danger" data-i18n="ui.save_edits">Save my edits</button>
         </div>
       </form>
     </dialog>
-    <script type="module" src="/src/main.js"></script>
+    <script type="module" src="/src/bootstrap.js"></script>
   </body>
 </html>

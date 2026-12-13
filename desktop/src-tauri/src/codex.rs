@@ -1,5 +1,6 @@
 use super::{Desktop, message, project_path};
-use crate::session::{self, Event, Mode, Output};
+use crate::i18n::{Message, Text};
+use crate::session::{self, Event, Mode, Output, SessionStatus};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
@@ -18,17 +19,19 @@ pub(super) struct ManagedCodex {
 #[serde(tag = "event", content = "data", rename_all = "camelCase")]
 pub(super) enum CodexEvent {
     Text(String),
-    Error(String),
-    Status(String),
+    Notice(Message),
+    Error(Text),
+    Request(Vec<Text>),
+    Status { status: SessionStatus },
     Pending(Vec<Request>),
-    Ended(Option<String>),
+    Ended(Option<Text>),
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct Request {
     pub(super) key: u64,
     pub(super) kind: &'static str,
-    details: String,
+    details: Vec<Text>,
 }
 
 fn executable() -> PathBuf {
@@ -56,7 +59,7 @@ impl ManagedCodex {
         executable: PathBuf,
         directory: PathBuf,
         mut output: impl FnMut(CodexEvent) + Send + 'static,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Text> {
         let (input, events) = mpsc::channel();
         let transport = input.clone();
         let pending = Arc::new(Mutex::new(Vec::new()));
@@ -73,8 +76,10 @@ impl ManagedCodex {
                     |event| {
                         let event = match event {
                             Output::Text(text) => CodexEvent::Text(text),
+                            Output::Notice(message) => CodexEvent::Notice(message),
                             Output::Error(text) => CodexEvent::Error(text),
-                            Output::Status(status) => CodexEvent::Status(status),
+                            Output::Status(status) => CodexEvent::Status { status },
+                            Output::Request(request) => CodexEvent::Request(request.details),
                             Output::Pending(requests) => CodexEvent::Pending(
                                 requests
                                     .into_iter()
@@ -133,7 +138,7 @@ impl Drop for ManagedCodex {
     }
 }
 
-fn input_for(desktop: &Desktop, workspace: u32, session: u32) -> Result<Sender<Event>, String> {
+fn input_for(desktop: &Desktop, workspace: u32, session: u32) -> Result<Sender<Event>, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     workspaces
         .folder_mut(workspace)?
@@ -141,7 +146,7 @@ fn input_for(desktop: &Desktop, workspace: u32, session: u32) -> Result<Sender<E
         .as_ref()
         .filter(|codex| codex.id == session && codex.running())
         .map(|codex| codex.input.clone())
-        .ok_or_else(|| "This Codex session has ended.".into())
+        .ok_or_else(|| Message::new("error.session_closed").into())
 }
 
 #[tauri::command]
@@ -149,12 +154,12 @@ pub(super) fn start_codex(
     desktop: State<'_, Desktop>,
     workspace: u32,
     output: Channel<CodexEvent>,
-) -> Result<u32, String> {
+) -> Result<u32, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let session = workspaces.next_session;
     let folder = workspaces.folder_mut(workspace)?;
     if folder.codex.as_ref().is_some_and(ManagedCodex::running) {
-        return Err("This workspace already has a running Codex session.".into());
+        return Err(Message::new("error.session_running").into());
     }
     let directory = project_path::project_directory(Path::new(&folder.path))?;
     folder.codex = Some(ManagedCodex::spawn(
@@ -175,17 +180,17 @@ pub(super) fn send_codex_message(
     workspace: u32,
     session: u32,
     text: String,
-) -> Result<(), String> {
+) -> Result<(), Text> {
     let text = text.trim();
     if text.is_empty() {
-        return Err("Enter a message for Codex.".into());
+        return Err(Message::new("error.empty_message").into());
     }
     if text == "/quit" || text == "/answer" || text.starts_with("/answer ") {
-        return Err("Use the session or request controls for this action.".into());
+        return Err(Message::new("error.use_request_controls").into());
     }
     input_for(&desktop, workspace, session)?
         .send(Event::Input(Ok(text.to_owned())))
-        .map_err(|_| "This Codex session has ended.".into())
+        .map_err(|_| Message::new("error.session_closed").into())
 }
 
 #[tauri::command]
@@ -195,7 +200,7 @@ pub(super) async fn answer_codex_request(
     session: u32,
     key: u64,
     text: String,
-) -> Result<(), String> {
+) -> Result<(), Text> {
     let input = input_for(&desktop, workspace, session)?;
     let (reply, result) = mpsc::channel();
     input
@@ -204,11 +209,11 @@ pub(super) async fn answer_codex_request(
             text,
             reply: Some(reply),
         })
-        .map_err(|_| "This Codex session has ended.".to_owned())?;
+        .map_err(|_| Message::new("error.session_closed"))?;
     tauri::async_runtime::spawn_blocking(move || {
         result
             .recv()
-            .map_err(|_| "The Codex session ended before the answer was sent.".to_owned())?
+            .map_err(|_| Message::new("error.answer_undelivered"))?
     })
     .await
     .map_err(message)?
@@ -219,11 +224,11 @@ pub(super) fn stop_codex(
     desktop: State<'_, Desktop>,
     workspace: u32,
     session: u32,
-) -> Result<(), String> {
+) -> Result<(), Text> {
     let input = input_for(&desktop, workspace, session)?;
     input
         .send(Event::InputClosed)
-        .map_err(|_| "This Codex session has ended.".into())
+        .map_err(|_| Message::new("error.session_closed").into())
 }
 
 #[cfg(test)]
@@ -257,10 +262,15 @@ mod tests {
             let _ = send.send(event);
         })
         .unwrap();
-        wait(
-            &events,
-            |event| matches!(event, CodexEvent::Status(s) if s == "ready"),
-        );
+        wait(&events, |event| {
+            matches!(
+                event,
+                CodexEvent::Status {
+                    status: SessionStatus::Ready,
+                    ..
+                }
+            )
+        });
         (codex, events)
     }
 
@@ -280,7 +290,7 @@ mod tests {
         requests[0].key
     }
 
-    fn respond(codex: &ManagedCodex, key: u64, text: &str) -> Result<(), String> {
+    fn respond(codex: &ManagedCodex, key: u64, text: &str) -> Result<(), Text> {
         let (reply, received) = mpsc::channel();
         codex
             .input
@@ -302,7 +312,7 @@ mod tests {
         );
         wait(
             events,
-            |event| matches!(event, CodexEvent::Status(status) if status == "turn completed"),
+            |event| matches!(event, CodexEvent::Status { status: SessionStatus::Turn(status), .. } if status == "completed"),
         );
     }
 
@@ -316,7 +326,12 @@ mod tests {
         let key_a = next_pending(&a_events, "question");
         let key_b = next_pending(&b_events, "question");
         assert_eq!(key_a, key_b);
-        assert!(respond(&a, key_a, " ").is_err());
+        assert_eq!(
+            respond(&a, key_a, " ")
+                .unwrap_err()
+                .render(crate::i18n::Locale::Ko),
+            "이 답변을 받을 수 있는 대기 요청이 없습니다."
+        );
         respond(&a, key_a, "Alpha").unwrap();
         assert!(respond(&a, key_a, "Duplicate").is_err());
         result(&a_events, "duplicate ask accepted Alpha");

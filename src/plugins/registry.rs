@@ -1,3 +1,4 @@
+use crate::i18n::Message;
 use crate::skills::profiles::Profile;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
@@ -24,26 +25,26 @@ pub struct Manifest {
 impl Manifest {
     fn read(root: &Path) -> Result<Self> {
         let path = root.join("plugin.json");
-        let meta =
-            fs::metadata(&path).map_err(|error| format!("Cannot read plugin.json: {error}"))?;
+        let meta = fs::metadata(&path).map_err(|error| {
+            Message::new("plugins.read_manifest").with("detail", error.to_string())
+        })?;
         if !meta.is_file() || meta.len() > 64 * 1024 {
-            return Err("Expected a regular plugin.json up to 64 KiB".into());
+            return Err(Message::new("plugins.manifest_size").into());
         }
         let manifest: Self = serde_json::from_slice(&fs::read(path)?)?;
         for field in [&manifest.id, &manifest.name, &manifest.description] {
             if field.trim().is_empty() || field.chars().any(char::is_control) {
-                return Err("Invalid plugin id, name or description".into());
+                return Err(Message::new("plugins.invalid_fields").into());
             }
         }
         Ok(manifest)
     }
     pub fn compatible(&self) -> Result<()> {
         if self.version != 1 || self.hook != "alert-title" {
-            return Err(format!(
-                "Incompatible contract: {} v{} (expected alert-title v1)",
-                self.hook, self.version
-            )
-            .into());
+            return Err(Message::new("plugins.contract")
+                .with("hook", &self.hook)
+                .with("version", self.version.to_string())
+                .into());
         }
         Ok(())
     }
@@ -53,12 +54,12 @@ impl Manifest {
             .components()
             .any(|part| !matches!(part, Component::Normal(_)))
         {
-            return Err("Executable must be a relative path inside the package".into());
+            return Err(Message::new("plugins.relative_executable").into());
         }
         let path = root.join(&self.executable).canonicalize()?;
         let meta = fs::metadata(&path)?;
         if !path.starts_with(root) || !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
-            return Err("Expected an executable file inside the package".into());
+            return Err(Message::new("plugins.executable_required").into());
         }
         Ok(path)
     }
@@ -106,7 +107,7 @@ impl Entry {
         let current = Manifest::read(&self.root)?;
         current.compatible()?;
         if current != self.manifest {
-            return Err("Package declaration changed. Remove and register it again.".into());
+            return Err(Message::new("plugins.declaration_changed").into());
         }
         current.program(&self.root)
     }
@@ -125,7 +126,7 @@ fn read(path: &Path) -> Result<Vec<Entry>> {
     };
     let doc: Document = serde_json::from_slice(&bytes)?;
     if !matches!(doc.version, 1 | 2) {
-        return Err("Unsupported plugin settings version".into());
+        return Err(Message::new("plugins.settings_version").into());
     }
     let mut ids = BTreeSet::new();
     if doc
@@ -133,7 +134,7 @@ fn read(path: &Path) -> Result<Vec<Entry>> {
         .iter()
         .any(|e| !e.root.is_absolute() || !ids.insert(&e.manifest.id))
     {
-        return Err("Invalid plugin registrations".into());
+        return Err(Message::new("plugins.invalid_registrations").into());
     }
     Ok(doc.plugins)
 }
@@ -156,7 +157,7 @@ impl Registry {
                 env::var_os("HOME")
                     .map(|h| PathBuf::from(h).join("Library/Application Support/Burim"))
             })
-            .ok_or("Missing user configuration directory")?;
+            .ok_or(Message::new("plugins.missing_config"))?;
         Self::open_at(config.join("plugins.json"))
     }
 
@@ -176,7 +177,9 @@ impl Registry {
             if old.root == root && old.manifest == manifest {
                 return Ok(Registration::AlreadyRegistered);
             }
-            return Err(format!("Plugin ID already registered at {}", old.root.display()).into());
+            return Err(Message::new("plugins.duplicate_id")
+                .with("path", old.root.display().to_string())
+                .into());
         }
         let mut next = self.entries.clone();
         next.push(Entry {
@@ -191,14 +194,14 @@ impl Registry {
         self.entries
             .iter()
             .find(|e| e.manifest.id == id)
-            .ok_or_else(|| "Registration no longer exists".into())
+            .ok_or_else(|| Message::new("plugins.registration_removed").into())
     }
     pub fn change(&mut self, id: &str, profile: Profile, enabled: Option<bool>) -> Result<()> {
         let mut next = self.entries.clone();
         let pos = next
             .iter()
             .position(|e| e.manifest.id == id)
-            .ok_or("Registration no longer exists")?;
+            .ok_or(Message::new("plugins.registration_removed"))?;
         if let Some(value) = enabled {
             if value {
                 next[pos].verify()?;
@@ -213,12 +216,15 @@ impl Registry {
         self.save(next)
     }
     fn save(&mut self, next: Vec<Entry>) -> Result<()> {
-        let dir = self.path.parent().ok_or("Invalid settings directory")?;
+        let dir = self
+            .path
+            .parent()
+            .ok_or(Message::new("plugins.invalid_config"))?;
         fs::create_dir_all(dir)?;
         let lock = fs::File::open(dir)?;
         lock.lock()?;
         if read(&self.path)? != self.entries {
-            return Err("Plugin settings changed. Reopen the plugin list.".into());
+            return Err(Message::new("plugins.settings_changed").into());
         }
         let mut tmp = NamedTempFile::new_in(dir)?;
         serde_json::to_writer_pretty(

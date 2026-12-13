@@ -1,4 +1,5 @@
 use super::registry::{Entry, Result};
+use crate::i18n::Message;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -61,7 +62,7 @@ impl Job {
                 Ok(0) => break true,
                 Ok(n) => {
                     if self.bytes.len() + n > OUTPUT_LIMIT {
-                        return Err("Plugin output exceeded 4096 bytes".into());
+                        return Err(Message::new("plugins.output_limit").into());
                     }
                     self.bytes.extend_from_slice(&buf[..n])
                 }
@@ -73,13 +74,16 @@ impl Job {
         if eof && let Some(status) = self.child.try_wait()? {
             self.reaped = true;
             if !status.success() {
-                return Err(format!("Plugin exited with {status}").into());
+                return Err(Message::new("plugins.exit_status")
+                    .with("status", status.to_string())
+                    .into());
             }
             {
-                let reply: Reply = serde_json::from_slice(&self.bytes)
-                    .map_err(|e| format!("Invalid plugin output: {e}"))?;
+                let reply: Reply = serde_json::from_slice(&self.bytes).map_err(|error| {
+                    Message::new("plugins.invalid_output").with("detail", error.to_string())
+                })?;
                 if reply.prefix.width() > 24 {
-                    return Err("Invalid plugin output: prefix exceeds 24 columns".into());
+                    return Err(Message::new("plugins.prefix_width").into());
                 }
                 if reply
                     .prefix
@@ -87,13 +91,13 @@ impl Job {
                     .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
                     || reply.prefix.trim() != reply.prefix
                 {
-                    return Err("Invalid plugin output: expected a single-line prefix".into());
+                    return Err(Message::new("plugins.prefix_line").into());
                 }
                 return Ok(Some(reply.prefix));
             }
         }
         if Instant::now() >= self.deadline {
-            return Err("Plugin timed out after 2 seconds".into());
+            return Err(Message::new("plugins.timeout").into());
         }
         Ok(None)
     }

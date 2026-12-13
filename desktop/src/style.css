@@ -253,3 +253,6 @@ dialog::backdrop { background: #0009; }
 #file-conflict { width: min(760px, calc(100vw - 40px)); }
 .conflict-versions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .conflict-versions pre { max-height: 40vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+html[data-language-loading] body {
+  visibility: hidden;
+}

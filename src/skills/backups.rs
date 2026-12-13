@@ -5,6 +5,7 @@ use super::{
     skill_name,
     targets::{APPLIED, Selection, Target, marker_write},
 };
+use crate::i18n::Message;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -34,10 +35,10 @@ fn payload(repo: &Repository, s: &Selection) -> Disk<PathBuf> {
         let src = repo
             .inspect(&s.target, &s.installed)?
             .source
-            .ok_or("Cannot follow an unmanaged link")?;
+            .ok_or(Message::new("skill_error.unmanaged_link"))?;
         let root = repo.source(&src)?;
         if path.canonicalize()? != root {
-            return Err("Installed link changed".into());
+            return Err(Message::new("skill_error.link_changed").into());
         }
         Ok(root)
     } else {
@@ -55,7 +56,7 @@ fn verified_copy(src: &Path, dest: &Path) -> Disk<()> {
     let hash = content_hash(src)?;
     disk::copy_tree(src, dest)?;
     if content_hash(dest)? != hash {
-        return Err("Copy verification failed".into());
+        return Err(Message::new("skill_error.copy_verification").into());
     }
     Ok(())
 }
@@ -63,7 +64,7 @@ fn verified_copy(src: &Path, dest: &Path) -> Disk<()> {
 impl Repository {
     pub fn backup_destination(&self, name: &str, id: &str) -> Disk<PathBuf> {
         if id.starts_with(".burim-stage-") {
-            return Err("Choose a name outside the temporary backup namespace".into());
+            return Err(Message::new("skill_error.temporary_name").into());
         }
         location(self, name, id)
     }
@@ -131,7 +132,9 @@ impl Repository {
     }
     pub fn transfer_destination(&self, name: &str) -> Disk<PathBuf> {
         if name.starts_with(".burim-stage-") {
-            return Err(format!("Source name {name} is reserved for temporary files").into());
+            return Err(Message::new("skill_error.temporary_source_name")
+                .with("name", name)
+                .into());
         }
         Ok(self.source(name)?)
     }
@@ -153,10 +156,10 @@ impl Repository {
 impl Snapshot {
     pub fn open(repo: &Repository, name: &str, id: &str) -> Disk<Self> {
         let path = location(repo, name, id)?;
-        let stamp = disk::stamp(&path)?.ok_or("Missing snapshot")?;
+        let stamp = disk::stamp(&path)?.ok_or(Message::new("skill_error.missing_snapshot"))?;
         let marker = path.join(MARKER);
         if !marker.symlink_metadata()?.is_file() {
-            return Err("Invalid backup marker".into());
+            return Err(Message::new("skill_error.backup_marker").into());
         }
         let metadata = disk::json_file(&marker)?;
         if metadata["type"] != "target-backup"
@@ -166,7 +169,7 @@ impl Snapshot {
             || metadata["targetPath"].as_str().is_none()
             || !disk::supported_metadata(&metadata)
         {
-            return Err("Unknown backup metadata".into());
+            return Err(Message::new("skill_error.backup_format").into());
         }
         Ok(Self {
             name: name.into(),
@@ -178,12 +181,16 @@ impl Snapshot {
     fn checked(&self, repo: &Repository) -> Disk<PathBuf> {
         let path = location(repo, &self.name, &self.id)?;
         if disk::stamp(&path)?.as_ref() != Some(&self.stamp) {
-            return Err("Backup changed since selection".into());
+            return Err(Message::new("skill_error.backup_changed").into());
         }
         Ok(path)
     }
-    pub fn compare(&self, repo: &Repository, s: &Selection) -> Disk<Vec<String>> {
-        let rows = compare_contents(&self.checked(repo)?, &payload(repo, s)?, "Only in backup")?;
+    pub fn compare(&self, repo: &Repository, s: &Selection) -> Disk<Vec<Message>> {
+        let rows = compare_contents(
+            &self.checked(repo)?,
+            &payload(repo, s)?,
+            "effect.only_backup",
+        )?;
         self.checked(repo)?;
         s.check(repo)?;
         Ok(rows)
@@ -216,18 +223,18 @@ impl Snapshot {
     pub fn recovery_selection(&self, repo: &Repository, target: &Target) -> Disk<Selection> {
         let destination = target.path(&self.name)?;
         if !self.matches_target(target, &destination) {
-            return Err("This backup belongs to a different installation.".into());
+            return Err(Message::new("skill_error.backup_other").into());
         }
         super::rename::require_vacant(&destination)?;
         let metadata = self
             .copy_metadata(repo)?
-            .ok_or("Select a managed copy backup.")?;
+            .ok_or(Message::new("skill_error.choose_copy_backup"))?;
         let id = metadata["sourceSkillId"]
             .as_str()
-            .ok_or("Backup has no source identity.")?;
+            .ok_or(Message::new("skill_error.backup_identity"))?;
         let recorded = metadata["sourcePath"]
             .as_str()
-            .ok_or("Backup has no source path.")?;
+            .ok_or(Message::new("skill_error.backup_path"))?;
         let index = repo.index()?;
         let mut matches = index
             .iter()
@@ -239,22 +246,20 @@ impl Snapshot {
                     .as_array()
                     .is_some_and(|paths| paths.iter().any(|path| path == recorded));
             if matches.next().is_some() || !same_path {
-                return Err(
-                    "The backup source cannot be identified in the Main Repository.".into(),
-                );
+                return Err(Message::new("skill_error.identify_source").into());
             }
             entry["sourceName"].as_str().unwrap()
         } else if repo.source(id)? == Path::new(recorded) {
             id
         } else {
-            return Err("The backup source cannot be identified in the Main Repository.".into());
+            return Err(Message::new("skill_error.identify_source").into());
         };
         if !repo.source(source)?.join("SKILL.md").is_file() || repo.source_id(source)? != id {
-            return Err("The backup source cannot be identified in the Main Repository.".into());
+            return Err(Message::new("skill_error.identify_source").into());
         }
         let selection = Selection::new(repo, target, &self.name, source)?;
         if selection.target_stamp.is_some() {
-            return Err("The installation path is no longer empty.".into());
+            return Err(Message::new("skill_error.restore_path_occupied").into());
         }
         Ok(selection)
     }
@@ -264,7 +269,7 @@ impl Snapshot {
         &self,
         repo: &Repository,
         s: &Selection,
-    ) -> Disk<(Vec<String>, Option<String>)> {
+    ) -> Disk<(Vec<Message>, Option<Message>)> {
         let root = self.checked(repo)?;
         let report = analysis::analyze(&root, &self.name)?;
         report.gate(true)?;
@@ -276,12 +281,12 @@ impl Snapshot {
         let effects = compare_entries(
             &root,
             current.as_deref(),
-            ["Overwrite", "Restore", "Delete"],
+            ["effect.overwrite", "effect.restore", "effect.delete"],
             Comparison::Tree,
         )?;
         self.checked(repo)?;
         s.check(repo)?;
-        Ok((effects, report.gate(false).err().map(|err| err.to_string())))
+        Ok((effects, report.warning(false)))
     }
     pub fn restore(&self, repo: &Repository, s: &Selection, confirmed: bool) -> Disk<()> {
         self.restore_copy(repo, s, confirmed, false)
@@ -289,7 +294,7 @@ impl Snapshot {
 
     pub fn recover_copy(&self, repo: &Repository, s: &Selection, confirmed: bool) -> Disk<()> {
         if self.recovery_selection(repo, &s.target)? != *s {
-            return Err("Backup or installation changed. Review the restore again.".into());
+            return Err(Message::new("skill_error.restore_changed").into());
         }
         self.restore_copy(repo, s, confirmed, true)
     }
@@ -304,7 +309,7 @@ impl Snapshot {
         let root = self.checked(repo)?;
         s.check(repo)?;
         if s.installed != self.name {
-            return Err("Snapshot and selected skill name differ".into());
+            return Err(Message::new("skill_error.backup_name_mismatch").into());
         }
         analysis::analyze(&root, &self.name)?.gate(confirmed)?;
         let dest = s.target.path(&self.name)?;
@@ -315,14 +320,14 @@ impl Snapshot {
         let marker = staged.join(APPLIED);
         let mut meta = if marker.symlink_metadata().is_ok() {
             if !marker.symlink_metadata()?.is_file() {
-                return Err("Unexpected applied metadata link".into());
+                return Err(Message::new("skill_error.applied_metadata_link").into());
             }
             disk::json_file(&marker)?
         } else {
             Value::Null
         };
         if !meta.is_null() && !disk::supported_metadata(&meta) {
-            return Err("Unsupported applied metadata".into());
+            return Err(Message::new("skill_error.applied_metadata_unsupported").into());
         }
         if repo.source(&s.source)?.is_dir() || meta.is_object() {
             if !meta.is_object() {
@@ -366,7 +371,9 @@ impl Snapshot {
     }
     pub fn promote(&self, repo: &Repository, name: &str) -> Disk<()> {
         if name.starts_with(".burim-stage-") {
-            return Err(format!("Source name {name} is reserved for temporary files").into());
+            return Err(Message::new("skill_error.temporary_source_name")
+                .with("name", name)
+                .into());
         }
         let root = self.checked(repo)?;
         let changes = repo.stage_source(name, |s| {
@@ -390,22 +397,26 @@ impl Snapshot {
 pub fn compare_contents(
     reference: &Path,
     target: &Path,
-    reference_only: &str,
-) -> Disk<Vec<String>> {
+    reference_only: &'static str,
+) -> Disk<Vec<Message>> {
     compare_entries(
         reference,
         Some(target),
-        ["Modified", reference_only, "Only in installation"],
+        [
+            "effect.modified",
+            reference_only,
+            "effect.only_installation",
+        ],
         Comparison::Files,
     )
 }
 
 #[allow(dead_code)] // Used by the desktop's copy sync confirmation.
-pub fn sync_copy_effects(source: &Path, installation: &Path) -> Disk<Vec<String>> {
+pub fn sync_copy_effects(source: &Path, installation: &Path) -> Disk<Vec<Message>> {
     compare_entries(
         source,
         Some(installation),
-        ["Overwrite", "Add", "Delete"],
+        ["effect.overwrite", "effect.add", "effect.delete"],
         Comparison::SyncCopy,
     )
 }
@@ -420,9 +431,9 @@ enum Comparison {
 fn compare_entries(
     reference: &Path,
     target: Option<&Path>,
-    [modified, reference_only, target_only]: [&str; 3],
+    [modified, reference_only, target_only]: [&'static str; 3],
     comparison: Comparison,
-) -> Disk<Vec<String>> {
+) -> Disk<Vec<Message>> {
     fn map(
         root: &Path,
         dir: &Path,
@@ -441,7 +452,10 @@ fn compare_entries(
             } else if (kind.is_file() || include_links_and_dirs && kind.is_symlink())
                 && !disk::METADATA.contains(&e.file_name().to_str().unwrap_or(""))
             {
-                files.insert(relative.into(), disk::stamp(&p)?.ok_or("File disappeared")?);
+                files.insert(
+                    relative.into(),
+                    disk::stamp(&p)?.ok_or(Message::new("skill_error.file_disappeared"))?,
+                );
             }
         }
         Ok(())
@@ -481,7 +495,7 @@ fn compare_entries(
             }
             (None, None) => unreachable!(),
         };
-        rows.push(format!("{state} · {}", p.display()))
+        rows.push(Message::new(state).with("path", p.display().to_string()))
     }
     Ok(rows)
 }

@@ -70,3 +70,26 @@ test("composition events and plain text remain available to xterm", () => {
   assert.equal(emit("input", { inputType: "insertText", data: "A" }), false);
   assert.deepEqual(sent, []);
 });
+
+test("changing language keeps WebKit's marked text without submitting a line", () => {
+  const textarea = new EventTarget();
+  Object.assign(textarea, { value: "한", blur() {}, focus() {} });
+  const document = Object.assign(new EventTarget(), { activeElement: textarea, defaultView: {
+    CompositionEvent: Event,
+  } });
+  const element = new EventTarget();
+  element.ownerDocument = document;
+  const sent = [];
+  const dispose = bindTerminalIme({ textarea, element, input: (text) => sent.push(text) }, () => {});
+  for (const [type, data] of [["compositionstart", ""], ["compositionupdate", "한"]]) {
+    const event = new Event(type);
+    Object.defineProperties(event, { target: { value: textarea }, data: { value: data } });
+    element.dispatchEvent(event);
+  }
+  document.dispatchEvent(new Event("burim-language-changed"));
+  assert.equal(textarea.value, "");
+  assert.deepEqual(sent, ["한"]);
+  dispose();
+  document.dispatchEvent(new Event("burim-language-changed"));
+  assert.deepEqual(sent, ["한"]);
+});

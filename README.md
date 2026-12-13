@@ -6,7 +6,7 @@ Burim is a macOS workspace for developers who use AI coding agents across severa
 
 ## Install on macOS
 
-**Apple Silicon (M-series).** Download `Burim_0.0.1_macos_arm64.dmg` and `SHA256SUMS` from the [v.0.0.1 release](https://github.com/sponzey-dev/Burim/releases/tag/v.0.0.1). Use a Mac with current macOS and WebKit updates. See the release notes for the macOS versions tested.
+**Apple Silicon (M-series).** Download `Burim_0.0.2_macos_arm64.dmg` and `SHA256SUMS` from the [v0.0.2 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.2). Use a Mac with current macOS and WebKit updates. See the release notes for the macOS versions tested.
 
 This release uses an ad hoc signature and has no Apple notarization or verified Developer ID. macOS may block the first launch. Managed Macs can prohibit an exception.
 
@@ -42,6 +42,10 @@ To run the terminal dashboard from source:
 cargo run --locked
 cargo run --locked -- workspace /path/to/project
 ```
+
+### Language
+
+Open **Burim → Language** in the macOS app and choose **System Default**, **한국어**, or **English**. The choice applies immediately and is saved for your macOS user across the Personal and Work profiles. The terminal dashboard reads the same setting, including while it is open. With System Default, Burim displays Korean when Korean is your preferred system language and English otherwise. Shell input, paths, file contents, and agent messages keep their original text.
 
 ## License
 

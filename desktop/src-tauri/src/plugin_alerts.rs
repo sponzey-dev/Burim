@@ -1,4 +1,5 @@
 use super::{Desktop, Workspaces, message};
+use crate::i18n::{Message, Text};
 use crate::{
     plugins::{
         Plugins,
@@ -52,7 +53,7 @@ impl AlertIds {
 #[derive(Default)]
 pub(super) struct PluginAlerts {
     profile: Option<Profile>,
-    registry: Option<Result<Plugins, String>>,
+    registry: Option<Result<Plugins, Text>>,
     ids: AlertIds,
 }
 
@@ -62,36 +63,27 @@ pub(super) struct Activity {
     revision: u32,
     plugins: Vec<PluginRow>,
     titles: Vec<AlertTitle>,
-    error: Option<String>,
+    error: Option<Text>,
 }
 
 #[derive(Serialize)]
 struct PluginRow {
     entry: Entry,
     enabled: bool,
-    error: Option<String>,
+    error: Option<Text>,
 }
 
 #[derive(Serialize)]
 struct AlertTitle {
     #[serde(flatten)]
     key: RequestKey,
-    title: String,
+    prefix: String,
 }
 
 struct Pending<'a> {
     key: RequestKey,
     path: &'a Path,
     kind: &'static str,
-}
-
-impl Pending<'_> {
-    fn base(&self) -> &'static str {
-        match self.kind {
-            "question" => "Question",
-            _ => "Approval",
-        }
-    }
 }
 
 impl PluginAlerts {
@@ -106,7 +98,11 @@ impl PluginAlerts {
         }
         self.profile = Some(profile);
         // Each profile starts with a fresh execution cache.
-        self.registry = Some(Plugins::open().map_err(message));
+        self.registry = Some(Plugins::open().map_err(|detail| {
+            Message::new("error.plugin_list")
+                .with_text("detail", detail.into())
+                .into()
+        }));
         true
     }
 
@@ -115,21 +111,33 @@ impl PluginAlerts {
             match &mut self.registry {
                 Some(Ok(plugins)) => {
                     if let Err(error) = plugins.refresh(profile) {
-                        self.registry = Some(Err(message(error)));
+                        self.registry = Some(Err(Message::new("error.plugin_list")
+                            .with_text("detail", error.into())
+                            .into()));
                     }
                 }
-                _ => self.registry = Some(Plugins::open().map_err(message)),
+                _ => {
+                    self.registry = Some(Plugins::open().map_err(|detail| {
+                        Message::new("error.plugin_list")
+                            .with_text("detail", detail.into())
+                            .into()
+                    }))
+                }
             }
         }
     }
 
-    fn change(&mut self, profile: Profile, id: &str, enabled: bool) -> Result<(), String> {
+    fn change(&mut self, profile: Profile, id: &str, enabled: bool) -> Result<(), Text> {
         self.plugins(profile)?
             .change(id, profile, Some(enabled))
-            .map_err(message)
+            .map_err(|detail| {
+                Message::new("error.plugin_change")
+                    .with_text("detail", detail.into())
+                    .into()
+            })
     }
 
-    fn plugins(&mut self, profile: Profile) -> Result<&mut Plugins, String> {
+    fn plugins(&mut self, profile: Profile) -> Result<&mut Plugins, Text> {
         self.select(profile);
         self.registry
             .as_mut()
@@ -138,14 +146,18 @@ impl PluginAlerts {
             .map_err(|error| error.clone())
     }
 
-    fn unregister(&mut self, profile: Profile, selected: &Entry) -> Result<(), String> {
+    fn unregister(&mut self, profile: Profile, selected: &Entry) -> Result<(), Text> {
         let plugins = self.plugins(profile)?;
         let id = &selected.manifest.id;
-        let current = plugins.registry.find(id).map_err(message)?;
+        let current = plugins.registry.find(id)?;
         if current != selected {
-            return Err("Registration changed. Review the plugin before removing it.".into());
+            return Err(Message::new("error.plugin_registration_changed").into());
         }
-        plugins.change(id, profile, None).map_err(message)
+        plugins.change(id, profile, None).map_err(|detail| {
+            Message::new("error.plugin_unregister")
+                .with_text("detail", detail.into())
+                .into()
+        })
     }
 
     fn tick(&mut self, profile: Profile, pending: &[Pending<'_>]) -> bool {
@@ -188,8 +200,18 @@ impl PluginAlerts {
                             enabled: entry.enabled(profile),
                             error: plugins
                                 .error(id)
-                                .map(str::to_owned)
-                                .or_else(|| entry.manifest.compatible().err().map(message)),
+                                .map(|detail| {
+                                    Message::new("error.plugin_run")
+                                        .with_text("detail", detail.clone())
+                                        .into()
+                                })
+                                .or_else(|| {
+                                    entry.manifest.compatible().err().map(|detail| {
+                                        Message::new("error.plugin_incompatible")
+                                            .with_text("detail", detail.into())
+                                            .into()
+                                    })
+                                }),
                         }
                     })
                     .collect();
@@ -197,11 +219,10 @@ impl PluginAlerts {
                     .iter()
                     .filter_map(|request| {
                         let id = *self.ids.active.get(&request.key)?;
-                        let base = request.base();
-                        let title = plugins.decorate(id, base);
-                        (title != base).then_some(AlertTitle {
+                        let prefix = plugins.prefix(id);
+                        (!prefix.is_empty()).then_some(AlertTitle {
                             key: request.key,
-                            title,
+                            prefix,
                         })
                     })
                     .collect();
@@ -218,7 +239,7 @@ pub(super) fn register_plugin(
     app: AppHandle,
     desktop: State<'_, Desktop>,
     path: PathBuf,
-) -> Result<bool, String> {
+) -> Result<bool, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let profile = workspaces.profile()?;
     let registration = workspaces
@@ -226,7 +247,9 @@ pub(super) fn register_plugin(
         .plugins(profile)?
         .registry
         .register(&path)
-        .map_err(message)?;
+        .map_err(|detail| {
+            Message::new("error.plugin_register").with_text("detail", detail.into())
+        })?;
     drop(workspaces);
     let _ = app.emit(CHANGED, ());
     Ok(registration == Registration::Added)
@@ -237,7 +260,7 @@ pub(super) fn unregister_plugin(
     app: AppHandle,
     desktop: State<'_, Desktop>,
     selected: Entry,
-) -> Result<(), String> {
+) -> Result<(), Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let profile = workspaces.profile()?;
     let result = workspaces.plugin_alerts.unregister(profile, &selected);
@@ -278,7 +301,7 @@ fn workspace_requests(folders: &BTreeMap<u32, super::Workspace>) -> Vec<Pending<
 }
 
 #[tauri::command]
-pub(super) fn plugin_activity(desktop: State<'_, Desktop>) -> Result<Activity, String> {
+pub(super) fn plugin_activity(desktop: State<'_, Desktop>) -> Result<Activity, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let profile = workspaces.profile()?;
     workspaces.plugin_alerts.select(profile);
@@ -290,7 +313,7 @@ pub(super) fn plugin_activity(desktop: State<'_, Desktop>) -> Result<Activity, S
 }
 
 #[tauri::command]
-pub(super) fn refresh_plugins(app: AppHandle, desktop: State<'_, Desktop>) -> Result<(), String> {
+pub(super) fn refresh_plugins(app: AppHandle, desktop: State<'_, Desktop>) -> Result<(), Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let profile = workspaces.profile()?;
     workspaces.plugin_alerts.refresh(profile);
@@ -306,10 +329,10 @@ pub(super) fn set_plugin_enabled(
     id: String,
     revision: u32,
     enabled: bool,
-) -> Result<(), String> {
+) -> Result<(), Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     if revision != workspaces.skill_repository_revision {
-        return Err("Profile changed. Reopen Plugins and try again.".into());
+        return Err(Message::new("error.plugin_profile_changed").into());
     }
     let profile = workspaces.profile()?;
     workspaces.plugin_alerts.change(profile, &id, enabled)?;
@@ -431,6 +454,7 @@ mod tests {
             alerts
                 .unregister(Profile::Work, &selected)
                 .unwrap_err()
+                .to_string()
                 .contains("settings changed")
         );
         assert_eq!(alerts.activity(Profile::Work, 0, &pending).titles.len(), 2);
@@ -463,6 +487,7 @@ mod tests {
             alerts
                 .unregister(Profile::Work, &selected)
                 .unwrap_err()
+                .to_string()
                 .contains("Registration changed")
         );
         assert_eq!(alerts.activity(Profile::Work, 0, &pending).plugins.len(), 1);

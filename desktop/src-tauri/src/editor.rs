@@ -1,6 +1,20 @@
+use crate::i18n::{Message, Text};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_document_error_is_localized_at_the_presentation_boundary() {
+        let error = match Editor::default().save(1, "draft", None, false) {
+            Err(error) => error,
+            Ok(_) => panic!("a closed document cannot be saved"),
+        };
+        assert_eq!(error.render(crate::i18n::Locale::Ko), "파일이 닫혔습니다.");
+        assert_eq!(
+            serde_json::to_value(&error).unwrap(),
+            serde_json::json!({ "key": "error.file_closed", "args": {} })
+        );
+    }
 
     #[test]
     fn opens_and_saves_the_selected_workspace_file() {
@@ -114,7 +128,7 @@ pub(super) enum Change {
 }
 
 impl Editor {
-    pub(super) fn open(&mut self, folder: &Path, path: &Path) -> Result<Opened, String> {
+    pub(super) fn open(&mut self, folder: &Path, path: &Path) -> Result<Opened, Text> {
         let document = Document::open(folder, path).map_err(message)?;
         self.next_id += 1;
         let result = Opened {
@@ -132,14 +146,14 @@ impl Editor {
         text: &str,
         reviewed: Option<&str>,
         load_disk: bool,
-    ) -> Result<Change, String> {
+    ) -> Result<Change, Text> {
         let current = self
             .current
             .as_mut()
             .filter(|_| document_id == self.next_id)
-            .ok_or("This file is no longer open.")?;
+            .ok_or(Message::new("error.file_closed"))?;
         let result = if load_disk {
-            current.use_disk(reviewed.ok_or("Review the disk version first.")?)
+            current.use_disk(reviewed.ok_or(Message::new("error.review_disk"))?)
         } else {
             current.replace_text(text);
             current.save(reviewed)
@@ -158,7 +172,7 @@ pub(super) fn editor_list(
     desktop: State<'_, Desktop>,
     id: u32,
     path: PathBuf,
-) -> Result<Vec<Entry>, String> {
+) -> Result<Vec<Entry>, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let folder = &workspaces.folder_mut(id)?.path;
     document::files(folder, &path)
@@ -181,7 +195,7 @@ pub(super) fn editor_open(
     desktop: State<'_, Desktop>,
     id: u32,
     path: PathBuf,
-) -> Result<Opened, String> {
+) -> Result<Opened, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let folder = workspaces.folder_mut(id)?;
     folder.editor.open(&folder.path, &path)
@@ -195,7 +209,7 @@ pub(super) fn editor_save(
     text: String,
     reviewed: Option<String>,
     load_disk: bool,
-) -> Result<Change, String> {
+) -> Result<Change, Text> {
     desktop
         .workspaces
         .lock()
@@ -210,7 +224,7 @@ pub(super) fn editor_close(
     desktop: State<'_, Desktop>,
     id: u32,
     document_id: u32,
-) -> Result<(), String> {
+) -> Result<(), Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let editor = &mut workspaces.folder_mut(id)?.editor;
     if editor.next_id == document_id {

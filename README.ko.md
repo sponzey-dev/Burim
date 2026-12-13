@@ -6,7 +6,7 @@ Burim은 여러 프로젝트에서 AI 코딩 에이전트를 쓰는 개발자를
 
 ## macOS에 설치
 
-**Apple Silicon(M 시리즈) 전용입니다.** [v.0.0.1 릴리스](https://github.com/sponzey-dev/Burim/releases/tag/v.0.0.1)에서 `Burim_0.0.1_macos_arm64.dmg`와 `SHA256SUMS`를 받으세요. macOS 및 WebKit을 최신 상태로 유지하세요. 실제로 검증한 macOS 버전은 릴리스 노트에 표시합니다.
+**Apple Silicon(M 시리즈) 전용입니다.** [v0.0.2 릴리스](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.2)에서 `Burim_0.0.2_macos_arm64.dmg`와 `SHA256SUMS`를 받으세요. macOS 및 WebKit을 최신 상태로 유지하세요. 실제로 검증한 macOS 버전은 릴리스 노트에 표시합니다.
 
 이 배포본은 ad hoc 서명을 사용합니다. Apple 공증과 Developer ID를 통한 신원 확인이 없어 macOS가 첫 실행을 차단할 수 있습니다. 조직에서 관리하는 Mac은 앱 예외를 제한할 수 있습니다.
 
@@ -42,6 +42,10 @@ open desktop/src-tauri/target/debug/bundle/macos/Burim.app
 cargo run --locked
 cargo run --locked -- workspace /path/to/project
 ```
+
+### 언어 바꾸기
+
+macOS 앱의 **Burim → 언어 / Language**에서 **시스템 기본값 / System Default**, **한국어**, **English**를 선택하세요. 선택은 즉시 반영되고 같은 macOS 사용자의 개인용·업무용 프로필에 공통으로 저장됩니다. 실행 중인 터미널 대시보드에도 적용됩니다. 시스템 기본값에서는 macOS 선호 언어가 한국어일 때 한국어로, 그 외에는 영어로 표시됩니다. 셸 입력, 경로, 파일 내용과 에이전트 메시지는 원문으로 표시됩니다.
 
 ## 라이선스
 

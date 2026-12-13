@@ -4,6 +4,7 @@ use super::{
     hash::content_hash,
     resolved, skill_name,
 };
+use crate::i18n::Message;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -62,7 +63,7 @@ impl Target {
             let p = resolved(p)?;
             let root = resolved(&installation_path)?;
             if !root.starts_with(&p) || root == p {
-                return Err("Target leaves project".into());
+                return Err(Message::new("skill_error.outside_project").into());
             }
             (root, format!("project:{}:{}", p.display(), path.display()))
         } else {
@@ -71,10 +72,10 @@ impl Target {
             (root, id)
         };
         if root.starts_with(&repo.root) || repo.root.starts_with(&root) {
-            return Err("Repository and installation target overlap".into());
+            return Err(Message::new("skill_error.repo_target_overlap").into());
         }
         if root.is_file() {
-            return Err("Target must be a directory".into());
+            return Err(Message::new("skill_error.target_not_directory").into());
         }
         Ok(Self {
             id,
@@ -85,7 +86,7 @@ impl Target {
     }
     pub fn path(&self, name: &str) -> Disk<PathBuf> {
         if resolved(&self.root)? != self.root {
-            return Err("Target directory changed since selection".into());
+            return Err(Message::new("skill_error.target_changed").into());
         }
         Ok(self.root.join(skill_name(name)?))
     }
@@ -113,7 +114,7 @@ impl Target {
 
 fn installation_path(project: Option<&Path>, client: &str, path: &Path) -> Disk<PathBuf> {
     if !matches!(client, "codex" | "claude") {
-        return Err("Unknown client".into());
+        return Err(Message::new("skill_error.unknown_client").into());
     }
     if let Some(project) = project {
         if path.as_os_str().is_empty()
@@ -121,13 +122,13 @@ fn installation_path(project: Option<&Path>, client: &str, path: &Path) -> Disk<
                 .components()
                 .any(|part| !matches!(part, Component::Normal(_)))
         {
-            return Err("Choose a relative target within the project".into());
+            return Err(Message::new("skill_error.relative_target").into());
         }
         Ok(project.join(path))
     } else if path.is_absolute() && !path.components().any(|part| part == Component::ParentDir) {
         Ok(path.to_owned())
     } else {
-        Err("Choose an absolute path without '..'.".into())
+        Err(Message::new("skill_error.target_absolute").into())
     }
 }
 
@@ -153,12 +154,12 @@ impl RegisteredFolder {
     pub fn target(&self, repo: &Repository) -> Disk<Target> {
         let location = installation_path(self.project.as_deref(), &self.client, &self.path)?;
         if resolved(&location)? != location {
-            return Err("The registered path redirects to another location.".into());
+            return Err(Message::new("skill_error.target_redirected").into());
         }
         directory_identity(&location)?;
         let target = Target::new(repo, &self.client, self.project.as_deref(), &self.path)?;
         if target.root != location {
-            return Err("The registered path redirects to another location.".into());
+            return Err(Message::new("skill_error.target_redirected").into());
         }
         Ok(target)
     }
@@ -171,7 +172,9 @@ fn read_document(repo: &Repository, rel: &str, key: &str) -> Disk<Value> {
         Err(e) => return Err(e.into()),
     };
     if doc["schemaVersion"] != 1 || !doc[key].is_array() {
-        return Err(format!("Unrecognized {rel}").into());
+        return Err(Message::new("skill_error.unrecognized_record")
+            .with("path", rel)
+            .into());
     }
     Ok(doc)
 }
@@ -212,7 +215,7 @@ fn enrollments(repo: &Repository) -> Disk<Value> {
                 None | Some("active" | "deletion-pending")
             )
         {
-            return Err("Unknown enrollment format".into());
+            return Err(Message::new("skill_error.unknown_enrollment").into());
         }
         for k in ["placements", "remainingCleanupPlacements"] {
             if let Some(v) = e.get(k)
@@ -221,7 +224,7 @@ fn enrollments(repo: &Repository) -> Disk<Value> {
                         .all(|p| valid_mode(&p["applyMode"]) && p["targetId"].as_str().is_some())
                 })
             {
-                return Err("Invalid global placements".into());
+                return Err(Message::new("skill_error.invalid_placements").into());
             }
         }
     }
@@ -275,25 +278,23 @@ impl Selection {
         if !item.supports_codex_invocation(&self.target)
             || item.source.as_deref() != Some(&self.source)
         {
-            return Err(
-                "Select a managed global Codex installation with a readable SKILL.md.".into(),
-            );
+            return Err(Message::new("skill_error.choose_global_installation").into());
         }
         let path = self.target.path(&self.installed)?.join("SKILL.md");
         if !path.symlink_metadata()?.is_file() {
-            return Err("Unreadable installed manifest".into());
+            return Err(Message::new("skill_error.installed_manifest_unreadable").into());
         }
         fs::File::open(&path)?;
         self.check(repo)?;
         let path = path
             .to_str()
-            .ok_or("The installed skill path is not valid UTF-8.")?;
+            .ok_or(Message::new("skill_error.installation_utf8"))?;
         Ok(format!("다음 스킬을 읽고 지침에 따라 작업해줘.\n<{path}>"))
     }
     pub fn check(&self, repo: &Repository) -> Disk<()> {
         let now = Self::new(repo, &self.target, &self.installed, &self.source)?;
         if self.target_directory.is_some() && self.target_directory != now.target_directory {
-            return Err("Installation directory changed. Refresh and review the selection.".into());
+            return Err(Message::new("skill_error.installation_path_changed").into());
         }
         if (
             self.target_stamp.as_ref(),
@@ -306,9 +307,7 @@ impl Selection {
             now.idx_stamp.as_ref(),
             now.enroll_stamp.as_ref(),
         ) {
-            return Err(
-                "Changed since selection. Refresh and review source, target and records.".into(),
-            );
+            return Err(Message::new("skill_error.installation_records_changed").into());
         }
         Ok(())
     }
@@ -435,9 +434,12 @@ impl Repository {
                 Ok(RegisteredFolder {
                     client: entry["client"]
                         .as_str()
-                        .ok_or("Invalid target client")?
+                        .ok_or(Message::new("skill_error.invalid_target_client"))?
                         .into(),
-                    path: entry["path"].as_str().ok_or("Invalid target path")?.into(),
+                    path: entry["path"]
+                        .as_str()
+                        .ok_or(Message::new("skill_error.invalid_target_path"))?
+                        .into(),
                     project: project.map(PathBuf::from),
                 })
             })
@@ -535,12 +537,12 @@ impl Repository {
             if marker.symlink_metadata().is_ok_and(|m| m.is_file()) {
                 meta = disk::json_file(&marker)?;
                 if !disk::supported_metadata(&meta) {
-                    return Err("Unsupported applied metadata version".into());
+                    return Err(Message::new("skill_error.applied_metadata_version").into());
                 }
                 if meta["applyMode"] == "copy" && meta["targetId"] == target.id {
                     let id = meta["sourceSkillId"]
                         .as_str()
-                        .ok_or("Applied record missing source identity")?;
+                        .ok_or(Message::new("skill_error.missing_source_id"))?;
                     source = sources
                         .iter()
                         .find(|s| s["sourceId"] == id)
@@ -603,7 +605,7 @@ impl Repository {
         if sel.target_stamp.is_some() {
             let installed = self.inspect(target, &sel.installed)?;
             if installed.source.as_deref() != Some(&sel.source) {
-                return Err("Target is not managed by this source".into());
+                return Err(Message::new("skill_error.unmanaged_target").into());
             }
             if installed.metadata.is_object() {
                 meta = installed.metadata
@@ -633,7 +635,7 @@ impl Repository {
                 meta["targetHash"] = hash.into();
                 marker_write(&stage, APPLIED, &meta)?;
             }
-            _ => return Err("Invalid installation mode".into()),
+            _ => return Err(Message::new("skill_error.invalid_mode").into()),
         }
         sel.check(self)?;
         let mut changes = vec![change];
@@ -666,7 +668,7 @@ impl Repository {
         {
             return Ok(destination);
         }
-        Err("Select a broken link with a matching source. Refresh and review the selection.".into())
+        Err(Message::new("skill_error.broken_link_source").into())
     }
 
     #[allow(dead_code, reason = "The desktop confirms reconnecting a link")]
@@ -720,7 +722,7 @@ impl Repository {
         {
             return Ok(destination);
         }
-        Err("Cleanup requires a broken link with no same-name source. Refresh and review the selection.".into())
+        Err(Message::new("skill_error.cleanup_requires_orphan").into())
     }
 
     fn cleanup_record(&self, sel: &Selection, destination: &Path) -> Disk<Option<Value>> {
@@ -799,7 +801,7 @@ impl Repository {
     pub fn cleanup_link(&self, sel: &Selection, preview: &LinkCleanup) -> Disk<()> {
         let validate = || {
             if self.cleanup_preview(sel)? != *preview {
-                return Err("Link or placement changed. Refresh and review the selection.".into());
+                return Err(Message::new("skill_error.link_placement_changed").into());
             }
             Ok(())
         };
@@ -859,7 +861,7 @@ impl Repository {
         sel.check(self)?;
         let installed = self.inspect(&sel.target, &sel.installed)?;
         if installed.source.is_none() && !moving {
-            return Err("Unmanaged entry: cleanup unavailable".into());
+            return Err(Message::new("skill_error.unmanaged_cleanup").into());
         }
         let mut changes = vec![Change::new(
             &sel.target.path(&sel.installed)?,
@@ -910,7 +912,9 @@ impl Repository {
         high: bool,
         update_default: bool,
     ) -> Disk<()> {
-        let first = selections.first().ok_or("No global targets")?;
+        let first = selections
+            .first()
+            .ok_or(Message::new("skill_error.no_global_targets"))?;
         let id = self.source_id(&first.source)?;
         let mut doc = enrollments(self)?;
         let e = enrollment_entry(&mut doc, &id, mode);
@@ -926,7 +930,7 @@ impl Repository {
             } else {
                 let current = self.inspect(&sel.target, &sel.installed)?;
                 if current.source.as_deref() != Some(&first.source) {
-                    return Err("Conflicting global placement".into());
+                    return Err(Message::new("skill_error.conflicting_global").into());
                 }
                 placement(
                     e,
@@ -956,7 +960,7 @@ impl Repository {
             .iter()
             .any(|t| t.root.starts_with(&target.root) || target.root.starts_with(&t.root))
         {
-            return Err("Installation targets overlap".into());
+            return Err(Message::new("skill_error.overlapping_targets").into());
         }
         Ok(())
     }
@@ -998,11 +1002,11 @@ impl Repository {
                 .sources
                 .into_iter()
                 .find(|n| self.source_id(n).is_ok_and(|v| v == id))
-                .ok_or("Enrolled source unavailable")?;
+                .ok_or(Message::new("skill_error.enrolled_source_missing"))?;
             let mode = e["defaultApplyMode"].as_str().unwrap().to_owned();
             let sel = Selection::new(self, &target, &name, &name)?;
             if sel.target_stamp.is_some() {
-                return Err("New target has a conflicting installation".into());
+                return Err(Message::new("skill_error.target_conflict").into());
             }
             let report = analysis::analyze(&self.source(&name)?, &name)?;
             report.gate(true)?;
@@ -1040,7 +1044,7 @@ pub struct Registration {
 fn directory_identity(path: &Path) -> Disk<Option<(u64, u64)>> {
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => Ok(Some((metadata.dev(), metadata.ino()))),
-        Ok(_) => Err("Target must be a directory".into()),
+        Ok(_) => Err(Message::new("skill_error.target_not_directory").into()),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
     }
@@ -1070,15 +1074,15 @@ impl Registration {
                 &self.requested_path,
             )?
         {
-            return Err("Installation directory changed. Review the registration again.".into());
+            return Err(Message::new("skill_error.registration_changed").into());
         }
         if self.directory.is_some() && self.directory != directory_identity(&self.target.root)? {
-            return Err("Installation directory changed. Review the registration again.".into());
+            return Err(Message::new("skill_error.registration_changed").into());
         }
         if self.target.project.is_none()
             && self.enroll_stamp != disk::stamp(&repo.child(Path::new(ENROLL))?)?
         {
-            return Err("Enrollment changed since target review".into());
+            return Err(Message::new("skill_error.enrollment_changed").into());
         }
         for (selection, _) in &self.installs {
             selection.check(repo)?;
@@ -1088,7 +1092,7 @@ impl Registration {
 
     pub fn commit(self, repo: &Repository, confirmed: bool) -> Disk<()> {
         if !confirmed && !self.review.is_empty() {
-            return Err("High risk confirmation required".into());
+            return Err(Message::new("skill_error.high_risk_confirm").into());
         }
         self.check(repo)?;
         let mut changes = vec![document_change(
@@ -1373,12 +1377,14 @@ fn enrollment_entry<'a>(doc: &'a mut Value, source_id: &str, default_mode: &str)
 
 fn placement(e: &mut Value, id: &str, mode: Option<&str>) -> Disk<()> {
     if e["lifecycle"] == "deletion-pending" {
-        return Err("Enrollment deletion pending".into());
+        return Err(Message::new("skill_error.enrollment_pending_deletion").into());
     }
     if e.get("placements").is_none() {
         e["placements"] = json!([])
     }
-    let list = e["placements"].as_array_mut().ok_or("Invalid placements")?;
+    let list = e["placements"]
+        .as_array_mut()
+        .ok_or(Message::new("skill_error.invalid_installation_placements"))?;
     match mode {
         Some(mode) => {
             if let Some(p) = list.iter_mut().find(|p| p["targetId"] == id) {

@@ -8,12 +8,13 @@ pub mod profiles;
 pub mod rename;
 mod sources;
 pub mod targets;
+use crate::i18n::{Message, Text};
 use serde_json::Value;
 pub use sources::ImportSource;
 use std::path::{Component, Path, PathBuf};
 use std::{env, fs, io};
 
-pub type Result<T> = std::result::Result<T, String>;
+pub type Result<T> = std::result::Result<T, Text>;
 
 #[derive(Clone, Debug)]
 pub struct Repository {
@@ -23,7 +24,7 @@ pub struct Repository {
 #[derive(Default)]
 pub struct Inventory {
     pub sources: Vec<String>,
-    pub diagnostics: Vec<String>,
+    pub diagnostics: Vec<Text>,
 }
 
 fn installed_path(path: &Path) -> bool {
@@ -40,7 +41,9 @@ pub fn skill_name(name: &str) -> Result<&str> {
             [Component::Normal(_)]
         )
     {
-        return Err(format!("Invalid skill name: {name}"));
+        return Err(Message::new("skill_error.invalid_name")
+            .with("name", name)
+            .into());
     }
     Ok(name)
 }
@@ -49,20 +52,25 @@ pub fn skill_name(name: &str) -> Result<&str> {
 /// is compared against the actual install root before creating directories.
 pub fn resolved(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
-        return Err(format!(
-            "Choose an absolute path without '..': {}",
-            path.display()
-        ));
+        return Err(Message::new("skill_error.absolute_path")
+            .with("path", path.display().to_string())
+            .into());
     }
     match fs::symlink_metadata(path) {
-        Ok(_) => path
-            .canonicalize()
-            .map_err(|e| format!("{}: {e}", path.display())),
+        Ok(_) => path.canonicalize().map_err(|error| {
+            Message::new("skill_error.path")
+                .with("path", path.display().to_string())
+                .with("detail", error.to_string())
+                .into()
+        }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let parent = path.parent().ok_or_else(|| e.to_string())?;
-            Ok(resolved(parent)?.join(path.file_name().ok_or("Invalid path")?))
+            Ok(resolved(parent)?.join(
+                path.file_name()
+                    .ok_or(Message::new("skill_error.invalid_path"))?,
+            ))
         }
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(e.to_string().into()),
     }
 }
 
@@ -80,7 +88,7 @@ impl Repository {
         env::var_os("BURIM_SKILLS_HOME")
             .or_else(|| env::var_os("HOME"))
             .map(PathBuf::from)
-            .ok_or_else(|| "Choose a skill repository first.".into())
+            .ok_or_else(|| Message::new("skill_error.choose_repository").into())
     }
     pub fn remember(&self, profile: profiles::Profile) -> disk::Disk<()> {
         if env::var_os("BURIM_SKILLS_REPOSITORY").is_some() {
@@ -96,10 +104,10 @@ impl Repository {
             resolved(&home.join(p)).is_ok_and(|p| p.starts_with(&root) || root.starts_with(&p))
         });
         if installed_path(path) || installed_path(&root) || encloses_global {
-            return Err("An installation target cannot be the main repository.".into());
+            return Err(Message::new("skill_error.installation_is_repository").into());
         }
         if root.exists() && !root.is_dir() {
-            return Err("The repository must be a directory.".into());
+            return Err(Message::new("skill_error.repository_not_directory").into());
         }
         let repo = Self { root };
         for entry in ["skills", "backups", ".sponzey"] {
@@ -114,14 +122,15 @@ impl Repository {
                 .components()
                 .any(|c| !matches!(c, Component::Normal(_)))
         {
-            return Err(format!("Invalid repository entry: {}", relative.display()));
+            return Err(Message::new("skill_error.invalid_entry")
+                .with("path", relative.display().to_string())
+                .into());
         }
         let path = self.root.join(relative);
         if resolved(&path)? != path {
-            return Err(format!(
-                "Unexpected link in repository path: {}",
-                relative.display()
-            ));
+            return Err(Message::new("skill_error.unexpected_link")
+                .with("path", relative.display().to_string())
+                .into());
         }
         Ok(path)
     }
@@ -135,10 +144,11 @@ impl Repository {
         let bytes = match fs::read(path) {
             Ok(v) => v,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(e.to_string().into()),
         };
-        let data: Value =
-            serde_json::from_slice(&bytes).map_err(|e| format!("Invalid repository index: {e}"))?;
+        let data: Value = serde_json::from_slice(&bytes).map_err(|error| {
+            Message::new("skill_error.invalid_index").with("detail", error.to_string())
+        })?;
         if data["schemaVersion"] != 1
             || data["indexedAt"].as_str().is_none()
             || !data["sources"].as_array().is_some_and(|entries| {
@@ -155,7 +165,7 @@ impl Repository {
                 })
             })
         {
-            return Err("Unrecognized or incomplete repository index.".into());
+            return Err(Message::new("skill_error.incomplete_index").into());
         }
         Ok(Some(data))
     }
@@ -167,7 +177,7 @@ impl Repository {
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(result),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(e.to_string().into()),
         };
         for entry in entries {
             let entry = entry.map_err(|e| e.to_string())?;
@@ -182,16 +192,21 @@ impl Repository {
             let manifest = Path::new("skills").join(&name).join("SKILL.md");
             match self.child(&manifest).and_then(|p| {
                 if !p.is_file() {
-                    return Err("Missing or nonregular manifest".into());
+                    return Err(Message::new("skill_error.missing_manifest").into());
                 }
-                fs::read_to_string(p).map_err(|e| e.to_string())
+                fs::read_to_string(p).map_err(|e| e.to_string().into())
             }) {
                 Ok(_) => result.sources.push(name),
-                Err(e) => result.diagnostics.push(format!("{name}/SKILL.md · {e}")),
+                Err(error) => result.diagnostics.push(
+                    Message::new("skill_error.inventory_entry")
+                        .with("path", format!("{name}/SKILL.md"))
+                        .with_text("detail", error)
+                        .into(),
+                ),
             }
         }
         result.sources.sort();
-        result.diagnostics.sort();
+        result.diagnostics.sort_by_cached_key(ToString::to_string);
         Ok(result)
     }
 }
