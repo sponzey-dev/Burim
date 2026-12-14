@@ -20,6 +20,7 @@ mod i18n;
 mod language;
 mod plugin_alerts;
 mod project_skills;
+mod skill_window;
 // Share the on-disk Skills Manager implementation with the terminal dashboard.
 #[path = "../../../src/local.rs"]
 mod local;
@@ -50,6 +51,8 @@ struct Desktop {
 struct Workspaces {
     next_id: u32,
     next_session: u32,
+    next_item: u32,
+    skill_windows: BTreeMap<u32, String>,
     next_skill_change: u32,
     skill_repository_revision: u32,
     skills_profile: project_skills::ActiveProfile,
@@ -64,13 +67,21 @@ struct Workspaces {
 
 struct Workspace {
     path: PathBuf,
-    shell: Option<Shell>,
+    shells: BTreeMap<u32, Shell>,
     codex: Option<codex::ManagedCodex>,
-    editor: editor::Editor,
+    editor: BTreeMap<u32, editor::Editor>,
     skills: project_skills::SkillView,
 }
 
+#[derive(Clone, Serialize, PartialEq)]
+struct TerminalAgent {
+    name: &'static str,
+    pid: i32,
+    started: String,
+}
+
 struct Shell {
+    agent: Option<TerminalAgent>,
     pty: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     input: SyncSender<String>,
@@ -102,11 +113,48 @@ fn message(error: impl std::fmt::Display) -> Text {
 }
 
 impl Workspaces {
-    fn internal_terminals(&self) -> impl Iterator<Item = String> + '_ {
-        self.folders.values().filter_map(|folder| {
-            let tty = folder.shell.as_ref()?.pty.tty_name()?;
-            Some(tty.file_name()?.to_str()?.to_owned())
-        })
+    fn internal_terminals(&self) -> BTreeMap<u32, String> {
+        self.folders
+            .values()
+            .flat_map(|folder| folder.shells.iter())
+            .filter_map(|(&id, shell)| {
+                let tty = shell.pty.tty_name()?;
+                Some((id, tty.file_name()?.to_str()?.to_owned()))
+            })
+            .collect()
+    }
+
+    fn update_agents(
+        &mut self,
+        snapshot: Result<watch::Snapshot, String>,
+        before: BTreeMap<u32, String>,
+    ) -> bool {
+        let after = self.internal_terminals();
+        let mut changed = false;
+        for (&id, shell) in self.folders.values_mut().flat_map(|f| f.shells.iter_mut()) {
+            // Require the same PTY throughout the scan. Background jobs don't own the prompt.
+            let agent = after
+                .get(&id)
+                .filter(|tty| before.get(&id) == Some(*tty))
+                .and_then(|tty| {
+                    let group = shell.pty.process_group_leader()?;
+                    let (key, _) = snapshot.as_ref().ok()?.iter().find(|(key, process)| {
+                        process.terminal == *tty && unsafe { libc::getpgid(key.pid) } == group
+                    })?;
+                    Some(TerminalAgent {
+                        name: key.agent.label(),
+                        pid: key.pid,
+                        started: key.started.clone(),
+                    })
+                });
+            changed |= shell.agent != agent;
+            shell.agent = agent;
+        }
+        let internal = before
+            .into_values()
+            .chain(after.into_values())
+            .collect::<Vec<_>>();
+        self.external_cli.update(snapshot, &internal) || changed
     }
 
     fn folder_mut(&mut self, id: u32) -> Result<&mut Workspace, Text> {
@@ -115,10 +163,15 @@ impl Workspaces {
             .ok_or_else(|| Message::new("error.workspace_closed").into())
     }
 
-    fn shell_mut(&mut self, id: u32) -> Result<&mut Shell, Text> {
+    fn allocate_item(&mut self) -> u32 {
+        self.next_item += 1;
+        self.next_item
+    }
+
+    fn shell_mut(&mut self, id: u32, terminal: u32) -> Result<&mut Shell, Text> {
         self.folder_mut(id)?
-            .shell
-            .as_mut()
+            .shells
+            .get_mut(&terminal)
             .ok_or_else(|| Message::new("error.terminal_inactive").into())
     }
 }
@@ -126,12 +179,20 @@ impl Workspaces {
 #[tauri::command]
 fn external_activity(desktop: State<'_, Desktop>) -> Result<external_cli::Activity, Text> {
     let workspaces = desktop.workspaces.lock().map_err(message)?;
-    Ok(workspaces.external_cli.folders(
+    let mut activity = workspaces.external_cli.folders(
         workspaces
             .folders
             .iter()
             .map(|(&id, folder)| (id, folder.path.as_path())),
-    ))
+    );
+    for folder in workspaces.folders.values() {
+        for (&id, shell) in &folder.shells {
+            if let Some(agent) = &shell.agent {
+                activity.terminals.insert(id, agent.clone());
+            }
+        }
+    }
+    Ok(activity)
 }
 
 fn observe_external(app: AppHandle) -> Sender<()> {
@@ -140,7 +201,7 @@ fn observe_external(app: AppHandle) -> Sender<()> {
         let Ok(workspaces) = desktop.workspaces.lock() else {
             return false;
         };
-        let mut internal = workspaces.internal_terminals().collect::<Vec<_>>();
+        let internal = workspaces.internal_terminals();
         drop(workspaces);
 
         let snapshot = watch::snapshot();
@@ -149,8 +210,7 @@ fn observe_external(app: AppHandle) -> Sender<()> {
             return false;
         };
         // The set of open PTYs can change while ps is reading process information.
-        internal.extend(workspaces.internal_terminals());
-        let changed = workspaces.external_cli.update(snapshot, &internal);
+        let changed = workspaces.update_agents(snapshot, internal);
         drop(workspaces);
         if changed {
             let _ = app.emit("external-activity-changed", ());
@@ -251,9 +311,9 @@ impl Workspaces {
                 id,
                 Workspace {
                     path: canonical.clone(),
-                    shell: None,
+                    shells: Default::default(),
                     codex: None,
-                    editor: editor::Editor::default(),
+                    editor: Default::default(),
                     skills: Default::default(),
                 },
             );
@@ -524,6 +584,7 @@ fn spawn_shell(path: &Path, size: PtySize, output: Channel<TerminalEvent>) -> Re
         let _ = output.send(TerminalEvent::Ended(None));
     });
     Ok(Shell {
+        agent: None,
         pty: pair.master,
         child,
         input,
@@ -557,35 +618,57 @@ fn start_terminal(
     cols: u16,
     rows: u16,
     output: Channel<TerminalEvent>,
-) -> Result<(), Text> {
+) -> Result<u32, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+    let terminal = workspaces.allocate_item();
     let folder = workspaces.folder_mut(id)?;
-    if let Some(shell) = &mut folder.shell {
-        if shell.running()? {
-            return Err(Message::new("error.terminal_running").into());
-        }
-    }
-    let size = pty_size(cols, rows)?;
     let path = project_path::project_directory(&folder.path)?;
-    folder.shell = Some(spawn_shell(&path, size, output)?);
+    folder
+        .shells
+        .insert(terminal, spawn_shell(&path, pty_size(cols, rows)?, output)?);
+    Ok(terminal)
+}
+
+#[tauri::command]
+fn close_terminal(desktop: State<'_, Desktop>, id: u32, terminal: u32) -> Result<(), Text> {
+    let shell = desktop
+        .workspaces
+        .lock()
+        .map_err(message)?
+        .folder_mut(id)?
+        .shells
+        .remove(&terminal)
+        .ok_or(Message::new("error.terminal_inactive"))?;
+    drop(shell);
     Ok(())
 }
 
 #[tauri::command]
-fn write_terminal(desktop: State<'_, Desktop>, id: u32, data: String) -> Result<(), Text> {
+fn write_terminal(
+    desktop: State<'_, Desktop>,
+    id: u32,
+    terminal: u32,
+    data: String,
+) -> Result<(), Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     workspaces
-        .shell_mut(id)?
+        .shell_mut(id, terminal)?
         .input
         .try_send(data)
         .map_err(message)
 }
 
 #[tauri::command]
-fn resize_terminal(desktop: State<'_, Desktop>, id: u32, cols: u16, rows: u16) -> Result<(), Text> {
+fn resize_terminal(
+    desktop: State<'_, Desktop>,
+    id: u32,
+    terminal: u32,
+    cols: u16,
+    rows: u16,
+) -> Result<(), Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     workspaces
-        .shell_mut(id)?
+        .shell_mut(id, terminal)?
         .pty
         .resize(pty_size(cols, rows)?)
         .map_err(message)
@@ -602,17 +685,23 @@ fn terminal_running(desktop: State<'_, Desktop>, id: u32) -> Result<bool, Text> 
     {
         return Ok(true);
     }
-    folder.shell.as_mut().map_or(Ok(false), Shell::running)
+    for shell in folder.shells.values_mut() {
+        if shell.running()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[tauri::command]
-fn close_workspace(desktop: State<'_, Desktop>, id: u32) -> Result<(), Text> {
-    let folder = desktop
-        .workspaces
-        .lock()
-        .map_err(message)?
-        .folders
-        .remove(&id);
+fn close_workspace(app: AppHandle, desktop: State<'_, Desktop>, id: u32) -> Result<(), Text> {
+    let (folder, label) = {
+        let mut state = desktop.workspaces.lock().map_err(message)?;
+        (state.folders.remove(&id), state.skill_windows.remove(&id))
+    };
+    if let Some(window) = label.and_then(|name| app.get_webview_window(&name)) {
+        let _ = window.destroy();
+    }
     drop(folder);
     Ok(())
 }
@@ -654,13 +743,16 @@ fn main() {
                 Some(plugin_alerts::observe(app.handle().clone()));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(skill_window::guard(tauri::generate_handler![
+            skill_window::open_project_skills,
+            skill_window::skill_window_context,
             language::current_language,
             external_activity,
             recent_folders,
             forget_recent_folder,
             register_folder,
             start_terminal,
+            close_terminal,
             write_terminal,
             resize_terminal,
             terminal_running,
@@ -716,8 +808,17 @@ fn main() {
             project_skills::skills_commit,
             project_skills::skills_cancel,
             project_skills::skills_leave,
-        ])
+        ]))
         .on_window_event(|window, event| {
+            if window.label() != "main" {
+                if matches!(
+                    event,
+                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+                ) {
+                    skill_window::release(&window.state::<Desktop>(), window.label());
+                }
+                return;
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if !window.state::<Desktop>().quitting.load(Ordering::Relaxed) {
                     api.prevent_close();

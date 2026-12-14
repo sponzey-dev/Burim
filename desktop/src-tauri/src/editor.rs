@@ -129,8 +129,12 @@ pub(super) enum Change {
 
 impl Editor {
     pub(super) fn open(&mut self, folder: &Path, path: &Path) -> Result<Opened, Text> {
+        self.open_with_id(folder, path, self.next_id + 1)
+    }
+
+    fn open_with_id(&mut self, folder: &Path, path: &Path, id: u32) -> Result<Opened, Text> {
         let document = Document::open(folder, path).map_err(message)?;
-        self.next_id += 1;
+        self.next_id = id;
         let result = Opened {
             id: self.next_id,
             path: document.relative.clone(),
@@ -197,8 +201,12 @@ pub(super) fn editor_open(
     path: PathBuf,
 ) -> Result<Opened, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+    let next = workspaces.allocate_item();
     let folder = workspaces.folder_mut(id)?;
-    folder.editor.open(&folder.path, &path)
+    let mut editor = Editor::default();
+    let opened = editor.open_with_id(&folder.path, &path, next)?;
+    folder.editor.insert(opened.id, editor);
+    Ok(opened)
 }
 
 #[tauri::command]
@@ -216,6 +224,8 @@ pub(super) fn editor_save(
         .map_err(message)?
         .folder_mut(id)?
         .editor
+        .get_mut(&document_id)
+        .ok_or(Message::new("error.file_closed"))?
         .save(document_id, &text, reviewed.as_deref(), load_disk)
 }
 
@@ -227,8 +237,8 @@ pub(super) fn editor_close(
 ) -> Result<(), Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let editor = &mut workspaces.folder_mut(id)?.editor;
-    if editor.next_id == document_id {
-        editor.current = None;
-    }
+    editor
+        .remove(&document_id)
+        .ok_or(Message::new("error.file_closed"))?;
     Ok(())
 }

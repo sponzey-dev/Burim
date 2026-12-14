@@ -110,7 +110,11 @@ pub fn skills_repository(desktop: State<'_, Desktop>) -> Result<RepositoryInfo, 
 }
 
 #[tauri::command]
-pub fn skills_switch_profile(desktop: State<'_, Desktop>, profile: Profile) -> Result<(), Text> {
+pub fn skills_switch_profile(
+    app: tauri::AppHandle,
+    desktop: State<'_, Desktop>,
+    profile: Profile,
+) -> Result<(), Text> {
     let home = Repository::skills_home()?;
     desktop
         .workspaces
@@ -122,7 +126,9 @@ pub fn skills_switch_profile(desktop: State<'_, Desktop>, profile: Profile) -> R
                     .with_text("detail", Text::from_error(err))
                     .into()
             })
-        })
+        })?;
+    let _ = tauri::Emitter::emit(&app, "skills-context-changed", ());
+    Ok(())
 }
 
 impl Workspaces {
@@ -527,6 +533,7 @@ pub fn skills_import_github(
 
 #[tauri::command]
 pub fn skills_choose_repository(
+    app: tauri::AppHandle,
     desktop: State<'_, Desktop>,
     path: PathBuf,
     revision: u32,
@@ -544,7 +551,10 @@ pub fn skills_choose_repository(
                 .with_text("detail", Text::from_error(err))
                 .into()
         })
-    })
+    })?;
+    drop(workspaces);
+    let _ = tauri::Emitter::emit(&app, "skills-context-changed", ());
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -5442,7 +5452,7 @@ mod tests {
             1,
             Workspace {
                 path: project.clone(),
-                shell: None,
+                shells: Default::default(),
                 codex: None,
                 editor: Default::default(),
                 skills: SkillView {
@@ -5506,7 +5516,7 @@ mod tests {
             1,
             Workspace {
                 path: project.clone(),
-                shell: None,
+                shells: Default::default(),
                 codex: None,
                 editor: Default::default(),
                 skills: SkillView {
@@ -5732,7 +5742,7 @@ mod tests {
         .unwrap();
         let mut workspace = Workspace {
             path: project.clone(),
-            shell: None,
+            shells: Default::default(),
             codex: None,
             editor: Default::default(),
             skills: SkillView {

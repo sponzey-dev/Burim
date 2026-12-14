@@ -93,3 +93,24 @@ test("changing language keeps WebKit's marked text without submitting a line", (
   document.dispatchEvent(new Event("burim-language-changed"));
   assert.deepEqual(sent, ["한"]);
 });
+
+test("switching tabs flushes replacement text to the outgoing shell exactly once", () => {
+  const textarea = {};
+  const document = Object.assign(new EventTarget(), { activeElement: textarea });
+  const element = Object.assign(new EventTarget(), { ownerDocument: document });
+  const sent = [];
+  const dispose = bindTerminalIme({ textarea, element, input: text => sent.push(text) }, () => {});
+  for (const [inputType, data] of [["insertText", "ㅎ"], ["insertReplacementText", "한"]]) {
+    const event = new Event("input");
+    Object.defineProperties(event, {
+      target: { value: textarea }, inputType: { value: inputType }, data: { value: data },
+    });
+    element.dispatchEvent(event);
+  }
+  const pointer = new Event("pointerdown");
+  Object.defineProperty(pointer, "target", { value: { closest: selector => selector.includes("#work-tabs") } });
+  document.dispatchEvent(pointer);
+  document.dispatchEvent(pointer);
+  assert.deepEqual(sent, ["한"]);
+  dispose();
+});

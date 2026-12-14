@@ -1,8 +1,9 @@
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { Terminal } from "@xterm/xterm";
-import { FitAddon } from "@xterm/addon-fit";
+import { terminalState } from "./agent-state.js";
+import { createTerminal } from "./terminal.js";
 import "@xterm/xterm/css/xterm.css";
 import { createCodexPanel } from "./codex.js";
 import { createEditor } from "./editor.js";
@@ -12,7 +13,7 @@ import { createRecentFolders } from "./recent.js";
 import { findGithubSkill } from "./github-skill.js";
 import { createSkillDiagnostics } from "./skill-diagnostics.js";
 import { createSkillsPanel } from "./skills.js";
-import { attachTerminalIme } from "./terminal-ime.js";
+import { createExplorer } from "./explorer.js";
 import { bindMessage, bindText, renderMessage, setLocale, t } from "./i18n.js";
 import {
   addActionGroup, closeActionMenu, createActionMenu, decorateButton, describeButton, installIconHints,
@@ -32,7 +33,7 @@ listen("language-save-failed", ({ payload }) => report(payload)).catch(report);
 for (const [id, icon, key, shortcut] of [
   ["open", "add", "ui.open_folder", "⌘O"],
   ["open-empty", "folder", "ui.open_folder", "⌘O"],
-  ["close", "close", "ui.close_workspace"],
+  ["new-terminal", "add", "ui.new_terminal"],
   ["recent-toggle", "recent", "ui.recent_folders"],
   ["recent-cancel", "close", "ui.close_recent"],
 ]) {
@@ -43,12 +44,18 @@ for (const [id, icon, key, shortcut] of [
   decorateButton(button, icon, t(key), shortcut);
 }
 for (const [id, icon] of [
-  ["terminal-view", "terminal"], ["codex-view", "codex"], ["editor-view", "editor"],
-  ["skills-view", "skills"], ["global-skills-view", "skills"], ["plugins-toggle", "plugins"],
+  ["global-skills-view", "skills"], ["plugins-toggle", "plugins"],
 ]) decorateButton(element(id), icon);
 installIconHints();
+for (const header of document.querySelectorAll(".side-section > button")) {
+  const content = element(header.getAttribute("aria-controls"));
+  header.onclick = () => {
+    content.hidden = !content.hidden;
+    header.setAttribute("aria-expanded", String(!content.hidden));
+  };
+}
 const list = element("workspaces");
-const tabs = element("workspace-tabs");
+const tabs = element("work-tabs");
 const panels = element("panels");
 const dialog = element("confirm");
 const archiveDialog = element("skill-archive-dialog");
@@ -75,7 +82,7 @@ document.addEventListener("burim-language-changed", () => {
     renderExternalActivity(workspace.external, workspace.external.scan, workspace.external.folder);
   }
   renderRequests();
-  if (selected) describeButton(element("close"), t("ui.close_workspace_named", { path: selected.path }));
+  for (const workspace of workspaces.values()) workspace.items.forEach(updateTab);
 });
 
 function updateTerminalStrings() {
@@ -117,30 +124,35 @@ async function refreshExternalActivity() {
   try {
     while (externalRefreshPending && workspaces.size) {
       externalRefreshPending = false;
-      const { status, folders } = await invoke("external_activity");
+      const { status, folders, terminals } = await invoke("external_activity");
       // A newer scan or a change to the open folders supersedes this response.
       if (externalRefreshPending) continue;
       for (const [id, workspace] of workspaces) {
         renderExternalActivity(workspace.external, status, folders[id]);
+        for (const item of workspace.items) {
+          if (!item.terminalId) continue;
+          item.agent = terminals[item.terminalId()];
+          item.agentState = terminalState(item);
+        }
       }
     }
   } catch {
     for (const workspace of workspaces.values()) {
+      for (const item of workspace.items) item.agent = undefined;
       renderExternalActivity(workspace.external, "unavailable");
     }
   } finally {
     refreshingExternal = false;
+    renderRequests();
   }
 }
 
-function resize(workspace) {
-  if (workspace !== selected || workspace.view !== "terminal" || !workspace.container.clientWidth) return;
-  workspace.fit.fit();
+function canInput() {
+  return !closing && !choosing && !document.querySelector("dialog[open], :popover-open");
 }
 
-function setStatus(workspace, key, values) {
-  workspace.status.hidden = !key || workspace.view !== "terminal";
-  bindMessage(workspace.status.firstElementChild, key, values);
+function focusTerminal(workspace) {
+  if (workspace && workspace === selected && workspace.active?.kind === "terminal") workspace.active.focus();
 }
 
 function select(workspace) {
@@ -148,29 +160,22 @@ function select(workspace) {
   if (!globalSkillsView.hidden) {
     globalSkills.leave();
     globalSkillsView.hidden = true;
-    panels.hidden = false;
     globalSkillsButton.setAttribute("aria-pressed", "false");
   }
-  if (selected !== workspace) selected?.skills.leave();
   selected = workspace;
   for (const item of workspaces.values()) {
-    const active = item === selected;
+    const active = item === workspace;
     item.button.setAttribute("aria-current", String(active));
-    item.tab.setAttribute("aria-selected", String(active));
-    item.tab.tabIndex = active ? 0 : -1;
-    item.panel.hidden = !active;
+    item.panel.hidden = item.tree.hidden = item.agents.hidden = !active;
+    for (const tab of item.items) tab.row.hidden = !active;
   }
-  element("tab-bar").hidden = !workspace;
+  for (const id of ["explorer", "agents", "tab-bar"]) element(id).hidden = !workspace;
   element("empty").hidden = Boolean(workspace);
-  element("workspace-bar").hidden = !workspace;
   if (workspace) {
-    workspace.tab.scrollIntoView({ block: "nearest", inline: "nearest" });
-    const path = element("path");
-    path.textContent = workspace.path;
-    path.title = workspace.path;
-    describeButton(element("close"), t("ui.close_workspace_named", { path: workspace.path }));
-    showView(workspace, workspace.view);
+    workspace.button.scrollIntoView({ block: "nearest" });
+    activate(workspace, workspace.active);
   } else {
+    element("no-tabs").hidden = panels.hidden = true;
     element("open-empty").focus();
   }
 }
@@ -179,19 +184,111 @@ function toggleGlobalSkills() {
   closeActionMenu();
   closePlugins();
   recentFolders.close();
-  if (!globalSkillsView.hidden) {
-    select(selected);
-    return;
-  }
-  selected?.skills.leave();
+  if (!globalSkillsView.hidden) return select(selected);
   selected?.button.setAttribute("aria-current", "false");
-  selected?.tab.setAttribute("aria-selected", "false");
-  element("empty").hidden = true;
-  element("workspace-bar").hidden = true;
-  panels.hidden = true;
+  for (const id of ["explorer", "agents", "tab-bar", "empty", "no-tabs", "panels"]) element(id).hidden = true;
   globalSkillsView.hidden = false;
   globalSkillsButton.setAttribute("aria-pressed", "true");
   void globalSkills.refresh();
+}
+
+function updateTab(item) {
+  const name = item.name();
+  item.label.textContent = name;
+  item.tab.title = item.path || name;
+  item.row.classList.toggle("dirty", Boolean(item.dirty?.()));
+  item.tab.setAttribute("aria-label", (item.path || name) + (item.dirty?.() ? " · " + t("editor.modified") : ""));
+  describeButton(item.remove, t("ui.close_item", { name: item.path || name }));
+}
+
+function activate(workspace, item, focus = true) {
+  workspace.lastOpen++;
+  workspace.active = item;
+  for (const entry of workspace.items) {
+    const active = entry === item;
+    entry.panel.hidden = !active;
+    entry.tab.setAttribute("aria-selected", String(active));
+    entry.tab.tabIndex = active ? 0 : -1;
+  }
+  if (workspace !== selected || !globalSkillsView.hidden) return;
+  panels.hidden = !item;
+  element("no-tabs").hidden = Boolean(item);
+  if (!item) return element("first-terminal").focus();
+  item.row.scrollIntoView({ block: "nearest", inline: "nearest" });
+  workspace.explorer?.mark(item.path);
+  item.resize?.();
+  if (!focus) return;
+  requestAnimationFrame(() => {
+    if (workspace === selected && workspace.active === item && canInput() && globalSkillsView.hidden) {
+      item.focus?.();
+    }
+  });
+}
+
+let nextTab = 0;
+function addItem(workspace, item, show = true) {
+  const row = document.createElement("div");
+  row.className = "task-tab";
+  row.hidden = workspace !== selected;
+  const tab = document.createElement("button");
+  tab.setAttribute("role", "tab");
+  tab.id = "item-" + ++nextTab;
+  item.panel.id = tab.id + "-content";
+  item.panel.setAttribute("role", "tabpanel");
+  item.panel.setAttribute("aria-labelledby", tab.id);
+  tab.setAttribute("aria-controls", item.panel.id);
+  const label = document.createElement("span");
+  tab.append(label);
+  decorateButton(tab, item.kind);
+  const remove = decorateButton(document.createElement("button"), "close", t("editor.close"));
+  Object.assign(item, { row, tab, label, remove });
+  tab.onclick = () => activate(workspace, item);
+  remove.onclick = () => closeItem(workspace, item);
+  row.append(tab, remove);
+  workspace.items.push(item);
+  tabs.append(row);
+  workspace.panel.append(item.panel);
+  for (const entry of workspace.items) updateTab(entry);
+  if (show || !workspace.active) activate(workspace, item);
+  else {
+    item.panel.hidden = true;
+    item.tab.setAttribute("aria-selected", "false");
+    item.tab.tabIndex = -1;
+  }
+  return item;
+}
+
+function newTerminal(workspace) {
+  if (!workspace || closing) return;
+  const item = createTerminal(workspace, ++workspace.sequence, canInput, report, renderRequests);
+  item.terminal.onWriteParsed(() => {
+    if (!item.agent) return;
+    const state = terminalState(item);
+    if (state !== item.agentState) {
+      item.agentState = state;
+      renderRequests();
+    }
+  });
+  addItem(workspace, item);
+  return item.mount();
+}
+
+async function openFile(workspace, path) {
+  if (closing || workspace.opening.has(path)) return;
+  const previous = workspace.items.find(item => item.path === path);
+  if (previous) return activate(workspace, previous);
+  workspace.opening.add(path);
+  const request = ++workspace.lastOpen;
+  try {
+    const doc = await invoke("editor_open", { id: workspace.id, path });
+    if (!workspaces.has(workspace.id)) return;
+    const item = createEditor(workspace, doc, report, () => updateTab(item));
+    addItem(workspace, item, workspace === selected && request === workspace.lastOpen && globalSkillsView.hidden);
+  } catch (detail) {
+    if (workspace === selected) report({ key: "editor.open_failed", args: { path, detail } });
+  } finally {
+    workspace.opening.delete(path);
+  }
 }
 
 function updateTabLabels() {
@@ -215,7 +312,7 @@ function updateTabLabels() {
         }
         label ||= `/${parent.join("/")}`;
       }
-      for (const context of [workspace.tabPath, workspace.sidebarPath]) {
+      for (const context of [workspace.sidebarPath]) {
         context.textContent = label;
         context.hidden = !label;
       }
@@ -223,84 +320,81 @@ function updateTabLabels() {
   }
 }
 
-function focusTerminal(workspace) {
-  if (globalSkillsView.hidden && workspace === selected && workspace?.view === "terminal" &&
-      !document.querySelector("dialog[open], :popover-open") && !choosing) {
-    workspace.terminal.focus();
-  }
-}
-
-function showView(workspace, view) {
-  closeActionMenu();
-  workspace.view = view;
-  workspace.container.hidden = view !== "terminal";
-  workspace.status.hidden = view !== "terminal" || !workspace.status.firstElementChild.textContent;
-  workspace.codex.panel.hidden = view !== "codex";
-  workspace.editor.panel.hidden = view !== "editor";
-  workspace.skills.panel.hidden = view !== "skills";
-  workspace.external.details.classList.toggle("outside-terminal", view !== "terminal");
-  element("terminal-view").setAttribute("aria-pressed", String(view === "terminal"));
-  element("codex-view").setAttribute("aria-pressed", String(view === "codex"));
-  element("editor-view").setAttribute("aria-pressed", String(view === "editor"));
-  element("skills-view").setAttribute("aria-pressed", String(view === "skills"));
-  if (view === "skills") workspace.skills.refresh();
-  else workspace.skills.leave();
-  requestAnimationFrame(() => {
-    resize(workspace);
-    focusTerminal(workspace);
-    if (workspace === selected && view === "editor") workspace.editor.focus();
-  });
+function setupAgents(workspace, badge) {
+  const codex = workspace.codex = createCodexPanel(workspace, renderRequests);
+  const details = document.createElement("details");
+  details.className = "external-activity";
+  bindMessage(details, "external.label", undefined, "aria-label");
+  const summary = document.createElement("summary");
+  const status = document.createElement("p");
+  const list = document.createElement("ul");
+  details.append(summary, status, list);
+  workspace.external = { badge, status, list, details, summary };
+  renderExternalActivity(workspace.external, "checking");
+  const rows = workspace.agentRows = document.createElement("div");
+  const start = document.createElement("button");
+  start.className = "agent-start";
+  bindMessage(start, "codex.start");
+  start.onclick = () => {
+    if (closing) return;
+    if (!workspace.items.includes(codex)) {
+      Object.assign(codex, { kind: "codex", name: () => "Codex" });
+      addItem(workspace, codex);
+    } else activate(workspace, codex);
+    void codex.start();
+  };
+  workspace.startCodex = start;
+  workspace.agents.append(rows, details, start);
 }
 
 function renderRequests() {
-  const requests = element("requests");
-  const focused = requests.contains(document.activeElement) && document.activeElement;
-  const existing = new Map(Array.from(requests.children, (item) => [item.requestKey, item]));
-  let position = requests.firstElementChild;
-  let count = 0;
-  for (const workspace of workspaces.values()) {
-    const pending = workspace.codex.requests();
-    const session = workspace.codex.session();
-    workspace.badge.hidden = pending.length === 0;
-    workspace.badge.textContent = pending.length ? t("ui.waiting", { count: pending.length }) : "";
-    workspace.tabBadge.hidden = !pending.length;
-    workspace.tabBadge.textContent = String(pending.length);
-    for (const entry of pending) {
-      const key = JSON.stringify([workspace.id, session, entry.key]);
-      let item = existing.get(key);
-      existing.delete(key);
-      const titled = pluginActivity?.titles.find(({ workspace: id, session: run, request }) =>
-        id === workspace.id && run === session && request === entry.key);
-      const title = (titled?.prefix ?? "") + t(entry.kind === "question" ? "ui.question" : "ui.approval");
-      const context = workspace.sidebarPath.hidden ? workspace.name
-        : `${workspace.sidebarPath.textContent}/${workspace.name}`;
-      if (!item) {
-        item = document.createElement("li");
-        item.requestKey = key;
-        const button = document.createElement("button");
-        button.className = "workspace request-link";
-        button.addEventListener("click", () => {
-          if (workspace.codex.session() !== session ||
-              !workspace.codex.requests().some(({ key }) => key === entry.key)) return;
-          workspace.view = "codex";
-          select(workspace);
-          workspace.codex.showRequest(entry.key);
-        });
-        item.append(button);
+  for (const w of workspaces.values()) {
+    const codex = w.codex;
+    const session = codex.session();
+    const pending = codex.requests();
+    const rows = [];
+    let count = pending.length;
+    if (w.items.includes(codex)) {
+      if (!pending.length) rows.push(["managed", "Codex", codex.status(), "", () => activate(w, codex)]);
+      for (const entry of pending) {
+        const title = pluginActivity?.titles?.find(r => r.workspace === w.id &&
+          r.session === session && r.request === entry.key);
+        rows.push(["request-" + session + "-" + entry.key, "Codex",
+          (title?.prefix ?? "") + t(entry.kind === "question" ? "ui.question" : "ui.approval"), "input", () => {
+            if (codex.session() !== session || !codex.requests().some(r => r.key === entry.key)) return;
+            codex.showRequest(entry.key);
+            activate(w, codex);
+          }]);
       }
-      const button = item.firstElementChild;
-      const label = `${context} · ${title}`;
-      if (button.textContent !== label) button.textContent = label;
-      button.title = `${title} · ${workspace.path}`;
-      if (item === position) position = position.nextElementSibling;
-      else requests.insertBefore(item, position);
-      count++;
     }
+    for (const item of w.items) {
+      if (!item.agent || !item.running()) continue;
+      const state = item.agentState || "unknown";
+      if (state === "input") count++;
+      rows.push([item.tab.id, item.agent.name + " · " + item.name(), t("ui.agent_" + state), state, () => activate(w, item)]);
+    }
+    w.startCodex.hidden = Boolean(codex.running());
+    w.badge.hidden = count === 0;
+    w.badge.textContent = count ? t("ui.waiting", { count }) : "";
+    if (!rows.length) rows.push(["empty", t(w.external.scan === "unavailable" ? "ui.agent_unknown" : "ui.no_agents")]);
+    const previous = new Map(Array.from(w.agentRows.children, row => [row.dataset.key, row]));
+    for (const [key, name, note, state, click] of rows) {
+      let row = previous.get(key);
+      if (!row) {
+        row = document.createElement(click ? "button" : "p");
+        row.dataset.key = key;
+        row.append(document.createElement("span"), document.createElement("small"));
+        w.agentRows.append(row);
+      }
+      previous.delete(key);
+      row.firstChild.textContent = name;
+      row.lastChild.textContent = note || "";
+      row.lastChild.hidden = !note;
+      row.dataset.state = state || "";
+      row.onclick = click ?? null;
+    }
+    for (const row of previous.values()) row.remove();
   }
-  for (const item of existing.values()) item.remove();
-  if (focused?.isConnected && document.activeElement !== focused) focused.focus();
-  element("pending").hidden = !count;
-  element("pending").querySelector("h2").textContent = t("ui.request_count", { count });
 }
 
 function renderPlugins() {
@@ -453,158 +547,65 @@ function unregisterPlugin(entry) {
     .find((button) => button.dataset.removePlugin === id) ?? element("plugins-register"));
 }
 
-async function start(workspace) {
-  if (workspace.starting || workspace.running) return;
-  workspace.starting = true;
-  workspace.terminal.reset();
-  setStatus(workspace, "ui.shell_starting");
-  workspace.status.lastElementChild.hidden = true;
-  resize(workspace);
-  const output = new Channel();
-  let ended = false;
-  output.onmessage = ({ event, data }) => {
-    if (!workspaces.has(workspace.id)) return;
-    if (event === "output") {
-      workspace.terminal.write(new Uint8Array(data));
-    } else {
-      ended = true;
-      workspace.running = false;
-      setStatus(workspace, data ? "ui.shell_exited_with_detail" : "ui.shell_exited", { detail: data });
-      workspace.status.lastElementChild.hidden = false;
-    }
-  };
-
-  try {
-    const { cols, rows } = workspace.terminal;
-    await invoke("start_terminal", { id: workspace.id, cols, rows, output });
-    if (!ended) {
-      workspace.running = true;
-      setStatus(workspace, "");
-      resize(workspace);
-      focusTerminal(workspace);
-    }
-  } catch (error) {
-    setStatus(workspace, "ui.shell_failed", { detail: error });
-    workspace.status.lastElementChild.hidden = false;
-  } finally {
-    workspace.starting = false;
-  }
-}
-
 function createWorkspace(folder) {
   const name = folder.path.split("/").at(-1) || "/";
   const item = document.createElement("li");
   const button = document.createElement("button");
-  const title = document.createElement("span");
-  const path = document.createElement("span");
-  const badge = document.createElement("span");
   button.className = "workspace";
+  button.innerHTML = '<span></span><span class="folder-path"></span><span class="external-count"></span><span class="waiting" hidden></span>';
+  const [title, sidebarPath, externalBadge, badge] = button.children;
   title.textContent = name;
-  path.className = "folder-path";
-  badge.className = "waiting";
-  badge.id = `workspace-waiting-${folder.id}`;
-  badge.hidden = true;
-  const externalBadge = document.createElement("span");
-  externalBadge.className = "external-count";
-  externalBadge.id = `workspace-external-${folder.id}`;
-  button.append(title, path, externalBadge, badge);
+  badge.id = "waiting-" + folder.id;
+  externalBadge.id = "external-" + folder.id;
   button.title = folder.path;
   button.setAttribute("aria-label", folder.path);
-  button.setAttribute("aria-describedby", `${badge.id} ${externalBadge.id}`);
-  item.append(button);
+  button.setAttribute("aria-describedby", badge.id + " " + externalBadge.id);
+  const menu = createActionMenu("", { icon: "more", name: () => t("ui.project_menu", {path: folder.path}) });
+  const terminal = document.createElement("button");
+  bindMessage(terminal, "ui.new_terminal");
+  const close = document.createElement("button");
+  bindMessage(close, "ui.close_workspace");
+  close.className = "menu-danger";
+  const skills = document.createElement("button");
+  bindMessage(skills, "ui.project_skills");
+  addActionGroup(menu.popover, name, terminal, skills, close);
+  item.append(button, menu.container);
   list.append(item);
 
-  const tab = document.createElement("button");
-  const tabPath = document.createElement("span");
-  const tabBadge = document.createElement("span");
-  tabBadge.className = "tab-waiting";
-  tabBadge.hidden = true;
-  tab.id = `workspace-tab-${folder.id}`;
-  tab.title = folder.path;
-  tab.className = "workspace-tab";
-  tab.setAttribute("role", "tab");
-  tab.setAttribute("aria-controls", `workspace-panel-${folder.id}`);
-  tab.setAttribute("aria-label", `${name} ${folder.path}`);
-  tab.setAttribute("aria-describedby", badge.id);
-  tabPath.className = "folder-path";
-  tab.append(name, tabPath, tabBadge);
-  tabs.append(tab);
-
   const panel = document.createElement("section");
-  panel.id = `workspace-panel-${folder.id}`;
-  panel.setAttribute("role", "tabpanel");
-  panel.setAttribute("aria-labelledby", tab.id);
   panel.className = "session";
-  panel.hidden = true;
-  const container = document.createElement("div");
-  container.className = "terminal";
-  const status = document.createElement("div");
-  status.className = "session-status";
-  status.setAttribute("role", "status");
-  const statusText = document.createElement("span");
-  const restart = document.createElement("button");
-  bindMessage(restart, "ui.shell_restart");
-  status.append(statusText, restart);
-  panel.append(container, status);
   panels.append(panel);
-
-  const terminal = new Terminal({
-    fontFamily: 'Menlo, "Courier New", monospace',
-    fontSize: 13,
-    cursorBlink: true,
-    theme: { background: "#121a20", foreground: "#e6eff1", cursor: "#85e2ca" },
-  });
-  const fit = new FitAddon();
-  terminal.loadAddon(fit);
+  const tree = document.createElement("div");
+  const agents = document.createElement("div");
+  element("trees").append(tree);
+  element("agent-lists").append(agents);
   const workspace = {
-    ...folder, name, button, tab, tabPath, tabBadge, sidebarPath: path,
-    panel, container, status, terminal, fit, badge, view: "terminal",
+    ...folder, name, menu, button, sidebarPath, badge, panel, tree, agents,
+    items: [], sequence: 0, opening: new Set(), lastOpen: 0,
   };
-  workspace.codex = createCodexPanel(workspace, renderRequests);
-  workspace.editor = createEditor(workspace, report);
-  workspace.skills = createSkillsPanel(workspace, chooseSkillsRepository, switchSkillsProfile, {
-    diagnostics,
-    chooseTargetDirectory: () => open({
-      directory: true, title: t("ui.project_skill_target"), defaultPath: workspace.path,
-    }),
-  });
-  const externalPanel = document.createElement("details");
-  externalPanel.className = "external-activity";
-  bindMessage(externalPanel, "external.label", undefined, "aria-label");
-  const externalHeading = document.createElement("summary");
-  const externalStatus = document.createElement("p");
-  externalStatus.setAttribute("role", "status");
-  const externalList = document.createElement("ul");
-  workspace.external = {
-    badge: externalBadge, status: externalStatus, list: externalList,
-    details: externalPanel, summary: externalHeading,
+  workspace.explorer = createExplorer(tree, folder.id, path => openFile(workspace, path));
+  setupAgents(workspace, externalBadge);
+  terminal.onclick = () => {
+    if (!canOpenFolder() || workspaces.get(workspace.id) !== workspace) return;
+    select(workspace);
+    void newTerminal(workspace);
   };
-  renderExternalActivity(workspace.external, "checking");
-  externalPanel.append(externalHeading, externalStatus, externalList);
-  panel.append(workspace.codex.panel, workspace.editor.panel, workspace.skills.panel, externalPanel);
-  button.addEventListener("click", () => select(workspace));
-  tab.addEventListener("click", () => select(workspace));
-  restart.addEventListener("click", () => start(workspace));
-  let pendingInput = Promise.resolve();
-  terminal.onData((data) => {
-    if (workspace === selected && workspace.view === "terminal" && workspace.running && !dialog.open && !choosing && !closing) {
-      pendingInput = pendingInput
-        .then(() => invoke("write_terminal", { id: folder.id, data }))
-        .catch(report);
-    }
-  });
-  terminal.onResize(({ cols, rows }) => {
-    if (workspace.running) invoke("resize_terminal", { id: folder.id, cols, rows }).catch(report);
-  });
-  const observer = new ResizeObserver(() => resize(workspace));
-  observer.observe(container);
+  skills.onclick = () => invoke("open_project_skills", { id: folder.id }).catch(report);
+  close.onclick = () => closeWorkspace(false, workspace);
+  item.oncontextmenu = (event) => {
+    event.preventDefault();
+    if (!menu.popover.matches(":popover-open")) menu.trigger.click();
+  };
+  button.onclick = () => select(workspace);
   workspace.dispose = () => {
-    observer.disconnect();
-    workspace.disposeIme?.();
-    terminal.dispose();
+    for (const entry of workspace.items) {
+      entry.dispose?.();
+      entry.row.remove();
+    }
     workspace.codex.dispose();
     item.remove();
-    tab.remove();
+    tree.remove();
+    agents.remove();
     panel.remove();
   };
   return workspace;
@@ -631,13 +632,11 @@ async function openWorkspace(path, revision = null) {
   } else {
     workspace = createWorkspace(folder);
     workspaces.set(folder.id, workspace);
+    renderRequests();
     updateTabLabels();
     select(workspace);
-    workspace.terminal.open(workspace.container);
-    if (workspace.terminal.textarea) bindMessage(workspace.terminal.textarea, "terminal.input", undefined, "aria-label");
-    workspace.disposeIme = attachTerminalIme(workspace.terminal);
+    await newTerminal(workspace);
     void refreshExternalActivity();
-    await start(workspace);
   }
   if (folder.history_error) {
     report({ key: "ui.recent_save_failed", args: { detail: folder.history_error } });
@@ -652,8 +651,7 @@ async function openRecentFolder(path, revision) {
   } finally {
     choosing = false;
   }
-  if (selected.view === "terminal") focusTerminal(selected);
-  else selected.tab.focus();
+  focusTerminal(selected);
 }
 
 async function openFolder() {
@@ -673,9 +671,15 @@ async function openFolder() {
   }
 }
 
+listen("skills-context-changed", () => {
+  pluginActionError = undefined;
+  void refreshPluginActivity();
+  void recentFolders.refresh();
+  void refreshSkillsContext();
+}).catch(report);
+
 async function refreshSkillsContext() {
   if (!globalSkillsView.hidden) await globalSkills.refresh();
-  else if (selected?.view === "skills") await selected.skills.refresh();
 }
 
 async function switchSkillsProfile(profile) {
@@ -684,9 +688,6 @@ async function switchSkillsProfile(profile) {
   recentFolders.clear();
   try {
     await invoke("skills_switch_profile", { profile });
-    pluginActionError = undefined;
-    void refreshPluginActivity();
-    await refreshSkillsContext();
   } finally {
     choosing = false;
     void recentFolders.refresh();
@@ -700,8 +701,6 @@ async function chooseSkillsRepository(revision) {
     const path = await open({ directory: true, title: t("ui.repository_choose") });
     if (path === null) return;
     await invoke("skills_choose_repository", { path, revision });
-    await refreshSkillsContext();
-    void recentFolders.refresh();
   } finally {
     choosing = false;
   }
@@ -785,10 +784,10 @@ async function importGithubSkill(repository, revision, profile) {
   }
 }
 
-function confirmClose(quit, workspaces) {
-  bindMessage(element("confirm-title"), quit ? "ui.quit_question" : "ui.close_question");
+function confirmClose(quit, workspaces, single = false) {
+  bindMessage(element("confirm-title"), single ? "ui.end_item" : quit ? "ui.quit_question" : "ui.close_question");
   element("confirm-paths").textContent = workspaces.map(({ path }) => path).join("\n");
-  bindMessage(element("confirm-action"), quit ? "app.quit" : "ui.close_workspace");
+  bindMessage(element("confirm-action"), single ? "ui.end" : quit ? "app.quit" : "ui.close_workspace");
   dialog.returnValue = "cancel";
   dialog.showModal();
   return new Promise((resolve) => {
@@ -796,20 +795,54 @@ function confirmClose(quit, workspaces) {
   });
 }
 
-async function closeWorkspace(quit = false) {
+async function closeItem(workspace, item) {
+  if (!canOpenFolder() || item.busy?.()) return;
+  closing = true;
+  try {
+    if (item.running?.()) {
+      if (!await confirmClose(false, [{path: workspace.path + " · " + item.name()}], true)) return;
+    }
+    if (item.dirty?.()) {
+      const decision = await confirmDocument(item.fullPath());
+      if (decision === "cancel" || (decision === "save" && !await item.save())) {
+        activate(workspace, item);
+        return;
+      }
+    }
+    await item.close?.();
+    const i = workspace.items.indexOf(item);
+    workspace.items.splice(i, 1);
+    item.dispose?.();
+    item.row.remove();
+    item.panel.remove();
+    for (const entry of workspace.items) updateTab(entry);
+    if (item === workspace.active) activate(workspace, workspace.items[i] ?? workspace.items[i - 1]);
+    renderRequests();
+  } catch (error) {
+    report(error);
+  } finally {
+    closing = false;
+    focusTerminal(selected);
+  }
+}
+
+async function closeWorkspace(quit = false, workspace = selected) {
   const sourceEditor = globalSkills.sourceViewer;
-  if (closing || choosing || (!quit && !selected)
-    || (quit && sourceEditor.busy())
-    || Array.from(workspaces.values()).some(({ editor }) => editor.busy())) return;
+  if (closing || choosing || (!quit && !workspace) || document.querySelector("dialog[open]") ||
+      (quit && sourceEditor.busy())) return;
+  const candidates = quit ? Array.from(workspaces.values()) : [workspace];
+  if (candidates.some(w => w.opening.size || w.items.some(item => item.busy?.()))) return;
   closing = true;
   closeActionMenu();
   report();
-  const workspace = selected;
   try {
-    const candidates = quit ? Array.from(workspaces.values()) : [workspace];
     const active = await Promise.all(candidates.map(({ id }) => invoke("terminal_running", { id })));
-    if (active.some(Boolean) && !await confirmClose(quit, candidates.filter((_, index) => active[index]))) return;
-    if (quit && sourceEditor.busy()) return;
+    const sessions = candidates.flatMap((w, i) => {
+      if (!active[i]) return [];
+      const names = w.items.filter(item => item.running?.()).map(item => item.name());
+      return [{path: [w.path, ...names].join(" · ")}];
+    });
+    if (sessions.length && !await confirmClose(quit, sessions)) return;
     const saves = [];
     let saveSource = false;
     if (quit && sourceEditor.dirty()) {
@@ -818,33 +851,32 @@ async function closeWorkspace(quit = false) {
       saveSource = decision === "save";
     }
     for (const candidate of candidates) {
-      if (!candidate.editor.dirty()) continue;
-      const decision = await confirmDocument(candidate.editor.fullPath());
-      if (decision === "cancel") {
-        candidate.view = "editor";
-        select(candidate);
-        return;
+      for (const file of candidate.items.filter(item => item.dirty?.())) {
+        const decision = await confirmDocument(file.fullPath());
+        if (decision === "cancel") {
+          candidate.active = file;
+          select(candidate);
+          return;
+        }
+        if (decision === "save") saves.push({ candidate, file });
       }
-      if (decision === "save") saves.push(candidate);
     }
     if (saveSource && !await sourceEditor.save()) return;
-    for (const candidate of saves) {
-      if (!await candidate.editor.save()) {
-        candidate.view = "editor";
+    for (const {candidate, file} of saves) {
+      if (!await file.save()) {
+        candidate.active = file;
         select(candidate);
         return;
       }
     }
-    for (const candidate of candidates) candidate.skills.leave();
-    if (quit) {
-      await invoke("quit");
-    } else {
+    if (quit) await invoke("quit");
+    else {
       await invoke("close_workspace", { id: workspace.id });
       workspaces.delete(workspace.id);
       workspace.dispose();
       updateTabLabels();
+      if (workspace === selected) select(workspaces.values().next().value);
       renderRequests();
-      select(workspaces.values().next().value);
       void refreshExternalActivity();
     }
   } catch (error) {
@@ -893,13 +925,15 @@ pluginsView.addEventListener("keydown", (event) => {
 });
 element("plugins-register").addEventListener("click", registerPlugin);
 element("open-empty").addEventListener("click", openFolder);
-element("close").addEventListener("click", () => closeWorkspace());
-element("terminal-view").addEventListener("click", () => showView(selected, "terminal"));
-element("codex-view").addEventListener("click", () => showView(selected, "codex"));
-element("editor-view").addEventListener("click", () => showView(selected, "editor"));
-element("skills-view").addEventListener("click", () => showView(selected, "skills"));
+for (const id of ["new-terminal", "first-terminal"]) {
+  element(id).onclick = () => newTerminal(selected);
+}
+// Shrinking the tab strip can clip the active tab without changing selection.
+new ResizeObserver(() => {
+  selected?.active?.row.scrollIntoView({ block: "nearest", inline: "nearest" });
+}).observe(tabs);
 tabs.addEventListener("keydown", (event) => {
-  const ordered = Array.from(tabs.children);
+  const ordered = selected.items.map(item => item.tab);
   const current = ordered.indexOf(event.target);
   if (current === -1) return;
   const last = ordered.length - 1;
@@ -912,12 +946,18 @@ tabs.addEventListener("keydown", (event) => {
     default: return;
   }
   event.preventDefault();
+  activate(selected, selected.items[next], false);
   ordered[next].focus();
 });
 listen("quit-requested", () => closeWorkspace(true)).catch(report);
 listen("external-activity-changed", refreshExternalActivity).then(refreshExternalActivity).catch(report);
 listen("plugin-activity-changed", refreshPluginActivity).then(refreshPluginActivity).catch(report);
 window.addEventListener("keydown", (event) => {
+  if (event.metaKey && !event.isComposing && event.key === "s" && selected?.active?.save &&
+      globalSkillsView.hidden && canInput()) {
+    event.preventDefault();
+    void selected.active.save();
+  }
   if (event.metaKey && !event.isComposing && !event.repeat && event.key === "o") {
     event.preventDefault();
     event.stopPropagation();

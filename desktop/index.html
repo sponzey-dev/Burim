@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Burim</title>
+    <title>Sponzey Burim</title>
   </head>
   <body>
     <aside class="sidebar" aria-label="Workspaces" data-i18n-aria="ui.workspaces">
@@ -14,11 +14,15 @@
           <button id="open" data-i18n="ui.open_folder">Open folder</button>
         </div>
       </div>
-      <section id="pending" aria-label="Codex requests" data-i18n-aria="ui.codex_requests" hidden>
-        <h2 data-i18n="ui.codex_requests">Codex requests</h2>
-        <ul id="requests"></ul>
-      </section>
       <ul id="workspaces" aria-label="Open folders" data-i18n-aria="ui.open_folders"></ul>
+      <section id="explorer" class="side-section" hidden>
+        <button aria-expanded="true" aria-controls="trees" data-i18n="editor.workspace_files">Workspace files</button>
+        <div id="trees"></div>
+      </section>
+      <section id="agents" class="side-section" hidden>
+        <button aria-expanded="true" aria-controls="agent-lists" data-i18n="ui.agents">Agents</button>
+        <div id="agent-lists"></div>
+      </section>
       <div class="sidebar-utilities">
       <section id="recent-folders" aria-label="Recent folders" data-i18n-aria="ui.recent_folders" hidden>
         <h2 id="recent-profile">Recent folders</h2>
@@ -42,18 +46,9 @@
     </aside>
     <main>
       <div id="tab-bar" hidden>
-        <div id="workspace-tabs" role="tablist" aria-label="Open workspaces" data-i18n-aria="ui.open_workspaces"></div>
-        <button id="close" data-i18n="ui.close_workspace">Close workspace</button>
+        <div id="work-tabs" role="tablist" data-i18n-aria="ui.open_items"></div>
+        <button id="new-terminal" data-i18n="ui.new_terminal">New terminal</button>
       </div>
-      <header id="workspace-bar" hidden>
-        <div id="path" tabindex="0"></div>
-        <div class="workspace-actions">
-          <button id="terminal-view" aria-pressed="true" data-i18n="ui.terminal">Terminal</button>
-          <button id="codex-view" aria-pressed="false">Codex</button>
-          <button id="editor-view" aria-pressed="false" data-i18n="ui.editor">Editor</button>
-          <button id="skills-view" aria-pressed="false" data-i18n="ui.skills">Skills</button>
-        </div>
-      </header>
       <div id="error" role="alert" hidden></div>
       <section id="empty">
         <h2 data-i18n="ui.open_workspace">Open a workspace</h2>
@@ -62,6 +57,10 @@
       </section>
       <section id="global-skills" aria-labelledby="global-skills-title" hidden>
         <header><h2 id="global-skills-title" data-i18n="ui.global_skills">Global Skills</h2></header>
+      </section>
+      <section id="no-tabs" hidden>
+        <p data-i18n="ui.no_items"></p>
+        <button class="primary" id="first-terminal" data-i18n="ui.new_terminal"></button>
       </section>
       <div id="panels"></div>
     </main>

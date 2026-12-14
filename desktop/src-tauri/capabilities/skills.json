@@ -1,0 +1,5 @@
+{
+  "identifier": "skills",
+  "windows": ["skills-*"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "dialog:allow-open"]
+}

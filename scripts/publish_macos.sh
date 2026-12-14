@@ -57,17 +57,19 @@ $marker
 
 ## Burim $version for macOS
 
-Burim brings folder tabs, a terminal, text editing, Codex questions and approvals, skill management, and local plugins into one window.
-
-The macOS app and terminal dashboard share an English or Korean language setting. Change the language from the Burim menu while workspaces and sessions are open. This version also includes the new Burim app icon.
+- Choose a project in the sidebar and switch among its open terminals, files, and conversations in the top tab row.
+- Open multiple shells with **+** or **⋯ → New terminal**. Numbered tabs stay with their projects when you switch.
+- Browse project files and agent status in the sidebar. Open **Project skills…** in its own window.
+- Keep the active tab and the terminal’s bottom row visible in smaller windows.
 
 Download **$asset** and **SHA256SUMS**. This release is for Apple Silicon and uses an ad hoc signature without Apple notarization. Review the first-launch steps in the [English README](https://github.com/$repo/blob/$tag/README.md).
 
 ## 한국어
 
-폴더별 탭과 내장 터미널, 파일 편집, Codex 질문·승인, 스킬 관리와 로컬 플러그인을 한 창에서 사용합니다.
-
-macOS 앱과 터미널 대시보드가 영어·한국어 설정을 공유합니다. 작업 공간과 세션을 연 상태에서 Burim 메뉴로 언어를 바꿀 수 있습니다. 새 Burim 앱 아이콘도 적용했습니다.
+- 왼쪽에서 프로젝트를 선택하고 상단의 터미널·파일·대화 탭으로 전환합니다.
+- 상단 **＋** 또는 **⋯ → 새 터미널**에서 셸을 추가합니다. 번호가 붙은 탭과 실행 상태는 프로젝트별로 유지됩니다.
+- 왼쪽에서 파일과 에이전트 상태를 확인하고 **프로젝트 스킬…**을 별도 창으로 엽니다.
+- 작은 창에서도 선택한 탭과 터미널 마지막 행이 보입니다.
 
 Apple Silicon Mac에서 **$asset**과 **SHA256SUMS**를 내려받으세요. Apple 공증이 없는 배포본입니다. 첫 실행 절차는 [한국어 README](https://github.com/$repo/blob/$tag/README.ko.md)에서 확인하세요.
 NOTES

@@ -2,7 +2,7 @@
 set -eu
 
 CDPATH= cd "$(dirname "$0")/desktop"
-app="src-tauri/target/debug/bundle/macos/Burim.app"
+app="src-tauri/target/debug/bundle/macos/Sponzey Burim.app"
 
 if [ ! -x "$app/Contents/MacOS/burim-desktop" ]; then
     npm ci

@@ -10,6 +10,7 @@ pub(super) struct ExternalCli(Observation);
 
 #[derive(Serialize)]
 pub(super) struct Activity {
+    pub(super) terminals: BTreeMap<u32, super::TerminalAgent>,
     status: &'static str,
     folders: BTreeMap<u32, FolderActivity>,
 }
@@ -46,6 +47,7 @@ impl ExternalCli {
     ) -> Activity {
         let folders = folders.into_iter().collect::<Vec<_>>();
         let mut activity = Activity {
+            terminals: BTreeMap::new(),
             status: match self.0.status {
                 ScanStatus::Checking => "checking",
                 ScanStatus::Ready => "ready",

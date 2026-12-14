@@ -73,6 +73,7 @@ export function createCodexPanel(workspace, onRequests) {
   function setState(key, args) {
     stateMessage = { key, ...args };
     renderState();
+    onRequests();
   }
   renderState();
 
@@ -139,7 +140,7 @@ export function createCodexPanel(workspace, onRequests) {
         message.querySelector("button").disabled = !run.ready || run.id === undefined;
       } else if (event === "pending") {
         run.requests = data;
-        showRequest(openedKey);
+        showRequest(run.requests.some(r => r.key === openedKey) ? openedKey : run.requests[0]?.key);
         onRequests();
       } else if (event === "ended") {
         finish(run, data);
@@ -150,7 +151,7 @@ export function createCodexPanel(workspace, onRequests) {
       if (run.live) {
         end.disabled = false;
         message.querySelector("button").disabled = !run.ready;
-        if (run.requests.length) onRequests();
+        onRequests();
       }
     } catch (cause) {
       finish(run, cause);
@@ -192,9 +193,11 @@ export function createCodexPanel(workspace, onRequests) {
     message.querySelector("button").disabled = true;
     try {
       await invoke("send_codex_message", { workspace: workspace.id, session: run.id, text });
+      if (active !== run) return;
       append(`\n› ${text}\n`);
       messageInput.value = "";
     } catch (cause) {
+      if (active !== run) return;
       appendMessages([cause], "\n");
       if (run.live) {
         run.ready = true;
@@ -225,6 +228,22 @@ export function createCodexPanel(workspace, onRequests) {
 
   return {
     panel,
+    start: startCodex,
+    busy: () => receiving || (active?.live && active.id === undefined),
+    running: () => active?.live,
+    status: () => state.textContent,
+    focus() {
+      if (!panel.clientHeight) return;
+      if (!request.hidden) (answer.hidden ? decline : answer).focus();
+      else if (!message.hidden) messageInput.focus();
+      else begin.focus();
+    },
+    async close() {
+      if (active?.live) await invoke("stop_codex", {workspace: workspace.id, session: active.id});
+      active = undefined;
+      openedKey = undefined;
+      answer.value = messageInput.value = transcript.textContent = "";
+    },
     requests: () => active?.requests ?? [],
     session: () => active?.id,
     showRequest,

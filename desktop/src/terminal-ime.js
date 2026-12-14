@@ -95,8 +95,15 @@ export function bindTerminalIme(terminal, preview) {
     textarea.focus({ preventScroll: true });
     settling = false;
   }
+  // Pointer focus changes precede click. Flush to the outgoing PTY before
+  // WebKit clears the marked text and the next tab becomes active.
+  function beforeSwitch(event) {
+    if (event.target.closest?.("#work-tabs, #new-terminal, .sidebar button")) preserveComposition();
+  }
+  document?.addEventListener("pointerdown", beforeSwitch, true);
   document?.addEventListener("burim-language-changed", preserveComposition);
   return () => {
+    document?.removeEventListener("pointerdown", beforeSwitch, true);
     document?.removeEventListener("burim-language-changed", preserveComposition);
     for (const [type, listener] of listeners) element.removeEventListener(type, listener, true);
   };
