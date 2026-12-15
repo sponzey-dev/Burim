@@ -80,10 +80,7 @@ impl Dashboard {
             .ok_or(Message::new("plugins.open_first"))?;
         match action {
             Action::Register => {
-                self.prompt = Some(Prompt {
-                    purpose: Purpose::PluginFolder,
-                    value: String::new(),
-                })
+                self.prompt = Some(Prompt::new(Purpose::PluginFolder, String::new()))
             }
             Action::Detail(id) => {
                 let entry = plugins.registry.find(&id)?;

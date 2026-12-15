@@ -4,12 +4,16 @@ import { bindTerminalIme } from "./terminal-ime.js";
 
 function fixture() {
   const area = {};
+  const document = Object.assign(new EventTarget(), {
+    activeElement: area, defaultView: { navigator: { platform: "MacIntel" } },
+  });
   const handlers = new Map();
   const sent = [];
   let draft = "";
   const dispose = bindTerminalIme({
     textarea: area,
     element: {
+      ownerDocument: document,
       addEventListener(type, handler) { handlers.set(type, handler); },
       removeEventListener(type) { handlers.delete(type); },
     },
@@ -17,11 +21,26 @@ function fixture() {
   }, (text) => { draft = text; });
   function emit(type, values = {}) {
     let stopped = false;
-    handlers.get(type)?.({ target: area, ...values, stopPropagation() { stopped = true; } });
+    handlers.get(type)?.({ target: area, preventDefault() {}, ...values, stopPropagation() { stopped = true; } });
     return stopped;
   }
   return { emit, sent, draft: () => draft, dispose };
 }
+
+test("Command arrows commit a Korean replacement draft before moving to the line boundary", () => {
+  const { emit, sent, draft } = fixture();
+  emit("input", { inputType: "insertText", data: "ㅎ" });
+  emit("input", { inputType: "insertReplacementText", data: "한" });
+  let prevented = 0;
+  const command = { metaKey: true, preventDefault: () => { prevented += 1; } };
+  assert.ok(emit("keydown", { ...command, key: "ArrowLeft", keyCode: 229 }));
+  assert.ok(emit("keydown", { ...command, key: "ArrowRight" }));
+  assert.equal(emit("keydown", { ...command, shiftKey: true, key: "ArrowLeft" }), false);
+  assert.equal(emit("keydown", { key: "ArrowRight" }), false);
+  assert.equal(prevented, 2);
+  assert.deepEqual(sent, ["한", "\x01", "\x05"]);
+  assert.equal(draft(), "");
+});
 
 test("WebKit Korean replacements reach the shell as two syllables before Enter", () => {
   const { emit, sent, draft } = fixture();
@@ -66,6 +85,7 @@ test("composition events and plain text remain available to xterm", () => {
   assert.equal(emit("input", { inputType: "insertText", data: "ㅎ", isComposing: true }), false);
   assert.equal(emit("input", { inputType: "insertCompositionText", data: "に" }), false);
   assert.equal(emit("keydown", { keyCode: 229 }), false);
+  assert.equal(emit("keydown", { key: "Meta", keyCode: 91, metaKey: true }), true);
   emit("compositionend");
   assert.equal(emit("input", { inputType: "insertText", data: "A" }), false);
   assert.deepEqual(sent, []);

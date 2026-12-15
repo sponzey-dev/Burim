@@ -6,7 +6,7 @@ Sponzey Burim is a macOS workspace for developers who use AI coding agents acros
 
 ## Install on macOS
 
-**Apple Silicon (M-series).** Download `Burim_0.0.3_macos_arm64.dmg` and `SHA256SUMS` from the [v0.0.3 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.3). Use a Mac with current macOS and WebKit updates. See the release notes for the macOS versions tested.
+**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.0.4_macos_arm64.dmg` and `SHA256SUMS` from the [v0.0.4 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.4).
 
 This release uses an ad hoc signature and has no Apple notarization or verified Developer ID. macOS may block the first launch. Managed Macs can prohibit an exception.
 
@@ -18,11 +18,35 @@ This release uses an ad hoc signature and has no Apple notarization or verified 
 ## Workspaces, terminals, and files
 
 1. Press **⌘O** to open a folder and start its first terminal. Select projects under **Workspaces** on the left. The top row shows only the selected project’s open items. Use the top-row **+** to add a terminal, or open a project’s right-click or **⋯** menu and choose **New terminal**. Switch shells using their numbered tabs.
-2. Expand folders under **Workspace files** and select files to open them. Press **⌘S** to save the active file. A dot marks unsaved edits. Switching projects preserves tabs and drafts.
-3. Select an entry under **Agents** to return to its terminal. Burim uses the current Codex or Claude Code screen to distinguish working, input needed, and idle. Unrecognized screens show **Unknown**. Answer questions and approvals for **Start Codex** sessions in their conversation tabs. Continue external CLI sessions in their original terminals.
+2. Expand folders under **Workspace files** and select files to open them. Press **⌘S** to save the active file. A dot marks unsaved edits. Switching projects preserves tabs and drafts. Use **Recent folders** in the sidebar to reopen a project.
+3. Install and sign in to Codex CLI or Claude Code separately. Run `codex` or `claude` in a workspace terminal and answer questions and approvals there. **Agents** groups sessions by project across open workspaces. Select an entry to jump to its terminal. Continue external CLI sessions in their original terminals.
 4. Right-click a project or choose **⋯ → Project skills…**. The separate window stays with that project. Use × to close a single item or **⋯ → Close workspace** to close the project.
 
+**Skills.** Use **Global Skills** or **Project skills…** to open the relevant scope. Create or import skills in the **Main Repository**, install them for Codex or Claude Code by copy or symbolic link, and review diagnostics and backups.
+
 **Profiles and plugins.** Personal and Work keep separate repositories, recent folders, and plugin settings. Use **Plugins** to register a trusted local package such as the [project tags example](plugins/project-tags/README.md).
+
+## Release history
+
+### [v0.0.4](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.4)
+
+- The macOS **Agents** sidebar groups Codex and Claude Code sessions across all open projects. Start agents in a workspace terminal and click their entries to return. **Blocked** marks a session that needs input. **Done** stays visible until you return to that terminal.
+- **⌘←** and **⌘→** move to the start and end of the line in the macOS terminal while preserving text composed with an input method. The terminal dashboard shows an editing cursor and supports editing and pasting at the cursor in prompts.
+- Sidebar section arrows show whether a section is expanded. **About Sponzey Burim** in the app menu shows the installed version and links to the website and GitHub.
+
+### [v0.0.3](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.3)
+
+- The sidebar selects a project. The top tab row shows its open terminals, files, and conversations, and each project can keep multiple numbered shells.
+- The sidebar shows project files and agent status. **Project skills…** opens a separate window for the selected project. Smaller windows keep the active tab and terminal’s bottom row accessible.
+
+### [v0.0.2](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.2)
+
+- Choose Korean, English, or System Default from the app menu. The macOS app and terminal dashboard share the setting and apply it while workspaces are open.
+- The release introduced a new app icon.
+
+### [v0.0.1](https://github.com/sponzey-dev/Burim/releases/tag/v.0.0.1)
+
+- The first Apple Silicon release brought folder tabs, an integrated terminal, text editing, Codex questions and approvals, skill management, and local plugins into one window.
 
 ## Build from source
 

@@ -1,7 +1,7 @@
 use super::{CloseTarget, Dashboard, Prompt, Purpose, selection, tree};
 use crate::i18n::Locale;
 use crate::workspace::{Workspace, editor};
-use crossterm::cursor::{Hide, MoveTo};
+use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::queue;
 use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
 use crossterm::terminal::{self, Clear, ClearType};
@@ -237,11 +237,29 @@ impl Dashboard {
             canvas.line(0, height.saturating_sub(3), width, &actions)?;
         }
         let status = self.prompt.as_ref().map(|p| {
-            let label = format!("{} › ", p.purpose.label(w, locale));
-            let space = usize::from(width).saturating_sub(label.width());
-            let value = p.value.replace(['\n', '\r', '\t'], " ");
-            let left = value.width().saturating_sub(space);
-            format!("{label}{}", editor::visible(&value, left, space))
+            let label = editor::visible(
+                &format!("{} › ", p.purpose.label(w, locale)),
+                0,
+                usize::from(width - 1),
+            );
+            let space = usize::from(width) - label.width();
+            let before = p.value[..p.cursor].replace(['\n', '\r', '\t'], " ");
+            let after = p.value[p.cursor..].replace(['\n', '\r', '\t'], " ");
+            let mut cells = before.width();
+            let mut left = 0;
+            for grapheme in before.graphemes(true) {
+                if cells < space {
+                    break;
+                }
+                cells -= grapheme.width();
+                left += grapheme.len();
+            }
+            let text = format!(
+                "{label}{}{}",
+                &before[left..],
+                editor::visible(&after, 0, space - cells)
+            );
+            (text, (label.width() + cells) as u16)
         });
         let notice = self.notice.render(locale);
         let hints = if self.notice.is_empty()
@@ -257,7 +275,7 @@ impl Dashboard {
             0,
             height.saturating_sub(2),
             width,
-            status.as_deref().unwrap_or(hints),
+            status.as_ref().map_or(hints, |(text, _)| text),
         )?;
         let alert_hint = locale.format("tui.alert_actions", &[("count", &pending.to_string())]);
         canvas.line(
@@ -296,6 +314,9 @@ impl Dashboard {
                 locale.text("tui.empty_actions")
             },
         )?;
+        if let Some((_, cursor)) = status {
+            queue!(canvas.out, MoveTo(cursor, height.saturating_sub(2)), Show)?;
+        }
         canvas.out.flush()
     }
 }

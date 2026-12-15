@@ -28,7 +28,9 @@ pub(super) struct Language {
 struct LanguageMenu {
     submenu: Submenu<Wry>,
     options: [CheckMenuItem<Wry>; 3],
+    about: MenuItem<Wry>,
     quit: MenuItem<Wry>,
+    app_name: String,
 }
 
 impl Language {
@@ -93,6 +95,11 @@ impl LanguageMenu {
             option.set_checked(state.mode == mode)?;
         }
         self.quit.set_text(state.locale.text("app.quit"))?;
+        self.about.set_text(
+            state
+                .locale
+                .format("about.title", &[("name", &self.app_name)]),
+        )?;
         Ok(())
     }
 }
@@ -103,6 +110,16 @@ pub(super) fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let menu = Menu::default(app)?;
     let items = menu.items()?;
     let application = items[0].as_submenu_unchecked();
+    let app_name = app.package_info().name.clone();
+    let about = MenuItem::with_id(
+        app,
+        crate::about::MENU_ID,
+        state.locale.format("about.title", &[("name", &app_name)]),
+        true,
+        None::<&str>,
+    )?;
+    application.remove_at(0)?;
+    application.insert(&about, 0)?;
     let submenu = Submenu::with_id(app, "language", state.locale.text("language.menu"), true)?;
     let [system, ko, en] = MODES.map(|(id, mode)| {
         CheckMenuItem::with_id(
@@ -133,7 +150,9 @@ pub(super) fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let _ = language.menu.set(LanguageMenu {
         submenu,
         options,
+        about,
         quit,
+        app_name,
     });
     Ok(menu)
 }

@@ -164,10 +164,7 @@ impl Dashboard {
     }
 
     fn skill_prompt(&mut self, input: Ask, value: String) {
-        self.prompt = Some(Prompt {
-            purpose: Purpose::Skill(input),
-            value,
-        });
+        self.prompt = Some(Prompt::new(Purpose::Skill(input), value));
     }
 
     fn skill_menu(&mut self, title: impl Into<Text>, actions: Vec<(Text, SkillAction)>) {
@@ -187,10 +184,7 @@ impl Dashboard {
             match Repository::configured(self.profile) {
                 Ok(repo) => self.library = Some(repo),
                 Err(e) => {
-                    self.prompt = Some(Prompt {
-                        purpose: Purpose::Repository,
-                        value: String::new(),
-                    });
+                    self.prompt = Some(Prompt::new(Purpose::Repository, String::new()));
                     return Err(e);
                 }
             }
@@ -382,12 +376,7 @@ impl Dashboard {
                 );
                 self.edit(w, inbox, out, None)?;
             }
-            Configure => {
-                self.prompt = Some(Prompt {
-                    purpose: Purpose::Repository,
-                    value: String::new(),
-                })
-            }
+            Configure => self.prompt = Some(Prompt::new(Purpose::Repository, String::new())),
             Diagnostics => {
                 self.diagnostic_list(&repo, w).map_err(Text::from_error)?;
             }

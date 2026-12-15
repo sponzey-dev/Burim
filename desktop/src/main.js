@@ -2,10 +2,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { Terminal } from "@xterm/xterm";
-import { terminalState } from "./agent-state.js";
+import { advanceAgentState, terminalState } from "./agent-state.js";
 import { createTerminal } from "./terminal.js";
 import "@xterm/xterm/css/xterm.css";
-import { createCodexPanel } from "./codex.js";
 import { createEditor } from "./editor.js";
 import { confirmDocument } from "./file-dialogs.js";
 import { renderExternalActivity } from "./external.js";
@@ -78,10 +77,9 @@ const workspaces = new Map();
 document.addEventListener("burim-language-changed", () => {
   updateTerminalStrings();
   for (const workspace of workspaces.values()) {
-    workspace.codex.refreshLanguage();
     renderExternalActivity(workspace.external, workspace.external.scan, workspace.external.folder);
   }
-  renderRequests();
+  renderAgents();
   for (const workspace of workspaces.values()) workspace.items.forEach(updateTab);
 });
 
@@ -124,26 +122,28 @@ async function refreshExternalActivity() {
   try {
     while (externalRefreshPending && workspaces.size) {
       externalRefreshPending = false;
-      const { status, folders, terminals } = await invoke("external_activity");
+      const { status, folders, terminals } = await invoke("external_activity")
+        .catch(() => ({ status: "unavailable", folders: {}, terminals: {} }));
       // A newer scan or a change to the open folders supersedes this response.
       if (externalRefreshPending) continue;
       for (const [id, workspace] of workspaces) {
         renderExternalActivity(workspace.external, status, folders[id]);
         for (const item of workspace.items) {
           if (!item.terminalId) continue;
-          item.agent = terminals[item.terminalId()];
-          item.agentState = terminalState(item);
+          const terminalId = item.terminalId();
+          const agent = terminals[terminalId];
+          if (item.agent?.terminalId !== terminalId || item.agent?.pid !== agent?.pid ||
+              item.agent?.started !== agent?.started || item.agent?.name !== agent?.name) {
+            item.agentStatus = undefined;
+          }
+          item.agent = agent && { ...agent, terminalId };
+          if (item.agent) updateAgentState(workspace, item);
         }
       }
     }
-  } catch {
-    for (const workspace of workspaces.values()) {
-      for (const item of workspace.items) item.agent = undefined;
-      renderExternalActivity(workspace.external, "unavailable");
-    }
   } finally {
     refreshingExternal = false;
-    renderRequests();
+    renderAgents();
   }
 }
 
@@ -155,7 +155,7 @@ function focusTerminal(workspace) {
   if (workspace && workspace === selected && workspace.active?.kind === "terminal") workspace.active.focus();
 }
 
-function select(workspace) {
+function select(workspace, target = workspace?.active) {
   closeActionMenu();
   if (!globalSkillsView.hidden) {
     globalSkills.leave();
@@ -166,14 +166,14 @@ function select(workspace) {
   for (const item of workspaces.values()) {
     const active = item === workspace;
     item.button.setAttribute("aria-current", String(active));
-    item.panel.hidden = item.tree.hidden = item.agents.hidden = !active;
+    item.panel.hidden = item.tree.hidden = !active;
     for (const tab of item.items) tab.row.hidden = !active;
   }
   for (const id of ["explorer", "agents", "tab-bar"]) element(id).hidden = !workspace;
   element("empty").hidden = Boolean(workspace);
   if (workspace) {
     workspace.button.scrollIntoView({ block: "nearest" });
-    activate(workspace, workspace.active);
+    activate(workspace, target);
   } else {
     element("no-tabs").hidden = panels.hidden = true;
     element("open-empty").focus();
@@ -217,6 +217,7 @@ function activate(workspace, item, focus = true) {
   item.row.scrollIntoView({ block: "nearest", inline: "nearest" });
   workspace.explorer?.mark(item.path);
   item.resize?.();
+  if (isCurrentAgent(item) && updateAgentState(workspace, item)) renderAgents();
   if (!focus) return;
   requestAnimationFrame(() => {
     if (workspace === selected && workspace.active === item && canInput() && globalSkillsView.hidden) {
@@ -260,14 +261,9 @@ function addItem(workspace, item, show = true) {
 
 function newTerminal(workspace) {
   if (!workspace || closing) return;
-  const item = createTerminal(workspace, ++workspace.sequence, canInput, report, renderRequests);
+  const item = createTerminal(workspace, ++workspace.sequence, canInput, report, renderAgents);
   item.terminal.onWriteParsed(() => {
-    if (!item.agent) return;
-    const state = terminalState(item);
-    if (state !== item.agentState) {
-      item.agentState = state;
-      renderRequests();
-    }
+    if (isCurrentAgent(item) && updateAgentState(workspace, item)) renderAgents();
   });
   addItem(workspace, item);
   return item.mount();
@@ -312,7 +308,7 @@ function updateTabLabels() {
         }
         label ||= `/${parent.join("/")}`;
       }
-      for (const context of [workspace.sidebarPath]) {
+      for (const context of [workspace.sidebarPath, workspace.agentPath]) {
         context.textContent = label;
         context.hidden = !label;
       }
@@ -321,7 +317,16 @@ function updateTabLabels() {
 }
 
 function setupAgents(workspace, badge) {
-  const codex = workspace.codex = createCodexPanel(workspace, renderRequests);
+  const heading = document.createElement("h3");
+  heading.id = "agents-workspace-" + workspace.id;
+  heading.title = workspace.path;
+  const name = document.createElement("span");
+  name.textContent = workspace.name;
+  workspace.agentPath = document.createElement("span");
+  workspace.agentPath.className = "folder-path";
+  heading.append(name, workspace.agentPath);
+  workspace.agents.setAttribute("aria-labelledby", heading.id);
+
   const details = document.createElement("details");
   details.className = "external-activity";
   bindMessage(details, "external.label", undefined, "aria-label");
@@ -331,70 +336,68 @@ function setupAgents(workspace, badge) {
   details.append(summary, status, list);
   workspace.external = { badge, status, list, details, summary };
   renderExternalActivity(workspace.external, "checking");
-  const rows = workspace.agentRows = document.createElement("div");
-  const start = document.createElement("button");
-  start.className = "agent-start";
-  bindMessage(start, "codex.start");
-  start.onclick = () => {
-    if (closing) return;
-    if (!workspace.items.includes(codex)) {
-      Object.assign(codex, { kind: "codex", name: () => "Codex" });
-      addItem(workspace, codex);
-    } else activate(workspace, codex);
-    void codex.start();
-  };
-  workspace.startCodex = start;
-  workspace.agents.append(rows, details, start);
+  workspace.agentRows = document.createElement("div");
+  workspace.agents.append(heading, workspace.agentRows, details);
 }
 
-function renderRequests() {
+function isCurrentAgent(item) {
+  return item?.agent && item.running() && item.agent.terminalId === item.terminalId();
+}
+
+function updateAgentState(workspace, item) {
+  const previous = item.agentStatus;
+  const seen = selected === workspace && workspace.active === item && globalSkillsView.hidden &&
+    !item.panel.hidden && document.hasFocus();
+  item.agentStatus = advanceAgentState(previous, terminalState(item), seen);
+  return previous?.state !== item.agentStatus.state;
+}
+
+window.addEventListener("focus", () => {
+  const item = selected?.active;
+  if (isCurrentAgent(item) && updateAgentState(selected, item)) renderAgents();
+});
+
+function renderAgents() {
+  let hasAgents = false;
+  let emptyMessage = "ui.no_agents";
   for (const w of workspaces.values()) {
-    const codex = w.codex;
-    const session = codex.session();
-    const pending = codex.requests();
-    const rows = [];
-    let count = pending.length;
-    if (w.items.includes(codex)) {
-      if (!pending.length) rows.push(["managed", "Codex", codex.status(), "", () => activate(w, codex)]);
-      for (const entry of pending) {
-        const title = pluginActivity?.titles?.find(r => r.workspace === w.id &&
-          r.session === session && r.request === entry.key);
-        rows.push(["request-" + session + "-" + entry.key, "Codex",
-          (title?.prefix ?? "") + t(entry.kind === "question" ? "ui.question" : "ui.approval"), "input", () => {
-            if (codex.session() !== session || !codex.requests().some(r => r.key === entry.key)) return;
-            codex.showRequest(entry.key);
-            activate(w, codex);
-          }]);
-      }
-    }
-    for (const item of w.items) {
-      if (!item.agent || !item.running()) continue;
-      const state = item.agentState || "unknown";
-      if (state === "input") count++;
-      rows.push([item.tab.id, item.agent.name + " · " + item.name(), t("ui.agent_" + state), state, () => activate(w, item)]);
-    }
-    w.startCodex.hidden = Boolean(codex.running());
-    w.badge.hidden = count === 0;
-    w.badge.textContent = count ? t("ui.waiting", { count }) : "";
-    if (!rows.length) rows.push(["empty", t(w.external.scan === "unavailable" ? "ui.agent_unknown" : "ui.no_agents")]);
     const previous = new Map(Array.from(w.agentRows.children, row => [row.dataset.key, row]));
-    for (const [key, name, note, state, click] of rows) {
+    let count = 0;
+    for (const item of w.items) {
+      if (!isCurrentAgent(item)) continue;
+      const state = item.agentStatus?.state ?? "unknown";
+      if (state === "blocked") count++;
+      const key = item.tab.id;
       let row = previous.get(key);
       if (!row) {
-        row = document.createElement(click ? "button" : "p");
+        row = document.createElement("button");
+        row.type = "button";
         row.dataset.key = key;
         row.append(document.createElement("span"), document.createElement("small"));
+        row.onclick = () => {
+          if (canOpenFolder() && workspaces.get(w.id) === w && w.items.includes(item) && isCurrentAgent(item)) {
+            select(w, item);
+          }
+        };
         w.agentRows.append(row);
       }
       previous.delete(key);
-      row.firstChild.textContent = name;
-      row.lastChild.textContent = note || "";
-      row.lastChild.hidden = !note;
-      row.dataset.state = state || "";
-      row.onclick = click ?? null;
+      row.firstChild.textContent = item.agent.name + " · " + item.name();
+      row.lastChild.textContent = t("ui.agent_" + state);
+      row.dataset.state = state;
     }
     for (const row of previous.values()) row.remove();
+    w.badge.hidden = count === 0;
+    w.badge.textContent = count ? t("ui.waiting", { count }) : "";
+    w.agents.hidden = !w.agentRows.childElementCount && !w.external.folder?.rows?.length;
+    hasAgents ||= !w.agents.hidden;
+    if (w.external.scan === "unavailable") emptyMessage = "external.unavailable";
+    else if (w.external.scan === "checking" && emptyMessage === "ui.no_agents") emptyMessage = "external.checking";
   }
+  const status = element("agent-list-status");
+  status.hidden = hasAgents || !workspaces.size;
+  const text = status.hidden ? "" : t(emptyMessage);
+  if (status.textContent !== text) status.textContent = text;
 }
 
 function renderPlugins() {
@@ -472,14 +475,11 @@ async function refreshPluginActivity() {
   try {
     const next = await invoke("plugin_activity");
     if (query !== pluginQuery) return;
-    const titlesChanged = JSON.stringify(pluginActivity?.titles) !== JSON.stringify(next.titles);
     pluginActivity = next;
-    if (titlesChanged) renderRequests();
     renderPlugins();
   } catch (error) {
     if (query !== pluginQuery) return;
     pluginActivity = { error };
-    renderRequests();
     renderPlugins();
   }
 }
@@ -576,7 +576,8 @@ function createWorkspace(folder) {
   panel.className = "session";
   panels.append(panel);
   const tree = document.createElement("div");
-  const agents = document.createElement("div");
+  const agents = document.createElement("section");
+  agents.className = "agent-group";
   element("trees").append(tree);
   element("agent-lists").append(agents);
   const workspace = {
@@ -602,7 +603,6 @@ function createWorkspace(folder) {
       entry.dispose?.();
       entry.row.remove();
     }
-    workspace.codex.dispose();
     item.remove();
     tree.remove();
     agents.remove();
@@ -632,7 +632,7 @@ async function openWorkspace(path, revision = null) {
   } else {
     workspace = createWorkspace(folder);
     workspaces.set(folder.id, workspace);
-    renderRequests();
+    renderAgents();
     updateTabLabels();
     select(workspace);
     await newTerminal(workspace);
@@ -817,7 +817,7 @@ async function closeItem(workspace, item) {
     item.panel.remove();
     for (const entry of workspace.items) updateTab(entry);
     if (item === workspace.active) activate(workspace, workspace.items[i] ?? workspace.items[i - 1]);
-    renderRequests();
+    renderAgents();
   } catch (error) {
     report(error);
   } finally {
@@ -876,7 +876,7 @@ async function closeWorkspace(quit = false, workspace = selected) {
       workspace.dispose();
       updateTabLabels();
       if (workspace === selected) select(workspaces.values().next().value);
-      renderRequests();
+      renderAgents();
       void refreshExternalActivity();
     }
   } catch (error) {

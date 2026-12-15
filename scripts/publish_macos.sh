@@ -57,19 +57,17 @@ $marker
 
 ## Burim $version for macOS
 
-- Choose a project in the sidebar and switch among its open terminals, files, and conversations in the top tab row.
-- Open multiple shells with **+** or **⋯ → New terminal**. Numbered tabs stay with their projects when you switch.
-- Browse project files and agent status in the sidebar. Open **Project skills…** in its own window.
-- Keep the active tab and the terminal’s bottom row visible in smaller windows.
+- See Codex and Claude Code sessions across all open projects in **Agents**. Run agents in workspace terminals and select a session to return to its terminal. **Blocked** marks a session that needs input, and **Done** stays visible until you return.
+- Use **⌘←** and **⌘→** to move to the start or end of a line in the macOS terminal. Terminal dashboard prompts now have an editing cursor and support pasting at the cursor.
+- Check the installed version and project links in **About Sponzey Burim**. Sidebar section arrows indicate whether each section is expanded.
 
 Download **$asset** and **SHA256SUMS**. This release is for Apple Silicon and uses an ad hoc signature without Apple notarization. Review the first-launch steps in the [English README](https://github.com/$repo/blob/$tag/README.md).
 
 ## 한국어
 
-- 왼쪽에서 프로젝트를 선택하고 상단의 터미널·파일·대화 탭으로 전환합니다.
-- 상단 **＋** 또는 **⋯ → 새 터미널**에서 셸을 추가합니다. 번호가 붙은 탭과 실행 상태는 프로젝트별로 유지됩니다.
-- 왼쪽에서 파일과 에이전트 상태를 확인하고 **프로젝트 스킬…**을 별도 창으로 엽니다.
-- 작은 창에서도 선택한 탭과 터미널 마지막 행이 보입니다.
+- **에이전트**에서 열린 모든 프로젝트의 Codex·Claude Code 세션을 확인합니다. 작업 공간 터미널에서 에이전트를 실행하고 목록에서 해당 터미널로 돌아가세요. **입력 필요**는 응답을 기다리는 상태이고, **완료**는 해당 터미널로 돌아갈 때까지 표시됩니다.
+- macOS 터미널에서 **⌘←**와 **⌘→**로 줄 처음·끝으로 이동합니다. 터미널 대시보드 입력란에 편집 커서가 표시되며 커서 위치에 붙여넣을 수 있습니다.
+- **Sponzey Burim 정보**에서 설치 버전과 프로젝트 링크를 확인합니다. 사이드바 화살표가 펼침·접힘 상태를 표시합니다.
 
 Apple Silicon Mac에서 **$asset**과 **SHA256SUMS**를 내려받으세요. Apple 공증이 없는 배포본입니다. 첫 실행 절차는 [한국어 README](https://github.com/$repo/blob/$tag/README.ko.md)에서 확인하세요.
 NOTES

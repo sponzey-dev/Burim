@@ -17,9 +17,14 @@ test("external activity shows checking, last known rows on failure, and a confir
   const row = { agent: "Codex", pid: 20, terminal: "ttys000", state: "last seen" };
   renderExternalActivity(panel, "unavailable", { running: 1, rows: [row] }, element);
   assert.equal(details.hidden, false);
+  assert.equal(details.open, true);
   assert.match(status.textContent, /Scan unavailable/);
   assert.match(badge.textContent, /1 last seen/);
   assert.equal(list.rows[0].textContent, "Codex · PID 20 · ttys000 · last seen");
+
+  details.open = false;
+  renderExternalActivity(panel, "ready", { running: 1, rows: [{ ...row, state: "running" }] }, element);
+  assert.equal(details.open, false);
 
   renderExternalActivity(panel, "ready", { running: 0, rows: [] }, element);
   assert.equal(badge.hidden, true);
@@ -30,6 +35,7 @@ test("external activity shows checking, last known rows on failure, and a confir
   renderExternalActivity(panel, "ready", { running: 0, rows: [{ ...row, state: "Exited" }] }, element);
   assert.equal(badge.hidden, false);
   assert.equal(details.hidden, false);
+  assert.equal(details.open, true);
   assert.match(summary.textContent, /recent activity/i);
   assert.match(list.rows[0].textContent, /Exited/);
 });

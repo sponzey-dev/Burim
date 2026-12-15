@@ -4,13 +4,14 @@ use crate::skills::{Repository, profiles::Profile};
 mod plugins_ui;
 mod skills_ui;
 mod view;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use skills_ui::SkillAction;
 use std::ffi::OsString;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
 pub(super) use view::Sidebar;
 
 pub(super) fn run(
@@ -138,6 +139,71 @@ struct SkillScreen {
 struct Prompt {
     purpose: Purpose,
     value: String,
+    cursor: usize,
+}
+
+impl Prompt {
+    fn new(purpose: Purpose, value: String) -> Self {
+        let cursor = value.len();
+        Self {
+            purpose,
+            value,
+            cursor,
+        }
+    }
+
+    fn previous(&self) -> usize {
+        self.value[..self.cursor]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(index, _)| index)
+    }
+
+    fn next(&self) -> usize {
+        self.value[self.cursor..]
+            .graphemes(true)
+            .next()
+            .map_or(self.cursor, |part| self.cursor + part.len())
+    }
+
+    fn insert(&mut self, text: &str) {
+        self.value.insert_str(self.cursor, text);
+        let end = self.cursor + text.len();
+        self.cursor = self
+            .value
+            .grapheme_indices(true)
+            .map(|(index, _)| index)
+            .find(|&index| index >= end)
+            .unwrap_or(self.value.len());
+    }
+
+    fn edit(&mut self, key: KeyEvent) {
+        let command = cfg!(target_os = "macos") && key.modifiers == KeyModifiers::SUPER;
+        match (key.code, key.modifiers) {
+            (KeyCode::Left, _) if command => self.cursor = 0,
+            (KeyCode::Right, _) if command => self.cursor = self.value.len(),
+            (KeyCode::Home, KeyModifiers::NONE) | (KeyCode::Char('a'), KeyModifiers::CONTROL) => {
+                self.cursor = 0
+            }
+            (KeyCode::End, KeyModifiers::NONE) | (KeyCode::Char('e'), KeyModifiers::CONTROL) => {
+                self.cursor = self.value.len()
+            }
+            (KeyCode::Left, KeyModifiers::NONE) => self.cursor = self.previous(),
+            (KeyCode::Right, KeyModifiers::NONE) => self.cursor = self.next(),
+            (KeyCode::Backspace, _) => {
+                let previous = self.previous();
+                self.value.replace_range(previous..self.cursor, "");
+                self.cursor = previous;
+            }
+            (KeyCode::Delete, KeyModifiers::NONE) => {
+                self.value.replace_range(self.cursor..self.next(), "")
+            }
+            (KeyCode::Char(ch), modifiers) if (modifiers - KeyModifiers::SHIFT).is_empty() => {
+                self.insert(ch.encode_utf8(&mut [0; 4]));
+            }
+            _ => {}
+        }
+    }
 }
 
 enum Purpose {
@@ -262,10 +328,7 @@ impl Purpose {
 
 impl Dashboard {
     fn open_prompt(&mut self) {
-        self.prompt = Some(Prompt {
-            purpose: Purpose::Open,
-            value: String::new(),
-        });
+        self.prompt = Some(Prompt::new(Purpose::Open, String::new()));
     }
 
     fn recent_folders(&mut self) -> Result<(), Text> {
@@ -664,10 +727,7 @@ impl Dashboard {
                                 }
                                 w.select_session(alert.session);
                                 self.detail_row = 0;
-                                self.prompt = Some(Prompt {
-                                    purpose: Purpose::Answer(id),
-                                    value: String::new(),
-                                });
+                                self.prompt = Some(Prompt::new(Purpose::Answer(id), String::new()));
                             }
                         }
                     }
@@ -687,16 +747,6 @@ impl Dashboard {
                 }
                 KeyCode::Up if matches!(prompt.purpose, Purpose::Answer(_)) => {
                     self.detail_row = self.detail_row.saturating_sub(1)
-                }
-                KeyCode::Backspace => {
-                    prompt.value.pop();
-                }
-                KeyCode::Char(ch)
-                    if !key
-                        .modifiers
-                        .intersects(event::KeyModifiers::CONTROL | event::KeyModifiers::ALT) =>
-                {
-                    prompt.value.push(ch)
                 }
                 KeyCode::Enter => {
                     let prompt = self.prompt.take().expect("active prompt");
@@ -749,7 +799,7 @@ impl Dashboard {
                         }
                     }
                 }
-                _ => {}
+                _ => prompt.edit(key),
             }
             return Ok(false);
         }
@@ -798,10 +848,7 @@ impl Dashboard {
                 if w.sessions[id].worker.is_none() {
                     return Err(Message::new("tui.session_already_ended").into());
                 }
-                self.prompt = Some(Prompt {
-                    purpose: Purpose::Message(id),
-                    value: String::new(),
-                });
+                self.prompt = Some(Prompt::new(Purpose::Message(id), String::new()));
             }
             KeyCode::Char('a') => self.alerts(w),
             KeyCode::PageUp => self.history_offset = self.history_offset.saturating_add(5),
@@ -854,8 +901,10 @@ impl Dashboard {
                         Err(error) => self.notice = error,
                     }
                 }
-                Event::Paste(value) if self.prompt.is_some() => {
-                    self.prompt.as_mut().unwrap().value.push_str(&value)
+                Event::Paste(value) => {
+                    if let Some(prompt) = &mut self.prompt {
+                        prompt.insert(&value);
+                    }
                 }
                 Event::Resize(..) => {}
                 _ => continue,

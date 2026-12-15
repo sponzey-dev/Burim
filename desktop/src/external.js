@@ -2,6 +2,7 @@ import { t } from "./i18n.js";
 
 export function renderExternalActivity(panel, scan, folder, createRow = () => document.createElement("li")) {
   const { badge, status, list, details, summary } = panel;
+  const hadRows = panel.folder?.rows?.length;
   panel.scan = scan;
   panel.folder = folder;
   const count = folder?.running ?? 0;
@@ -25,6 +26,8 @@ export function renderExternalActivity(panel, scan, folder, createRow = () => do
   if (details.hidden) {
     badge.textContent = "";
     details.open = false;
+  } else if (!hadRows && rows.length) {
+    details.open = true;
   }
   status.hidden = !status.textContent;
   list.replaceChildren(...rows.map(({ agent, pid, terminal, state }) => {

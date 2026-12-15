@@ -2,6 +2,8 @@ const hangul = /^[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]$/u;
 
 export function bindTerminalIme(terminal, preview) {
   const { element, textarea } = terminal;
+  const document = element.ownerDocument;
+  const mac = document?.defaultView?.navigator?.platform.startsWith("Mac");
   let draft = "";
   let nativeReplacement = false;
   let composing = false;
@@ -47,6 +49,24 @@ export function bindTerminalIme(terminal, preview) {
   }
 
   function onKeydown(event) {
+    if (mac && composing && event.key === "Meta") {
+      // Keep xterm from sending marked text when Command is pressed on its own.
+      event.stopPropagation();
+      return;
+    }
+    if (mac && event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+      const arrow = event.code || event.key;
+      if (arrow === "ArrowLeft" || arrow === "ArrowRight") {
+        event.preventDefault();
+        event.stopPropagation();
+        const wasReplacing = nativeReplacement;
+        preserveComposition();
+        if (wasReplacing) textarea.value = "";
+        // Use the same line-editing commands as Control+A and Control+E.
+        terminal.input(arrow === "ArrowLeft" ? "\x01" : "\x05", true);
+        return;
+      }
+    }
     if (isHangulKey(event)) {
       // WebKit can report an ordinary key code before it begins Hangul input.
       // Let the IME process the key instead of letting xterm cancel its default.
@@ -76,7 +96,6 @@ export function bindTerminalIme(terminal, preview) {
     element.addEventListener(type, listener, true);
     return [type, listener];
   });
-  const document = element.ownerDocument;
   function preserveComposition() {
     if (document.activeElement !== textarea) return;
     if (nativeReplacement) {

@@ -8,6 +8,13 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body { margin: 0; grid-template-rows: minmax(0, 1fr); overflow: clip; display: grid; grid-template-columns: clamp(164px, 22vw, 226px) minmax(0, 1fr); height: 100dvh; }
+.about-window { display: block; overflow: auto; }
+.about-panel { min-height: 100%; align-items: center; justify-content: center; gap: 8px; padding: 24px; text-align: center; }
+.about-panel h1 { font-size: 21px; }
+.about-links { display: flex; justify-content: center; flex-wrap: wrap; gap: 10px 20px; margin-block: 8px; }
+.about-links a { color: #93e6d1; text-underline-offset: 3px; }
+.about-links a:focus-visible { outline: 2px solid #93e6d1; outline-offset: 4px; border-radius: 2px; }
+.about-panel #error { color: #ffc7ab; }
 .sidebar {
   background: #19252d; border-right: 1px solid #2b3940; padding: 10px 8px;
   display: flex; flex-direction: column; min-height: 0; gap: 5px;
@@ -126,14 +133,20 @@ main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
   flex: none; font-size: 12px; color: #afbec4; padding: 7px 5px; font-weight: 600;
 }
 .side-section > button:hover { background: #ffffff0a; }
-.side-section > button::before { content: "▾"; display: inline-block; width: 14px; }
-.side-section > button[aria-expanded=false]::before { content: "▸"; }
+.side-section > button::before {
+  content: ""; display: inline-block; width: 8px; height: 8px;
+  margin-inline: 3px 9px; vertical-align: 1px;
+  border: solid currentColor; border-width: 0 2px 2px 0;
+  transform: translateY(-2px) rotate(45deg);
+}
+.side-section > button[aria-expanded=false]::before { transform: translateX(-1px) rotate(-45deg); }
 .side-section { flex: 1 1 0; }
 #explorer { flex-grow: 2; }
 #agents { flex-basis: 52px; }
 :is(#explorer, #agents):has(> [aria-expanded=false]) { flex: none; }
 #trees, #agent-lists { min-height: 0; flex: 1; }
-#trees > div, #agent-lists > div { height: 100%; overflow: auto; overscroll-behavior: contain; }
+#trees > div { height: 100%; }
+#trees > div, #agent-lists { overflow: auto; overscroll-behavior: contain; }
 @media (max-height: 550px) {
   #workspaces { max-height: 22%; }
   .sidebar-heading h1 { font-size: 12px; }
@@ -151,13 +164,17 @@ main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 #trees button::before { display: inline-block; width: 16px; color: #8faab6; content: "▫"; }
 #trees button[aria-expanded=false]::before { content: "▸"; }
 #trees button[aria-expanded=true]::before { content: "▾"; }
-#agent-lists button, .side-section p { overflow-wrap: anywhere; }
+#agent-lists button, #agent-lists h3, .side-section p { overflow-wrap: anywhere; }
+.agent-group:not([hidden]) ~ .agent-group { border-top: 1px solid #2b3940; margin-top: 4px; }
+.agent-group h3 { margin: 0; padding: 4px 6px; font-size: 12px; font-weight: 600; }
+.agent-group .folder-path { display: block; color: #afbec4; font-size: 11px; font-weight: 400; }
+#agent-lists button:focus-visible { outline-offset: -2px; }
 .side-section p, #agent-lists small { font-size: 12px; padding: 3px 6px; color: #afbec4; }
 #agent-lists button small { display: block; padding: 2px 0 0; }
-#agent-lists [data-state=input] small { color: #f4cc8a; }
-#agent-lists [data-state=busy] small { color: #85e2ca; }
-#agent-lists .external-activity { padding: 6px; overflow-wrap: anywhere; max-height: none; }
-#agent-lists .agent-start { color: #85e2ca; font-size: 12px; }
+#agent-lists [data-state=blocked] small { color: #f4cc8a; }
+#agent-lists [data-state=working] small { color: #85e2ca; }
+#agent-lists [data-state=done] small { color: #a3c7f6; }
+#agent-lists .external-activity { padding: 6px; overflow-wrap: anywhere; max-block-size: none; overflow: visible; }
 header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; padding: 14px 16px; border-bottom: 1px solid #2b3940; overflow-wrap: anywhere; }
 header button { flex-shrink: 0; }
 #error { overflow: auto; overflow-wrap: anywhere; max-height: 20%; color: #ffc7ab; padding: 10px 16px; }

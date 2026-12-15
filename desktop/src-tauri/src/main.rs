@@ -12,6 +12,7 @@ use std::sync::{
 };
 use tauri::{AppHandle, Emitter, Manager, State, ipc::Channel};
 
+mod about;
 mod codex;
 mod editor;
 mod external_cli;
@@ -718,13 +719,20 @@ fn quit(app: AppHandle, desktop: State<'_, Desktop>) -> Result<(), Text> {
 fn main() {
     let builder = tauri::Builder::default().manage(language::Language::load());
     #[cfg(target_os = "macos")]
-    let builder = builder.menu(language::menu).on_menu_event(|app, event| {
-        if event.id() == "quit-burim" {
-            let _ = app.emit("quit-requested", ());
-        } else {
-            language::select(app, event.id().as_ref());
-        }
-    });
+    let builder =
+        builder
+            .menu(language::menu)
+            .on_menu_event(|app, event| match event.id().as_ref() {
+                "quit-burim" => {
+                    let _ = app.emit("quit-requested", ());
+                }
+                about::MENU_ID => {
+                    if let Err(error) = about::show(app) {
+                        eprintln!("Burim About: {error}");
+                    }
+                }
+                id => language::select(app, id),
+            });
 
     builder
         .plugin(tauri_plugin_dialog::init())
@@ -747,6 +755,8 @@ fn main() {
             skill_window::open_project_skills,
             skill_window::skill_window_context,
             language::current_language,
+            about::about_info,
+            about::about_open_link,
             external_activity,
             recent_folders,
             forget_recent_folder,

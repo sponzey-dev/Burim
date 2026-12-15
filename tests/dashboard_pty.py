@@ -84,6 +84,30 @@ def sessions(a, b):
         term.exit_cleanly()
 
 
+def prompt_cursor(a, _b):
+    with Terminal(a) as term:
+        term.expect("Open workspace")
+        start(term, 1)
+        term.send("i")
+        term.expect("Message to #1")
+        term.send("가나다라마바사".encode() + b"\x1b[1;9D" + "한글".encode() + b"\r")
+        term.expect("client-a:한글가나다라마바사")
+        term.send("i")
+        term.expect("Message to #1")
+        term.send("가나다라마바사".encode() + b"\x1b[1;9D\x1b[C\x1b[C\x1b[C" + "한글".encode() + b"\r")
+        term.expect("client-a:가나다한글라마바사")
+        term.send("i")
+        term.expect("Message to #1")
+        term.send("ask\r")
+        term.expect("1 pending")
+        term.send("a\r")
+        term.expect("Which word?")
+        term.send("가나".encode() + b"\x1b[1;9D\x1b[C" + "한글".encode() + b"\x1b[1;9C" + "끝\r".encode())
+        term.expect("ask accepted 가한글나끝")
+        term.send("qy")
+        term.exit_cleanly()
+
+
 def external(a, b):
     import os
 
@@ -230,8 +254,8 @@ def quit_with_conflict(a, b):
 
 
 if __name__ == "__main__":
-    cases = {case.__name__: case for case in (entry, folders, sessions, closing, quit_with_conflict, external)}
-    for name in sys.argv[1:] or ("entry", "folders", "sessions", "closing", "quit_with_conflict"):
+    cases = {case.__name__: case for case in (entry, folders, sessions, prompt_cursor, closing, quit_with_conflict, external)}
+    for name in sys.argv[1:] or ("entry", "folders", "sessions", "prompt_cursor", "closing", "quit_with_conflict"):
         with tempfile.TemporaryDirectory() as temp:
             cases[name](*projects(Path(temp)))
         print("PASS", name, flush=True)

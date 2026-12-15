@@ -109,6 +109,12 @@ fn permitted(request: &InvokeMessage<tauri::Wry>) -> bool {
     if label == "main" {
         return true;
     }
+    if label == crate::about::LABEL {
+        return matches!(
+            request.command(),
+            "about_info" | "about_open_link" | "current_language"
+        );
+    }
     let desktop = request.webview_ref().state::<Desktop>();
     let Ok(state) = desktop.workspaces.lock() else {
         return false;
