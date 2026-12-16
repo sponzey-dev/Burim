@@ -6,7 +6,7 @@ Sponzey Burim is a macOS workspace for developers who use AI coding agents acros
 
 ## Install on macOS
 
-**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.0.5_macos_arm64.dmg` and `SHA256SUMS` from the [v0.0.5 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.5).
+**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.0.6_macos_arm64.dmg` and `SHA256SUMS` from the [v0.0.6 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.6).
 
 This release uses an ad hoc signature and has no Apple notarization or verified Developer ID. macOS may block the first launch. Managed Macs can prohibit an exception.
 
@@ -27,6 +27,10 @@ This release uses an ad hoc signature and has no Apple notarization or verified 
 **Profiles and plugins.** Personal and Work keep separate repositories, recent folders, and plugin settings. Use **Plugins** to register a trusted local package such as the [project tags example](plugins/project-tags/README.md).
 
 ## Release history
+
+### [v0.0.6](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.6)
+
+- Updated the macOS app version and release metadata to 0.0.6.
 
 ### [v0.0.5](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.5)
 

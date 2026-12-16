@@ -1,6 +1,6 @@
 {
   "productName": "Sponzey Burim",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "identifier": "com.sponzey.burim",
   "build": {
     "beforeBuildCommand": "npm run build",

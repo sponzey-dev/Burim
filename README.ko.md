@@ -6,7 +6,7 @@ Sponzey Burim은 여러 프로젝트에서 AI 코딩 에이전트를 쓰는 개�
 
 ## macOS에 설치
 
-**Apple Silicon(M 시리즈), macOS 15 이상.** [v0.0.5 릴리스](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.5)에서 `Burim_0.0.5_macos_arm64.dmg`와 `SHA256SUMS`를 받으세요.
+**Apple Silicon(M 시리즈), macOS 15 이상.** [v0.0.6 릴리스](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.6)에서 `Burim_0.0.6_macos_arm64.dmg`와 `SHA256SUMS`를 받으세요.
 
 이 배포본은 ad hoc 서명을 사용합니다. Apple 공증과 Developer ID를 통한 신원 확인이 없어 macOS가 첫 실행을 차단할 수 있습니다. 조직에서 관리하는 Mac은 앱 예외를 제한할 수 있습니다.
 
@@ -27,6 +27,10 @@ Sponzey Burim은 여러 프로젝트에서 AI 코딩 에이전트를 쓰는 개�
 **프로필과 플러그인.** 개인용·업무용 프로필은 저장소, 최근 폴더, 플러그인 설정을 따로 관리합니다. **플러그인**에서 [프로젝트 표식 예제](plugins/project-tags/README.md) 같은 신뢰하는 로컬 패키지를 등록할 수 있습니다.
 
 ## 릴리스 변경 내역
+
+### [v0.0.6](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.6)
+
+- macOS 앱 버전과 배포 메타데이터를 0.0.6으로 갱신했습니다.
 
 ### [v0.0.5](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.5)
 
