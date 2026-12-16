@@ -48,6 +48,10 @@ pub(super) async fn about_open_link(link: Link) -> Result<(), Text> {
         Link::Website => "https://sponzey.com",
         Link::Github => "https://github.com/sponzey-dev/Burim",
     };
+    open_in_browser(url.to_owned()).await
+}
+
+pub(super) async fn open_in_browser(url: String) -> Result<(), Text> {
     let status = tauri::async_runtime::spawn_blocking(move || {
         std::process::Command::new("/usr/bin/open")
             .arg(url)

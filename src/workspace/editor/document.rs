@@ -6,7 +6,7 @@ use unicode_segmentation::UnicodeSegmentation;
 pub(super) struct Document {
     pub folder: PathBuf,
     pub relative: PathBuf,
-    path: PathBuf,
+    pub(super) path: PathBuf,
     original: String,
     pub text: String,
     pub cursor: usize,
@@ -96,7 +96,7 @@ impl Document {
         self.text != self.original
     }
 
-    fn current(&self) -> io::Result<String> {
+    pub(super) fn current(&self) -> io::Result<String> {
         if resolve(&self.folder, &self.relative)? != self.path {
             return Err(io::Error::other(
                 "The file path now points to a different target.",

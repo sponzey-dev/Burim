@@ -1,0 +1,79 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { paneHeights, moveBoundary, sidebarWidth, setupSidebarWidth } from "./sidebar-layout.js";
+
+test("the open panes fill the available height without shrinking their headers", () => {
+  const sizes = paneHeights(306, [1, 2, 1], [48, 77, 77]);
+  assert.deepEqual(sizes, [74, 129, 103]);
+  assert.deepEqual(paneHeights(64, [1, 2], [0, 28]), [12, 52]);
+});
+
+test("dragging the boundary changes only its adjacent panes and clamps at the minimum", () => {
+  const heights = [84, 129, 93];
+  const minimums = [48, 77, 77];
+  assert.deepEqual(moveBoundary(heights, minimums, 0, 45), [129, 84, 93]);
+  assert.deepEqual(moveBoundary(heights, minimums, 1, 100), [84, 145, 77]);
+  assert.deepEqual(moveBoundary(heights, minimums, 0, -100), [48, 165, 93]);
+});
+
+test("adjusted preferences are preserved when the container recovers its height", () => {
+  const preferences = [1.4, 0.6, 1];
+  const minimums = [48, 77, 77];
+  const normal = paneHeights(420, preferences, minimums);
+  assert.deepEqual(paneHeights(202, preferences, minimums), minimums);
+  assert.deepEqual(paneHeights(420, preferences, minimums), normal);
+  assert.deepEqual(paneHeights(140, [1], [77]), [140]);
+  assert.deepEqual(paneHeights(140, [0], [77]), [140]);
+  assert.deepEqual(paneHeights(90, [1, 2], [70, 70], [30, 30]), [45, 45]);
+  assert.deepEqual(paneHeights(140, [], []), []);
+});
+
+test("sidebar width reserves space for the main pane at default and minimum window sizes", () => {
+  assert.deepEqual(sidebarWidth(1080), { min: 164, max: 540, current: 226 });
+  assert.deepEqual(sidebarWidth(620, 410), { min: 164, max: 300, current: 300 });
+  assert.equal(sidebarWidth(1080, 410).current, 410);
+  assert.equal(sidebarWidth(620, -50).current, 164);
+});
+
+test("window shrink preserves the drag preference and pointer cancellation restores it", (t) => {
+  let resized;
+  const originalObserver = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class {
+    constructor(callback) { resized = callback; }
+    observe() {}
+  };
+  t.after(() => { globalThis.ResizeObserver = originalObserver; });
+
+  const layout = { clientWidth: 1080, style: new Map() };
+  layout.style.setProperty = layout.style.set;
+  const attributes = new Map();
+  const handle = Object.assign(new EventTarget(), {
+    setAttribute: (name, value) => attributes.set(name, value),
+    removeAttribute: (name) => attributes.delete(name),
+    setPointerCapture() {},
+    hasPointerCapture: () => true,
+    releasePointerCapture() {},
+  });
+  setupSidebarWidth(layout, handle);
+  const emit = (name, properties) => handle.dispatchEvent(Object.assign(new Event(name), properties));
+  const pointer = { pointerId: 1, isPrimary: true, button: 0 };
+
+  emit("pointerdown", { ...pointer, clientX: 226 });
+  emit("pointermove", { ...pointer, clientX: 410 });
+  emit("pointerup", pointer);
+  assert.equal(layout.style.get("--sidebar-width"), "410px");
+
+  layout.clientWidth = 620;
+  resized();
+  assert.equal(attributes.get("aria-valuenow"), 300);
+  layout.clientWidth = 1080;
+  resized();
+  assert.equal(attributes.get("aria-valuenow"), 410);
+
+  emit("pointerdown", { ...pointer, clientX: 410 });
+  emit("pointermove", { ...pointer, clientX: 1000 });
+  assert.equal(attributes.get("aria-valuenow"), 540);
+  emit("pointercancel", pointer);
+  assert.equal(attributes.get("aria-valuenow"), 410);
+  assert.equal(attributes.has("data-dragging"), false);
+});

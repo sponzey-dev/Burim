@@ -39,7 +39,19 @@ export function advanceAgentState(previous, { state, completed, interrupted }, s
   // A CLI can repaint its ready prompt in a different PTY write from the completion marker.
   const working = state === "working" || ((state === "idle" || state === "unknown") &&
     !finished && !interrupted && Boolean(previous?.working));
-  return { state: state === "idle" && unread ? "done" : state, working, unread };
+  const blocked = state === "blocked" || (state === "unknown" && Boolean(previous?.blocked));
+  return { state: state === "idle" && unread ? "done" : state, working, unread, blocked };
+}
+
+export function agentEvents(status) {
+  if (status?.blocked) return ["blocked"];
+  if (status?.unread) return ["done"];
+  return [];
+}
+
+export function nextWaitingAgent(items, current) {
+  const waiting = items.filter(item => item.agentStatus?.state === "blocked");
+  return waiting[(waiting.indexOf(current) + 1) % waiting.length];
 }
 
 export function terminalState(item) {

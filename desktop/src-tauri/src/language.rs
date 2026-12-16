@@ -29,6 +29,8 @@ struct LanguageMenu {
     submenu: Submenu<Wry>,
     options: [CheckMenuItem<Wry>; 3],
     about: MenuItem<Wry>,
+    check_for_updates: MenuItem<Wry>,
+    notifications: MenuItem<Wry>,
     quit: MenuItem<Wry>,
     app_name: String,
 }
@@ -95,6 +97,8 @@ impl LanguageMenu {
             option.set_checked(state.mode == mode)?;
         }
         self.quit.set_text(state.locale.text("app.quit"))?;
+        self.notifications.set_text(state.locale.text("notifications.settings"))?;
+        self.check_for_updates.set_text(state.locale.text("update.menu"))?;
         self.about.set_text(
             state
                 .locale
@@ -120,6 +124,14 @@ pub(super) fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     )?;
     application.remove_at(0)?;
     application.insert(&about, 0)?;
+    let check_for_updates = MenuItem::with_id(
+        app,
+        crate::update::MENU_ID,
+        state.locale.text("update.menu"),
+        true,
+        None::<&str>,
+    )?;
+    application.insert(&check_for_updates, 1)?;
     let submenu = Submenu::with_id(app, "language", state.locale.text("language.menu"), true)?;
     let [system, ko, en] = MODES.map(|(id, mode)| {
         CheckMenuItem::with_id(
@@ -142,15 +154,25 @@ pub(super) fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         true,
         Some("Cmd+Q"),
     )?;
+    let notifications = MenuItem::with_id(
+        app,
+        "agent-notifications",
+        state.locale.text("notifications.settings"),
+        true,
+        None::<&str>,
+    )?;
     // Keep Burim's close confirmation in front of the native Quit accelerator.
     let position = application.items()?.len() - 1;
     application.remove_at(position)?;
     application.append(&submenu)?;
+    application.append(&notifications)?;
     application.append(&quit)?;
     let _ = language.menu.set(LanguageMenu {
         submenu,
         options,
         about,
+        check_for_updates,
+        notifications,
         quit,
         app_name,
     });

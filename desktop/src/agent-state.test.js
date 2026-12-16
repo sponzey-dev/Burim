@@ -1,8 +1,49 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { advanceAgentState, inspectScreen } from "./agent-state.js";
+import { advanceAgentState, inspectScreen, agentEvents, nextWaitingAgent } from "./agent-state.js";
 
 const classify = (agent, lines) => inspectScreen(agent, lines).state;
+
+test("an uncertain repaint preserves the request identity, a resolved request ends it", () => {
+  let previous;
+  const step = (state) => {
+    const next = advanceAgentState(previous, { state }, false);
+    const active = agentEvents(next);
+    const added = active.filter(kind => !agentEvents(previous).includes(kind));
+    previous = next;
+    return added;
+  };
+  assert.deepEqual(step("working"), []);
+  assert.deepEqual(step("blocked"), ["blocked"]);
+  assert.deepEqual(step("blocked"), []);
+  assert.deepEqual(step("unknown"), []);
+  assert.equal(previous.state, "unknown");
+  assert.deepEqual(step("blocked"), []);
+  assert.deepEqual(step("idle"), []);
+  assert.deepEqual(step("blocked"), ["blocked"]);
+  assert.deepEqual(agentEvents(undefined), []);
+});
+
+test("an unread completion survives an uncertain repaint and expires after viewing", () => {
+  const working = advanceAgentState(undefined, { state: "working" }, false);
+  const ready = advanceAgentState(working, { state: "idle" }, false);
+  const finished = advanceAgentState(ready, { state: "idle", completed: true }, false);
+  const repaint = advanceAgentState(finished, { state: "unknown" }, false);
+  assert.deepEqual(agentEvents(finished), ["done"]);
+  assert.deepEqual(agentEvents(repaint), ["done"]);
+  assert.deepEqual(agentEvents(advanceAgentState(repaint, { state: "idle" }, true)), []);
+});
+
+test("waiting navigation excludes completions and unconfirmed requests and wraps", () => {
+  const a = { agentStatus: { state: "blocked" } };
+  const b = { agentStatus: { state: "blocked" } };
+  const done = { agentStatus: { state: "done" } };
+  const uncertain = { agentStatus: { state: "unknown", blocked: true } };
+  assert.equal(nextWaitingAgent([a, done, uncertain, b], a), b);
+  assert.equal(nextWaitingAgent([a, done, uncertain, b], b), a);
+  assert.equal(nextWaitingAgent([a, done, uncertain, b], done), a);
+  assert.equal(nextWaitingAgent([done, uncertain], done), undefined);
+});
 
 test("the active composer supersedes quoted questions and previous prompts", () => {
   assert.equal(classify("Codex", ["› 1. Yes, proceed (y)", "2. No", "Press enter to confirm or esc to cancel"]), "blocked");

@@ -6,7 +6,7 @@
     <title>Sponzey Burim</title>
   </head>
   <body>
-    <aside class="sidebar" aria-label="Workspaces" data-i18n-aria="ui.workspaces">
+    <aside id="sidebar" class="sidebar" aria-label="Workspaces" data-i18n-aria="ui.workspaces">
       <div class="sidebar-heading">
         <h1 data-i18n="ui.workspaces">Workspaces</h1>
         <div class="sidebar-actions">
@@ -14,17 +14,21 @@
           <button id="open" data-i18n="ui.open_folder">Open folder</button>
         </div>
       </div>
-      <ul id="workspaces" aria-label="Open folders" data-i18n-aria="ui.open_folders"></ul>
-      <section id="explorer" class="side-section" hidden>
-        <button aria-expanded="true" aria-controls="trees" data-i18n="editor.workspace_files">Workspace files</button>
-        <div id="trees"></div>
-      </section>
-      <section id="agents" class="side-section" hidden>
-        <button aria-expanded="true" aria-controls="agent-lists" data-i18n="ui.agents">Agents</button>
-        <div id="agent-lists">
-          <p id="agent-list-status" role="status" hidden></p>
-        </div>
-      </section>
+      <div class="sidebar-panes">
+        <ul id="workspaces" data-sidebar-pane="1" data-resize-label="sidebar.resize_workspaces" aria-label="Open folders" data-i18n-aria="ui.open_folders"></ul>
+        <div class="sidebar-divider" role="separator" aria-orientation="horizontal" tabindex="0" hidden></div>
+        <section id="explorer" class="side-section" data-sidebar-pane="2" data-resize-label="sidebar.resize_files" hidden>
+          <button aria-expanded="true" aria-controls="trees" data-i18n="editor.workspace_files">Workspace files</button>
+          <div id="trees"></div>
+        </section>
+        <div class="sidebar-divider" role="separator" aria-orientation="horizontal" tabindex="0" hidden></div>
+        <section id="agents" class="side-section" data-sidebar-pane="1" hidden>
+          <button aria-expanded="true" aria-controls="agent-lists" data-i18n="ui.agents">Agents</button>
+          <div id="agent-lists">
+            <p id="agent-list-status" role="status" hidden></p>
+          </div>
+        </section>
+      </div>
       <div class="sidebar-utilities">
       <section id="recent-folders" aria-label="Recent folders" data-i18n-aria="ui.recent_folders" hidden>
         <h2 id="recent-profile">Recent folders</h2>
@@ -42,16 +46,26 @@
       </section>
       <nav class="global-tools" aria-label="Global tools" data-i18n-aria="ui.global_tools">
         <button id="global-skills-view" class="workspace" aria-pressed="false" aria-controls="global-skills" data-i18n="ui.global_skills">Global Skills</button>
-        <button id="plugins-toggle" class="workspace" aria-expanded="false" aria-controls="plugins" data-i18n="ui.plugins">Plugins</button>
+        <div class="plugins-tools">
+          <button id="plugins-toggle" class="workspace" aria-expanded="false" aria-controls="plugins" data-i18n="ui.plugins">Plugins</button>
+          <button id="update-available" type="button" hidden></button>
+        </div>
       </nav>
       </div>
+      <div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-orientation="vertical"
+        aria-controls="sidebar" tabindex="0" data-i18n-aria="sidebar.resize_width"></div>
     </aside>
     <main>
       <div id="tab-bar" hidden>
         <div id="work-tabs" role="tablist" data-i18n-aria="ui.open_items"></div>
+        <div id="work-tab-gap" aria-hidden="true" hidden></div>
         <button id="new-terminal" data-i18n="ui.new_terminal">New terminal</button>
       </div>
       <div id="error" role="alert" hidden></div>
+      <details id="workspace-recovery" hidden>
+        <summary data-i18n="workspace_restore.incomplete">Some work could not be restored</summary>
+        <div id="workspace-recovery-items"></div>
+      </details>
       <section id="empty">
         <h2 data-i18n="ui.open_workspace">Open a workspace</h2>
         <p data-i18n="ui.open_workspace_help">Choose a folder to start a terminal.</p>
@@ -66,6 +80,41 @@
       </section>
       <div id="panels"></div>
     </main>
+    <template id="update-tab-content">
+      <section class="update-editor">
+        <div class="update-content">
+          <div class="update-summary">
+            <h2 data-i18n="update.title"></h2>
+            <p id="installed-version" hidden></p>
+            <p id="download-version" hidden></p>
+          </div>
+          <p id="update-status" role="status" aria-live="polite"></p>
+          <section class="update-notes" aria-labelledby="update-notes-title" hidden>
+            <h3 id="update-notes-title" data-i18n="update.notes"></h3>
+            <div id="release-notes" tabindex="0" role="region" aria-labelledby="update-notes-title"></div>
+          </section>
+          <p id="update-error" role="status" hidden></p>
+          <div class="update-actions">
+            <button id="retry-update" type="button" data-i18n="update.retry"></button>
+            <a id="release-link" data-i18n="update.open_release" hidden></a>
+          </div>
+        </div>
+      </section>
+    </template>
+    <dialog id="agent-notification-settings" aria-labelledby="agent-notification-title">
+      <form method="dialog">
+        <h2 id="agent-notification-title" data-i18n="notifications.title">Agent Notifications</h2>
+        <p><label><input id="notify-blocked" type="checkbox"> <span data-i18n="ui.agent_blocked">Blocked</span></label></p>
+        <p><label><input id="notify-done" type="checkbox"> <span data-i18n="ui.agent_done">Done</span></label></p>
+        <p><span data-i18n="notifications.next_waiting">Next Agent Needing Input</span> <kbd>⇧⌘J</kbd></p>
+        <p id="notify-permission" role="status"></p>
+        <p id="notify-save-error" role="alert" hidden data-i18n="notifications.save_failed">Could not save. Try changing the setting again.</p>
+        <div class="dialog-buttons">
+          <button id="notify-allow" type="button" hidden data-i18n="notifications.allow">Allow Notifications</button>
+          <button value="close" data-i18n="notifications.close">Close</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="confirm">
       <form method="dialog">
         <h2 id="confirm-title"></h2>
@@ -157,6 +206,7 @@
         <div class="dialog-buttons">
           <button value="cancel" autofocus data-i18n="ui.cancel">Cancel</button>
           <button value="discard" class="danger" data-i18n="ui.discard">Discard</button>
+          <button value="keep" data-i18n="workspace_restore.keep_draft" hidden>Keep for next launch</button>
           <button value="save" class="primary" data-i18n="ui.save">Save</button>
         </div>
       </form>

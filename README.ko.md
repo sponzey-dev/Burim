@@ -6,7 +6,7 @@ Sponzey Burim은 여러 프로젝트에서 AI 코딩 에이전트를 쓰는 개�
 
 ## macOS에 설치
 
-**Apple Silicon(M 시리즈), macOS 15 이상.** [v0.0.4 릴리스](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.4)에서 `Burim_0.0.4_macos_arm64.dmg`와 `SHA256SUMS`를 받으세요.
+**Apple Silicon(M 시리즈), macOS 15 이상.** [v0.0.5 릴리스](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.5)에서 `Burim_0.0.5_macos_arm64.dmg`와 `SHA256SUMS`를 받으세요.
 
 이 배포본은 ad hoc 서명을 사용합니다. Apple 공증과 Developer ID를 통한 신원 확인이 없어 macOS가 첫 실행을 차단할 수 있습니다. 조직에서 관리하는 Mac은 앱 예외를 제한할 수 있습니다.
 
@@ -27,6 +27,14 @@ Sponzey Burim은 여러 프로젝트에서 AI 코딩 에이전트를 쓰는 개�
 **프로필과 플러그인.** 개인용·업무용 프로필은 저장소, 최근 폴더, 플러그인 설정을 따로 관리합니다. **플러그인**에서 [프로젝트 표식 예제](plugins/project-tags/README.md) 같은 신뢰하는 로컬 패키지를 등록할 수 있습니다.
 
 ## 릴리스 변경 내역
+
+### [v0.0.5](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.5)
+
+- Burim을 정상 종료했다가 다시 열면 프로젝트와 터미널·파일 탭, 마지막 선택이 복원됩니다. 종료할 때 보관한 초안도 이어서 편집할 수 있습니다. 터미널은 각 프로젝트 폴더에서 새 셸로 시작합니다.
+- 상단 탭 옆 빈 공간을 더블클릭하면 선택한 프로젝트에 터미널이 열리고 입력 포커스가 이동합니다.
+- Codex나 Claude Code가 입력을 기다리거나 작업을 완료하면 macOS 알림을 받을 수 있습니다. Dock 배지에는 입력이 필요한 요청 수가 표시됩니다.
+- 사이드바의 너비와 영역별 높이를 조절할 수 있습니다. 파일 탐색기는 폴더 계층과 파일 유형을 표시하고, 타이틀바는 작업 영역의 어두운 색상과 이어집니다.
+- 앱 메뉴에서 업데이트를 확인할 수 있습니다. 새 버전이 있으면 사이드바 아이콘이 나타나고, 변경 내역과 다운로드 페이지 링크를 엽니다.
 
 ### [v0.0.4](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.4)
 

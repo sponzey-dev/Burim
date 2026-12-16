@@ -84,7 +84,7 @@ export function createTerminal(workspace, number, canInput, report, changed) {
   terminal.onResize(syncSize);
   const observer = new ResizeObserver(resize);
   return {
-    kind: "terminal", panel, terminal, resize, focus, name: () => t("ui.terminal") + " " + number,
+    kind: "terminal", number, panel, terminal, resize, focus, name: () => t("ui.terminal") + " " + number,
     terminalId: () => run?.id, running: () => run?.live, busy: () => run?.starting,
     mount() {
       terminal.open(host);

@@ -1,0 +1,85 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createAgentNotifications } from "./agent-notifications.js";
+
+test("notification snapshots preserve event identity, scope, settings, and waiting count", () => {
+  const controls = new Map();
+  const element = id => {
+    if (!controls.has(id)) controls.set(id, { showModal() { this.open = true; } });
+    return controls.get(id);
+  };
+  const writes = [];
+  let saved = null;
+  let fail = false;
+  const storage = {
+    getItem: () => saved,
+    setItem(_key, value) {
+      if (fail) throw new Error("test storage failure");
+      saved = value;
+    },
+  };
+  const document = { hasFocus: () => false };
+  const previousDocument = globalThis.document;
+  const previousStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  globalThis.document = document;
+  Object.defineProperty(globalThis, "localStorage", { value: storage, configurable: true });
+  const invoke = async (command, args) => {
+    if (command === "publish_agent_notifications") writes.push(args.snapshot);
+  };
+  try {
+    const notifications = createAgentNotifications(invoke, element, assert.fail);
+    const blocked = { blocked: true, state: "blocked" };
+    const done = { unread: true, state: "done" };
+    const a = {
+      workspace: { id: 1, name: "api", path: "/private/client-a/api", agentPath: { textContent: "client-a" } },
+      item: { name: () => "Terminal 2", agentStatus: blocked, agent: { name: "Codex", pid: 1 } },
+    };
+    const b = {
+      workspace: { id: 2, name: "api", path: "/private/client-b/api", agentPath: { textContent: "client-b" } },
+      item: { name: () => "Terminal 1", agentStatus: done, agent: { name: "Claude Code", pid: 2 } },
+    };
+    notifications.sync([a, b], 1);
+    const [first, second] = writes[0].new_events;
+    assert.equal(first.title, "client-a/api · Codex · Terminal 2");
+    assert.equal(second.title, "client-b/api · Claude Code · Terminal 1");
+    assert.equal(notifications.get(first.id).item, a.item);
+    assert.equal(notifications.get(second.id).item, b.item);
+    assert.equal(writes[0].waiting, 1);
+    a.item.agentStatus = { ...blocked, state: "unknown" };
+    notifications.sync([a, b], 0);
+    a.item.agentStatus = blocked;
+    notifications.sync([a, b], 1);
+    assert.deepEqual(writes.slice(1).map(snapshot => snapshot.new_events), [[], []]);
+
+    a.item.agent = { name: "Codex", pid: 3 };
+    notifications.sync([a, b], 1);
+    assert.equal(notifications.get(first.id), undefined);
+    assert.equal(writes.at(-1).new_events.length, 1);
+
+    notifications.settings();
+    const input = element("notify-done");
+    assert.equal(input.checked, true);
+    fail = true;
+    input.checked = false;
+    input.onchange();
+    assert.equal(input.checked, true);
+    assert.equal(element("notify-save-error").hidden, false);
+    fail = false;
+    input.checked = false;
+    input.onchange();
+    const reopened = createAgentNotifications(invoke, element, assert.fail);
+    reopened.settings();
+    assert.equal(input.checked, false);
+    assert.equal(element("notify-blocked").checked, true);
+    reopened.sync([a, b], 1);
+    assert.equal(writes.at(-1).new_events.length, 1);
+    assert.equal(writes.at(-1).new_events[0].title, first.title);
+    reopened.sync([], 0);
+    assert.deepEqual(writes.at(-1).live, []);
+    assert.equal(writes.at(-1).waiting, 0);
+  } finally {
+    globalThis.document = previousDocument;
+    if (previousStorage) Object.defineProperty(globalThis, "localStorage", previousStorage);
+    else delete globalThis.localStorage;
+  }
+});

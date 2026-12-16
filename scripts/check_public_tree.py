@@ -15,7 +15,7 @@ ROOT_FILES = {
 DIRECTORIES = {"desktop", "plugins", "src", "tests", "scripts"}
 PRIVATE_NAME = {"node_modules", "target", "dist", "gen", ".git", ".DS_Store", "__pycache__"}
 EXTENSIONS = {
-    ".rs", ".toml", ".lock", ".json", ".js", ".html", ".css", ".png", ".icns",
+    ".rs", ".m", ".toml", ".lock", ".json", ".js", ".html", ".css", ".png", ".icns",
     ".md", ".sh", ".py", ".txt", ".yml", ".yaml",
 }
 REQUIRED = {
@@ -26,7 +26,7 @@ REQUIRED = {
     "src/skills/clipboard.rs", "src/skills/targets/unregistration.rs",
     "tests/fixtures/codex", ".github/workflows/release-macos.yml",
     "scripts/check_public_tree.py", "scripts/release_version.py",
-    "scripts/package_macos.sh", "scripts/publish_macos.sh",
+    "scripts/package_macos.sh", "scripts/publish_macos.sh", "scripts/release_notes.py",
 }
 SECRET_PATTERNS = [
     rb"/Users/dongwooshin(?:/|\b)",

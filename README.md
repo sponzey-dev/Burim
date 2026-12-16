@@ -6,7 +6,7 @@ Sponzey Burim is a macOS workspace for developers who use AI coding agents acros
 
 ## Install on macOS
 
-**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.0.4_macos_arm64.dmg` and `SHA256SUMS` from the [v0.0.4 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.4).
+**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.0.5_macos_arm64.dmg` and `SHA256SUMS` from the [v0.0.5 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.5).
 
 This release uses an ad hoc signature and has no Apple notarization or verified Developer ID. macOS may block the first launch. Managed Macs can prohibit an exception.
 
@@ -27,6 +27,14 @@ This release uses an ad hoc signature and has no Apple notarization or verified 
 **Profiles and plugins.** Personal and Work keep separate repositories, recent folders, and plugin settings. Use **Plugins** to register a trusted local package such as the [project tags example](plugins/project-tags/README.md).
 
 ## Release history
+
+### [v0.0.5](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.5)
+
+- Burim reopens projects and their terminal and file tabs after a normal quit. It restores the last selection and any unsaved edits you chose to keep. Restored terminals start fresh shells in their project folders.
+- Double-click the blank space next to the top tabs to open and focus a terminal in the selected project.
+- Receive macOS notifications when Codex or Claude Code needs input or finishes. The Dock badge counts pending input requests.
+- Resize the sidebar and its sections. The file explorer shows folder levels and file types, and the title bar matches the dark workspace.
+- Check for updates from the app menu. When a new version is available, a sidebar icon opens its release notes and download page link.
 
 ### [v0.0.4](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.4)
 

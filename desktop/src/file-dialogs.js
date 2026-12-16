@@ -6,9 +6,11 @@ function choose(dialog) {
   });
 }
 
-export function confirmDocument(path) {
+export function confirmDocument(path, { keep = false, save = true } = {}) {
   const dialog = document.getElementById("unsaved");
   dialog.querySelector("p").textContent = path;
+  dialog.querySelector('[value="keep"]').hidden = !keep;
+  dialog.querySelector('[value="save"]').hidden = !save;
   return choose(dialog);
 }
 

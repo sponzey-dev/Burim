@@ -4,6 +4,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restored_draft_uses_original_disk_baseline_and_rejects_retargeted_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().canonicalize().unwrap();
+        let file = Path::new("README.md");
+        let target = folder.join(file);
+        std::fs::write(&target, "original\r\n").unwrap();
+        let first = Editor::default().open(&folder, file).unwrap();
+        std::fs::write(&target, "external\r\n").unwrap();
+        let mut restored = Editor::default();
+        assert!(
+            restored
+                .open_document(
+                    &folder,
+                    file,
+                    1,
+                    Some((&folder.join("elsewhere"), &first.base))
+                )
+                .is_err()
+        );
+        let doc = restored
+            .open_document(&folder, file, 2, Some((&target, &first.base)))
+            .unwrap();
+        assert!(
+            matches!(restored.save(doc.id, "draft\n", None, false).unwrap(), Change::Conflict { disk } if disk == "external\r\n")
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "external\r\n");
+        assert!(matches!(
+            restored
+                .save(doc.id, "draft\n", Some("external\r\n"), false)
+                .unwrap(),
+            Change::Saved { .. }
+        ));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "draft\r\n");
+    }
+
+    #[test]
     fn closed_document_error_is_localized_at_the_presentation_boundary() {
         let error = match Editor::default().save(1, "draft", None, false) {
             Err(error) => error,
@@ -76,21 +112,22 @@ mod tests {
             matches!(save(&mut editor, Some("external\n"), false).unwrap(), Change::Conflict { disk } if disk == "latest\n")
         );
         assert!(
-            matches!(save(&mut editor, Some("latest\n"), true).unwrap(), Change::Saved { text } if text == "latest\n")
+            matches!(save(&mut editor, Some("latest\n"), true).unwrap(), Change::Saved { text, .. } if text == "latest\n")
         );
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
         assert!(save(&mut editor, None, false).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "latest\n");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(
-            matches!(save(&mut editor, None, false).unwrap(), Change::Saved { text } if text == "edited\n")
+            matches!(save(&mut editor, None, false).unwrap(), Change::Saved { text, .. } if text == "edited\n")
         );
         assert_eq!(std::fs::read_to_string(path).unwrap(), "edited\n");
     }
 }
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tauri::State;
 
 use super::{Desktop, message};
@@ -105,6 +142,7 @@ use document::{Document, SaveResult};
 pub(super) struct Editor {
     next_id: u32,
     current: Option<Document>,
+    restored_base: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -112,6 +150,14 @@ pub(super) struct Opened {
     pub(super) id: u32,
     path: PathBuf,
     pub(super) text: String,
+    target: PathBuf,
+    base: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct DraftBase {
+    target: PathBuf,
+    base: String,
 }
 
 #[derive(Serialize)]
@@ -123,22 +169,41 @@ pub(super) struct Entry {
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "camelCase")]
 pub(super) enum Change {
-    Saved { text: String },
+    Saved { text: String, base: String },
     Conflict { disk: String },
+}
+
+fn digest(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text))
 }
 
 impl Editor {
     pub(super) fn open(&mut self, folder: &Path, path: &Path) -> Result<Opened, Text> {
-        self.open_with_id(folder, path, self.next_id + 1)
+        self.open_document(folder, path, self.next_id + 1, None)
     }
 
-    fn open_with_id(&mut self, folder: &Path, path: &Path, id: u32) -> Result<Opened, Text> {
+    fn open_document(
+        &mut self,
+        folder: &Path,
+        path: &Path,
+        id: u32,
+        draft_base: Option<(&Path, &str)>,
+    ) -> Result<Opened, Text> {
         let document = Document::open(folder, path).map_err(message)?;
+        if draft_base.is_some_and(|(target, _)| target != document.path) {
+            return Err(Message::new("workspace_restore.path_changed").into());
+        }
         self.next_id = id;
+        self.restored_base = draft_base.map(|(_, base)| base.to_owned());
         let result = Opened {
             id: self.next_id,
             path: document.relative.clone(),
             text: document.text.replace("\r\n", "\n"),
+            target: document.path.clone(),
+            base: self
+                .restored_base
+                .clone()
+                .unwrap_or_else(|| digest(&document.text)),
         };
         self.current = Some(document);
         Ok(result)
@@ -159,13 +224,28 @@ impl Editor {
         let result = if load_disk {
             current.use_disk(reviewed.ok_or(Message::new("error.review_disk"))?)
         } else {
+            let disk;
+            let reviewed = match (reviewed, &self.restored_base) {
+                (None, Some(base)) => {
+                    disk = current.current().map_err(message)?;
+                    if &digest(&disk) != base {
+                        return Ok(Change::Conflict { disk });
+                    }
+                    Some(disk.as_str())
+                }
+                _ => reviewed,
+            };
             current.replace_text(text);
             current.save(reviewed)
         };
         Ok(match result.map_err(message)? {
-            SaveResult::Saved => Change::Saved {
-                text: current.text.replace("\r\n", "\n"),
-            },
+            SaveResult::Saved => {
+                self.restored_base = None;
+                Change::Saved {
+                    text: current.text.replace("\r\n", "\n"),
+                    base: digest(&current.text),
+                }
+            }
             SaveResult::Conflict(disk) => Change::Conflict { disk },
         })
     }
@@ -199,12 +279,16 @@ pub(super) fn editor_open(
     desktop: State<'_, Desktop>,
     id: u32,
     path: PathBuf,
+    draft_base: Option<DraftBase>,
 ) -> Result<Opened, Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let next = workspaces.allocate_item();
     let folder = workspaces.folder_mut(id)?;
     let mut editor = Editor::default();
-    let opened = editor.open_with_id(&folder.path, &path, next)?;
+    let draft_base = draft_base
+        .as_ref()
+        .map(|draft| (draft.target.as_path(), draft.base.as_str()));
+    let opened = editor.open_document(&folder.path, &path, next, draft_base)?;
     folder.editor.insert(opened.id, editor);
     Ok(opened)
 }

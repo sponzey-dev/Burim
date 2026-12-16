@@ -3872,7 +3872,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "두 번째 외부 수정\n");
         assert!(matches!(
             save(Some("두 번째 외부 수정\n"), true).unwrap(),
-            EditorChange::Saved { text } if text == "두 번째 외부 수정\n"
+            EditorChange::Saved { text, .. } if text == "두 번째 외부 수정\n"
         ));
         let permissions = fs::metadata(&file).unwrap().permissions();
         let mut read_only = permissions.clone();
@@ -3887,7 +3887,7 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&file).unwrap(), "두 번째 외부 수정\n");
         fs::set_permissions(&file, permissions).unwrap();
-        assert!(matches!(save(None, false).unwrap(), EditorChange::Saved { text } if text == mine));
+        assert!(matches!(save(None, false).unwrap(), EditorChange::Saved { text, .. } if text == mine));
         assert_eq!(fs::read_to_string(&file).unwrap(), mine);
     }
 

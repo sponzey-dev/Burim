@@ -19,9 +19,12 @@ mod external_cli;
 #[path = "../../../src/i18n.rs"]
 mod i18n;
 mod language;
+mod notifications;
 mod plugin_alerts;
 mod project_skills;
 mod skill_window;
+mod update;
+mod workspace_session;
 // Share the on-disk Skills Manager implementation with the terminal dashboard.
 #[path = "../../../src/local.rs"]
 mod local;
@@ -255,6 +258,19 @@ fn register_folder(
     )
 }
 
+#[tauri::command]
+fn restore_folder(desktop: State<'_, Desktop>, path: PathBuf) -> Result<Folder, Text> {
+    let canonical = project_path::project_directory(&path)?;
+    if canonical != path {
+        return Err(Message::new("workspace_restore.path_changed").into());
+    }
+    desktop
+        .workspaces
+        .lock()
+        .map_err(message)?
+        .register_path(canonical)
+}
+
 impl Workspaces {
     fn check_recent_revision(&self, revision: u32) -> Result<(), Text> {
         if revision != self.skill_repository_revision {
@@ -299,6 +315,18 @@ impl Workspaces {
         }
         let canonical = project_path::project_directory(requested)
             .map_err(|detail| Message::new("error.workspace_open").with_text("detail", detail))?;
+        let mut folder = self.register_path(canonical.clone())?;
+        folder.history_error = home
+            .and_then(|home| {
+                self.profile()?
+                    .remember_folder(&home, &canonical)
+                    .map_err(message)
+            })
+            .err();
+        Ok(folder)
+    }
+
+    fn register_path(&mut self, canonical: PathBuf) -> Result<Folder, Text> {
         let path = canonical
             .to_str()
             .ok_or(Message::new("error.invalid_path_encoding"))?
@@ -320,17 +348,10 @@ impl Workspaces {
             );
             id
         };
-        let history_error = home
-            .and_then(|home| {
-                self.profile()?
-                    .remember_folder(&home, &canonical)
-                    .map_err(message)
-            })
-            .err();
         Ok(Folder {
             id,
             path,
-            history_error,
+            history_error: None,
         })
     }
 }
@@ -708,12 +729,57 @@ fn close_workspace(app: AppHandle, desktop: State<'_, Desktop>, id: u32) -> Resu
 }
 
 #[tauri::command]
-fn quit(app: AppHandle, desktop: State<'_, Desktop>) -> Result<(), Text> {
+fn quit(
+    app: AppHandle,
+    desktop: State<'_, Desktop>,
+    session: Option<workspace_session::Session>,
+) -> Result<(), Text> {
+    if let Some(session) = session {
+        workspace_session::save(&session)?;
+    }
     let folders = std::mem::take(&mut desktop.workspaces.lock().map_err(message)?.folders);
     drop(folders);
     desktop.quitting.store(true, Ordering::Relaxed);
     app.exit(0);
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn set_main_window_appearance(app: &AppHandle) {
+    unsafe extern "C" {
+        fn burim_main_window_appearance(window: *mut std::ffi::c_void);
+    }
+    if let Some(window) = app.get_webview_window("main")
+        && let Ok(window) = window.ns_window()
+    {
+        // Tauri calls setup on the main thread with the main window already created.
+        unsafe { burim_main_window_appearance(window) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_native_quit(app: &AppHandle) {
+    static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+    unsafe extern "C" {
+        fn burim_install_app_quit_handler(callback: extern "C" fn() -> bool);
+    }
+    extern "C" fn request_quit() -> bool {
+        let Some(app) = APP.get() else { return false };
+        if app.state::<Desktop>().quitting.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(window) = app.get_webview_window("main") else {
+            return false;
+        };
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        window.emit("quit-requested", ()).is_ok()
+    }
+    if APP.set(app.clone()).is_ok() {
+        // Setup runs on the AppKit thread after Tao installs its delegate.
+        unsafe { burim_install_app_quit_handler(request_quit) };
+    }
 }
 
 fn main() {
@@ -731,6 +797,16 @@ fn main() {
                         eprintln!("Burim About: {error}");
                     }
                 }
+                update::MENU_ID => {
+                    if let Some(main) = app.get_webview_window("main") {
+                        let _ = main.unminimize();
+                        let _ = main.set_focus();
+                        let _ = app.emit_to("main", "open-update-check", ());
+                    }
+                }
+                "agent-notifications" => {
+                    let _ = app.emit_to("main", "open-agent-notification-settings", ());
+                }
                 id => language::select(app, id),
             });
 
@@ -744,6 +820,12 @@ fn main() {
             ..Desktop::default()
         })
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            {
+                install_native_quit(app.handle());
+                set_main_window_appearance(app.handle());
+                notifications::initialize(app.handle());
+            }
             let desktop = app.state::<Desktop>();
             let mut stop = desktop.external_stop.lock().map_err(message)?;
             *stop = Some(observe_external(app.handle().clone()));
@@ -757,10 +839,18 @@ fn main() {
             language::current_language,
             about::about_info,
             about::about_open_link,
+            update::update_check,
+            update::update_open_release,
+            notifications::publish_agent_notifications,
+            notifications::agent_notification_permission,
+            notifications::notification_clicks,
+            notifications::restore_notification_window,
             external_activity,
             recent_folders,
             forget_recent_folder,
             register_folder,
+            restore_folder,
+            workspace_session::load_workspace_session,
             start_terminal,
             close_terminal,
             write_terminal,

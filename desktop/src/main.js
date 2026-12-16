@@ -2,8 +2,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { Terminal } from "@xterm/xterm";
-import { advanceAgentState, terminalState } from "./agent-state.js";
+import { advanceAgentState, nextWaitingAgent, terminalState } from "./agent-state.js";
+import { createAgentNotifications } from "./agent-notifications.js";
 import { createTerminal } from "./terminal.js";
+import { createUpdateMonitor, createUpdatePanel } from "./update.js";
 import "@xterm/xterm/css/xterm.css";
 import { createEditor } from "./editor.js";
 import { confirmDocument } from "./file-dialogs.js";
@@ -13,6 +15,9 @@ import { findGithubSkill } from "./github-skill.js";
 import { createSkillDiagnostics } from "./skill-diagnostics.js";
 import { createSkillsPanel } from "./skills.js";
 import { createExplorer } from "./explorer.js";
+import { setupSidebarLayout, setupSidebarWidth } from "./sidebar-layout.js";
+import { bindNewTerminalGesture } from "./tab-strip.js";
+import { captureWorkspaces, restoreWorkspaces } from "./workspace-session.js";
 import { bindMessage, bindText, renderMessage, setLocale, t } from "./i18n.js";
 import {
   addActionGroup, closeActionMenu, createActionMenu, decorateButton, describeButton, installIconHints,
@@ -45,6 +50,11 @@ for (const [id, icon, key, shortcut] of [
 for (const [id, icon] of [
   ["global-skills-view", "skills"], ["plugins-toggle", "plugins"],
 ]) decorateButton(element(id), icon);
+const updateButton = decorateButton(element("update-available"), "update", t("update.title"));
+const updateMonitor = createUpdateMonitor(() => invoke("update_check"), release => {
+  updateButton.hidden = !release;
+  if (release) describeButton(updateButton, () => t("update.open_available", { version: release.version }));
+});
 installIconHints();
 for (const header of document.querySelectorAll(".side-section > button")) {
   const content = element(header.getAttribute("aria-controls"));
@@ -53,6 +63,8 @@ for (const header of document.querySelectorAll(".side-section > button")) {
     header.setAttribute("aria-expanded", String(!content.hidden));
   };
 }
+setupSidebarLayout(document.querySelector(".sidebar-panes"));
+setupSidebarWidth(document.body, element("sidebar-resizer"));
 const list = element("workspaces");
 const tabs = element("work-tabs");
 const panels = element("panels");
@@ -74,6 +86,7 @@ const globalSkills = createSkillsPanel(
 globalSkills.panel.hidden = false;
 globalSkillsView.append(globalSkills.panel);
 const workspaces = new Map();
+const agentNotifications = createAgentNotifications(invoke, element, report);
 document.addEventListener("burim-language-changed", () => {
   updateTerminalStrings();
   for (const workspace of workspaces.values()) {
@@ -81,6 +94,7 @@ document.addEventListener("burim-language-changed", () => {
   }
   renderAgents();
   for (const workspace of workspaces.values()) workspace.items.forEach(updateTab);
+  if (updateItem) updateTab(updateItem);
 });
 
 function updateTerminalStrings() {
@@ -96,11 +110,19 @@ let changingPlugin = false;
 let pluginActionError;
 let pluginNotice;
 let selected;
+let updateItem;
 let choosing = false;
 let closing = false;
 let removingRecentFolder = false;
 let refreshingExternal = false;
 let externalRefreshPending = false;
+let notificationTarget;
+let processingNotificationClicks = Promise.resolve();
+let composing = false;
+let restoring = false;
+let restoreReadFailed = false;
+const restorationFailures = [];
+let recoveredDrafts = [];
 const recentFolders = createRecentFolders(
   element,
   () => invoke("recent_folders"),
@@ -132,11 +154,17 @@ async function refreshExternalActivity() {
           if (!item.terminalId) continue;
           const terminalId = item.terminalId();
           const agent = terminals[terminalId];
+          if (status === "unavailable" && !agent && isCurrentAgent(item)) {
+            item.agentObserved = false;
+            updateAgentState(workspace, item);
+            continue;
+          }
           if (item.agent?.terminalId !== terminalId || item.agent?.pid !== agent?.pid ||
               item.agent?.started !== agent?.started || item.agent?.name !== agent?.name) {
             item.agentStatus = undefined;
+            item.agent = agent && { ...agent, terminalId };
           }
-          item.agent = agent && { ...agent, terminalId };
+          item.agentObserved = Boolean(agent);
           if (item.agent) updateAgentState(workspace, item);
         }
       }
@@ -148,11 +176,13 @@ async function refreshExternalActivity() {
 }
 
 function canInput() {
-  return !closing && !choosing && !document.querySelector("dialog[open], :popover-open");
+  return !closing && !choosing && !restoring && !document.querySelector("dialog[open], :popover-open");
 }
 
 function focusTerminal(workspace) {
-  if (workspace && workspace === selected && workspace.active?.kind === "terminal") workspace.active.focus();
+  if (!updateTabActive() && workspace && workspace === selected && workspace.active?.kind === "terminal") {
+    workspace.active.focus();
+  }
 }
 
 function select(workspace, target = workspace?.active) {
@@ -169,12 +199,15 @@ function select(workspace, target = workspace?.active) {
     item.panel.hidden = item.tree.hidden = !active;
     for (const tab of item.items) tab.row.hidden = !active;
   }
-  for (const id of ["explorer", "agents", "tab-bar"]) element(id).hidden = !workspace;
+  for (const id of ["explorer", "agents", "new-terminal"]) element(id).hidden = !workspace;
+  element("work-tab-gap").hidden = !workspace;
+  element("tab-bar").hidden = !workspace && !updateItem;
   element("empty").hidden = Boolean(workspace);
   if (workspace) {
     workspace.button.scrollIntoView({ block: "nearest" });
     activate(workspace, target);
   } else {
+    if (updateItem) setTabSelected(updateItem, false);
     element("no-tabs").hidden = panels.hidden = true;
     element("open-empty").focus();
   }
@@ -201,36 +234,78 @@ function updateTab(item) {
   describeButton(item.remove, t("ui.close_item", { name: item.path || name }));
 }
 
+function setTabSelected(item, active) {
+  item.panel.hidden = !active;
+  item.tab.setAttribute("aria-selected", String(active));
+  item.tab.tabIndex = active ? 0 : -1;
+}
+
+function updateTabActive() {
+  return Boolean(updateItem && !updateItem.panel.hidden && globalSkillsView.hidden);
+}
+
+function activateUpdateTab(focus = true) {
+  if (!globalSkillsView.hidden) select(selected);
+  if (selected) {
+    selected.lastOpen++;
+    if (selected.active) setTabSelected(selected.active, false);
+  }
+  setTabSelected(updateItem, true);
+  element("tab-bar").hidden = panels.hidden = false;
+  element("new-terminal").hidden = !selected;
+  element("empty").hidden = element("no-tabs").hidden = true;
+  updateItem.row.scrollIntoView({ block: "nearest", inline: "nearest" });
+  if (focus) updateItem.tab.focus();
+}
+
+function closeUpdateTab() {
+  const active = updateTabActive();
+  updateItem.dispose();
+  updateItem.row.remove();
+  updateItem.panel.remove();
+  updateItem = undefined;
+  if (active || (!selected && globalSkillsView.hidden)) select(selected);
+}
+
+function openUpdateTab(release) {
+  if (updateItem) {
+    activateUpdateTab();
+    if (release) updateItem.showResult(release);
+    return;
+  }
+  updateItem = createUpdatePanel(element("update-tab-content"), invoke, updateMonitor.check);
+  mountTab(updateItem, activateUpdateTab, closeUpdateTab);
+  tabs.append(updateItem.row);
+  panels.append(updateItem.panel);
+  activateUpdateTab();
+  updateItem.start(release);
+}
+
 function activate(workspace, item, focus = true) {
   workspace.lastOpen++;
   workspace.active = item;
-  for (const entry of workspace.items) {
-    const active = entry === item;
-    entry.panel.hidden = !active;
-    entry.tab.setAttribute("aria-selected", String(active));
-    entry.tab.tabIndex = active ? 0 : -1;
-  }
+  for (const entry of workspace.items) setTabSelected(entry, entry === item);
   if (workspace !== selected || !globalSkillsView.hidden) return;
+  if (updateItem) setTabSelected(updateItem, false);
   panels.hidden = !item;
   element("no-tabs").hidden = Boolean(item);
   if (!item) return element("first-terminal").focus();
   item.row.scrollIntoView({ block: "nearest", inline: "nearest" });
   workspace.explorer?.mark(item.path);
   item.resize?.();
-  if (isCurrentAgent(item) && updateAgentState(workspace, item)) renderAgents();
+  if (isCurrentAgent(item) && updateAgentState(workspace, item, true)) renderAgents();
   if (!focus) return;
   requestAnimationFrame(() => {
-    if (workspace === selected && workspace.active === item && canInput() && globalSkillsView.hidden) {
+    if (workspace === selected && workspace.active === item && !updateTabActive() && canInput() && globalSkillsView.hidden) {
       item.focus?.();
     }
   });
 }
 
 let nextTab = 0;
-function addItem(workspace, item, show = true) {
+function mountTab(item, onSelect, onClose) {
   const row = document.createElement("div");
   row.className = "task-tab";
-  row.hidden = workspace !== selected;
   const tab = document.createElement("button");
   tab.setAttribute("role", "tab");
   tab.id = "item-" + ++nextTab;
@@ -243,44 +318,54 @@ function addItem(workspace, item, show = true) {
   decorateButton(tab, item.kind);
   const remove = decorateButton(document.createElement("button"), "close", t("editor.close"));
   Object.assign(item, { row, tab, label, remove });
-  tab.onclick = () => activate(workspace, item);
-  remove.onclick = () => closeItem(workspace, item);
+  tab.onclick = () => onSelect();
+  remove.onclick = () => onClose();
   row.append(tab, remove);
+  updateTab(item);
+}
+
+function addItem(workspace, item, show = true) {
+  mountTab(item, () => activate(workspace, item), () => closeItem(workspace, item));
+  item.row.hidden = workspace !== selected;
   workspace.items.push(item);
-  tabs.append(row);
+  tabs.insertBefore(item.row, updateItem?.row ?? null);
   workspace.panel.append(item.panel);
   for (const entry of workspace.items) updateTab(entry);
   if (show || !workspace.active) activate(workspace, item);
-  else {
-    item.panel.hidden = true;
-    item.tab.setAttribute("aria-selected", "false");
-    item.tab.tabIndex = -1;
-  }
+  else setTabSelected(item, false);
   return item;
 }
 
-function newTerminal(workspace) {
+function newTerminal(workspace, savedNumber) {
   if (!workspace || closing) return;
-  const item = createTerminal(workspace, ++workspace.sequence, canInput, report, renderAgents);
+  const number = savedNumber ?? workspace.sequence + 1;
+  workspace.sequence = Math.max(workspace.sequence, number);
+  const item = createTerminal(workspace, number, canInput, report, renderAgents);
   item.terminal.onWriteParsed(() => {
     if (isCurrentAgent(item) && updateAgentState(workspace, item)) renderAgents();
   });
-  addItem(workspace, item);
-  return item.mount();
+  addItem(workspace, item, savedNumber == null);
+  return item.mount().then(() => item);
 }
 
-async function openFile(workspace, path) {
+async function openFile(workspace, path, savedTab) {
   if (closing || workspace.opening.has(path)) return;
   const previous = workspace.items.find(item => item.path === path);
-  if (previous) return activate(workspace, previous);
+  if (previous) {
+    if (!savedTab) activate(workspace, previous);
+    return previous;
+  }
   workspace.opening.add(path);
   const request = ++workspace.lastOpen;
   try {
-    const doc = await invoke("editor_open", { id: workspace.id, path });
+    const savedDraft = savedTab?.draft;
+    const draftBase = savedDraft ? { target: savedDraft.target, base: savedDraft.base } : null;
+    const doc = await invoke("editor_open", { id: workspace.id, path, draftBase });
     if (!workspaces.has(workspace.id)) return;
-    const item = createEditor(workspace, doc, report, () => updateTab(item));
-    addItem(workspace, item, workspace === selected && request === workspace.lastOpen && globalSkillsView.hidden);
+    const item = createEditor(workspace, doc, report, () => updateTab(item), savedDraft);
+    return addItem(workspace, item, !savedTab && workspace === selected && request === workspace.lastOpen && globalSkillsView.hidden);
   } catch (detail) {
+    if (savedTab) throw detail;
     if (workspace === selected) report({ key: "editor.open_failed", args: { path, detail } });
   } finally {
     workspace.opening.delete(path);
@@ -306,7 +391,7 @@ function updateTabLabels() {
             break;
           }
         }
-        label ||= `/${parent.join("/")}`;
+        label ||= `#${workspace.id}`;
       }
       for (const context of [workspace.sidebarPath, workspace.agentPath]) {
         context.textContent = label;
@@ -344,27 +429,46 @@ function isCurrentAgent(item) {
   return item?.agent && item.running() && item.agent.terminalId === item.terminalId();
 }
 
-function updateAgentState(workspace, item) {
+function updateAgentState(workspace, item, acknowledge = false) {
   const previous = item.agentStatus;
-  const seen = selected === workspace && workspace.active === item && globalSkillsView.hidden &&
-    !item.panel.hidden && document.hasFocus();
-  item.agentStatus = advanceAgentState(previous, terminalState(item), seen);
-  return previous?.state !== item.agentStatus.state;
+  const seen = (!previous?.unread || acknowledge) && selected === workspace && workspace.active === item &&
+    globalSkillsView.hidden && !item.panel.hidden && document.hasFocus() && canInput();
+  const observed = item.agentObserved ? terminalState(item) : { state: "unknown" };
+  item.agentStatus = advanceAgentState(previous, observed, seen);
+  return previous?.state !== item.agentStatus.state || previous?.unread !== item.agentStatus.unread ||
+    previous?.blocked !== item.agentStatus.blocked;
 }
 
-window.addEventListener("focus", () => {
+function acknowledgeVisibleAgent() {
   const item = selected?.active;
-  if (isCurrentAgent(item) && updateAgentState(selected, item)) renderAgents();
+  if (isCurrentAgent(item) && item.agentStatus?.unread && updateAgentState(selected, item, true)) {
+    renderAgents();
+  }
+}
+
+window.addEventListener("pointerdown", acknowledgeVisibleAgent);
+window.addEventListener("focus", () => {
+  void updateMonitor.checkWhenDue();
+  agentNotifications.focus();
+  renderAgents(true);
+  if (notificationTarget && notificationTarget === selected?.active) {
+    notificationTarget = undefined;
+    acknowledgeVisibleAgent();
+    focusTerminal(selected);
+  }
 });
 
-function renderAgents() {
+function renderAgents(refreshBadge = false) {
   let hasAgents = false;
   let emptyMessage = "ui.no_agents";
+  const agents = [];
+  let waiting = 0;
   for (const w of workspaces.values()) {
     const previous = new Map(Array.from(w.agentRows.children, row => [row.dataset.key, row]));
     let count = 0;
     for (const item of w.items) {
       if (!isCurrentAgent(item)) continue;
+      agents.push({ workspace: w, item });
       const state = item.agentStatus?.state ?? "unknown";
       if (state === "blocked") count++;
       const key = item.tab.id;
@@ -389,6 +493,7 @@ function renderAgents() {
     for (const row of previous.values()) row.remove();
     w.badge.hidden = count === 0;
     w.badge.textContent = count ? t("ui.waiting", { count }) : "";
+    waiting += count;
     w.agents.hidden = !w.agentRows.childElementCount && !w.external.folder?.rows?.length;
     hasAgents ||= !w.agents.hidden;
     if (w.external.scan === "unavailable") emptyMessage = "external.unavailable";
@@ -398,6 +503,53 @@ function renderAgents() {
   status.hidden = hasAgents || !workspaces.size;
   const text = status.hidden ? "" : t(emptyMessage);
   if (status.textContent !== text) status.textContent = text;
+  agentNotifications.sync(agents, waiting, refreshBadge === true);
+}
+
+function liveAgent(workspace, item) {
+  return workspaces.get(workspace.id) === workspace &&
+    workspace.items.includes(item) && isCurrentAgent(item) && item.agentObserved;
+}
+
+async function openNotificationTarget(id) {
+  notificationTarget = undefined;
+  const target = agentNotifications.get(id);
+  if (!target) {
+    report({ key: "notifications.expired" });
+    await invoke("restore_notification_window");
+    return;
+  }
+  const { workspace, item, agent, kind } = target;
+  const { terminals } = await invoke("external_activity");
+  const current = terminals[agent.terminalId];
+  if (agentNotifications.get(id) !== target || !liveAgent(workspace, item) ||
+      current?.pid !== agent.pid || current?.started !== agent.started || current?.name !== agent.name ||
+      item.agentStatus?.state !== kind) {
+    report({ key: "notifications.expired" });
+  } else if (!canOpenFolder()) {
+    report({ key: "notifications.busy" });
+  } else {
+    report();
+    notificationTarget = item;
+    select(workspace, item);
+  }
+  await invoke("restore_notification_window");
+}
+
+function handleNotificationClicks() {
+  processingNotificationClicks = processingNotificationClicks.then(async () => {
+    for (const id of await invoke("notification_clicks")) await openNotificationTarget(id);
+  }).catch(report);
+}
+
+function nextWaitingTerminal() {
+  const owned = new Map();
+  for (const workspace of workspaces.values()) {
+    for (const item of workspace.items) if (liveAgent(workspace, item)) owned.set(item, workspace);
+  }
+  const current = globalSkillsView.hidden ? selected?.active : undefined;
+  const next = nextWaitingAgent(Array.from(owned.keys()), current);
+  if (next && next !== current) select(owned.get(next), next);
 }
 
 function renderPlugins() {
@@ -560,7 +712,11 @@ function createWorkspace(folder) {
   button.title = folder.path;
   button.setAttribute("aria-label", folder.path);
   button.setAttribute("aria-describedby", badge.id + " " + externalBadge.id);
-  const menu = createActionMenu("", { icon: "more", name: () => t("ui.project_menu", {path: folder.path}) });
+  const menu = createActionMenu("", {
+    icon: "more",
+    name: () => t("ui.project_menu", { path: folder.path }),
+    dismissOnOutsidePointerDown: true,
+  });
   const terminal = document.createElement("button");
   bindMessage(terminal, "ui.new_terminal");
   const close = document.createElement("button");
@@ -595,7 +751,7 @@ function createWorkspace(folder) {
   close.onclick = () => closeWorkspace(false, workspace);
   item.oncontextmenu = (event) => {
     event.preventDefault();
-    if (!menu.popover.matches(":popover-open")) menu.trigger.click();
+    menu.open();
   };
   button.onclick = () => select(workspace);
   workspace.dispose = () => {
@@ -612,7 +768,7 @@ function createWorkspace(folder) {
 }
 
 function canOpenFolder() {
-  return !choosing && !closing && !removingRecentFolder && !document.querySelector("dialog[open]");
+  return !choosing && !closing && !restoring && !removingRecentFolder && !document.querySelector("dialog[open]");
 }
 
 async function forgetRecentFolder(path, revision) {
@@ -640,6 +796,70 @@ async function openWorkspace(path, revision = null) {
   }
   if (folder.history_error) {
     report({ key: "ui.recent_save_failed", args: { detail: folder.history_error } });
+  }
+}
+
+function renderWorkspaceRecovery() {
+  const view = element("workspace-recovery");
+  const items = element("workspace-recovery-items");
+  view.hidden = !restorationFailures.length && !recoveredDrafts.length;
+  items.replaceChildren(...restorationFailures.map(({ path, error }) => {
+    const line = document.createElement("p");
+    bindText(line, () => path ? `${path} — ${renderMessage(error)}` : renderMessage(error));
+    return line;
+  }));
+  for (const entry of recoveredDrafts) {
+    const section = document.createElement("details");
+    const label = document.createElement("summary");
+    bindMessage(label, "workspace_restore.recovered_draft", { path: entry.path });
+    const text = document.createElement("textarea");
+    text.value = entry.draft.text;
+    text.readOnly = true;
+    bindMessage(text, "ui.file_contents", undefined, "aria-label");
+    const discard = document.createElement("button");
+    discard.type = "button";
+    bindMessage(discard, "ui.discard");
+    discard.onclick = async () => {
+      if (!canInput() || await confirmDocument(entry.path, { save: false }) !== "discard") return;
+      recoveredDrafts = recoveredDrafts.filter(draft => draft !== entry);
+      renderWorkspaceRecovery();
+    };
+    section.append(label, text, discard);
+    items.append(section);
+  }
+}
+
+async function restoreLastWorkspace() {
+  restoring = true;
+  const surfaces = [document.querySelector("aside"), document.querySelector("main")];
+  for (const surface of surfaces) surface.inert = true;
+  try {
+    const session = await invoke("load_workspace_session");
+    if (!session) return;
+    recoveredDrafts = session.recovered;
+    const workspace = await restoreWorkspaces(session, async path => {
+      const folder = await invoke("restore_folder", { path });
+      const workspace = createWorkspace(folder);
+      workspace.panel.hidden = workspace.tree.hidden = true;
+      workspaces.set(folder.id, workspace);
+      return workspace;
+    }, (workspace, tab) => tab.kind === "terminal"
+      ? newTerminal(workspace, tab.number)
+      : openFile(workspace, tab.path, tab),
+    activate, (path, error, drafts) => {
+      restorationFailures.push({ path, error });
+      recoveredDrafts.push(...drafts);
+    });
+    updateTabLabels();
+    if (workspace) select(workspace);
+    void refreshExternalActivity();
+  } catch (error) {
+    restoreReadFailed = true;
+    restorationFailures.push({ error });
+  } finally {
+    renderWorkspaceRecovery();
+    restoring = false;
+    for (const surface of surfaces) surface.inert = false;
   }
 }
 
@@ -816,7 +1036,11 @@ async function closeItem(workspace, item) {
     item.row.remove();
     item.panel.remove();
     for (const entry of workspace.items) updateTab(entry);
-    if (item === workspace.active) activate(workspace, workspace.items[i] ?? workspace.items[i - 1]);
+    if (item === workspace.active) {
+      const next = workspace.items[i] ?? workspace.items[i - 1];
+      if (workspace === selected && updateTabActive()) workspace.active = next;
+      else activate(workspace, next);
+    }
     renderAgents();
   } catch (error) {
     report(error);
@@ -828,7 +1052,7 @@ async function closeItem(workspace, item) {
 
 async function closeWorkspace(quit = false, workspace = selected) {
   const sourceEditor = globalSkills.sourceViewer;
-  if (closing || choosing || (!quit && !workspace) || document.querySelector("dialog[open]") ||
+  if (closing || choosing || restoring || (!quit && !workspace) || document.querySelector("dialog[open]") ||
       (quit && sourceEditor.busy())) return;
   const candidates = quit ? Array.from(workspaces.values()) : [workspace];
   if (candidates.some(w => w.opening.size || w.items.some(item => item.busy?.()))) return;
@@ -844,6 +1068,7 @@ async function closeWorkspace(quit = false, workspace = selected) {
     });
     if (sessions.length && !await confirmClose(quit, sessions)) return;
     const saves = [];
+    const kept = new Set();
     let saveSource = false;
     if (quit && sourceEditor.dirty()) {
       const decision = await confirmDocument(sourceEditor.fullPath());
@@ -852,13 +1077,14 @@ async function closeWorkspace(quit = false, workspace = selected) {
     }
     for (const candidate of candidates) {
       for (const file of candidate.items.filter(item => item.dirty?.())) {
-        const decision = await confirmDocument(file.fullPath());
+        const decision = await confirmDocument(file.fullPath(), { keep: quit });
         if (decision === "cancel") {
           candidate.active = file;
           select(candidate);
           return;
         }
         if (decision === "save") saves.push({ candidate, file });
+        if (decision === "keep") kept.add(file);
       }
     }
     if (saveSource && !await sourceEditor.save()) return;
@@ -869,7 +1095,11 @@ async function closeWorkspace(quit = false, workspace = selected) {
         return;
       }
     }
-    if (quit) await invoke("quit");
+    if (quit) {
+      const session = restoreReadFailed && !workspaces.size ? null
+        : captureWorkspaces(workspaces.values(), selected, kept, recoveredDrafts);
+      await invoke("quit", { session });
+    }
     else {
       await invoke("close_workspace", { id: workspace.id });
       workspaces.delete(workspace.id);
@@ -928,13 +1158,17 @@ element("open-empty").addEventListener("click", openFolder);
 for (const id of ["new-terminal", "first-terminal"]) {
   element(id).onclick = () => newTerminal(selected);
 }
+bindNewTerminalGesture(element("tab-bar"), tabs, element("work-tab-gap"),
+  () => canInput() && globalSkillsView.hidden ? selected : undefined, newTerminal);
 // Shrinking the tab strip can clip the active tab without changing selection.
 new ResizeObserver(() => {
-  selected?.active?.row.scrollIntoView({ block: "nearest", inline: "nearest" });
+  const active = updateTabActive() ? updateItem : selected?.active;
+  active?.row.scrollIntoView({ block: "nearest", inline: "nearest" });
 }).observe(tabs);
 tabs.addEventListener("keydown", (event) => {
-  const ordered = selected.items.map(item => item.tab);
-  const current = ordered.indexOf(event.target);
+  const ordered = [...(selected?.items ?? [])];
+  if (updateItem) ordered.push(updateItem);
+  const current = ordered.findIndex(item => item.tab === event.target);
   if (current === -1) return;
   const last = ordered.length - 1;
   let next;
@@ -946,15 +1180,45 @@ tabs.addEventListener("keydown", (event) => {
     default: return;
   }
   event.preventDefault();
-  activate(selected, selected.items[next], false);
-  ordered[next].focus();
+  const item = ordered[next];
+  if (item === updateItem) activateUpdateTab(false);
+  else activate(selected, item, false);
+  item.tab.focus();
 });
 listen("quit-requested", () => closeWorkspace(true)).catch(report);
 listen("external-activity-changed", refreshExternalActivity).then(refreshExternalActivity).catch(report);
 listen("plugin-activity-changed", refreshPluginActivity).then(refreshPluginActivity).catch(report);
+listen("agent-notification-clicked", handleNotificationClicks)
+  .then(handleNotificationClicks).catch(report);
+listen("agent-notification-permission", ({ payload }) => agentNotifications.permission(payload)).catch(report);
+listen("open-agent-notification-settings", () => {
+  if (canOpenFolder()) agentNotifications.settings();
+}).catch(report);
+listen("open-update-check", () => {
+  if (canOpenFolder()) openUpdateTab();
+}).catch(report);
+updateButton.addEventListener("click", () => {
+  if (canOpenFolder() && updateMonitor.available) openUpdateTab(updateMonitor.available);
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) void updateMonitor.checkWhenDue();
+});
+void updateMonitor.checkWhenDue();
+void restoreLastWorkspace();
+window.addEventListener("compositionstart", () => { composing = true; }, true);
+window.addEventListener("compositionend", () => { composing = false; }, true);
+window.addEventListener("blur", () => { composing = false; });
 window.addEventListener("keydown", (event) => {
+  if (event.metaKey && event.shiftKey && !event.ctrlKey && !event.altKey &&
+      event.code === "KeyJ" && !composing && !event.isComposing && event.keyCode !== 229 && canInput()) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (!event.repeat) nextWaitingTerminal();
+    return;
+  }
+  if (!event.isComposing && !event.target.closest?.(".sidebar-divider, .sidebar-resizer")) acknowledgeVisibleAgent();
   if (event.metaKey && !event.isComposing && event.key === "s" && selected?.active?.save &&
-      globalSkillsView.hidden && canInput()) {
+      globalSkillsView.hidden && !updateTabActive() && canInput()) {
     event.preventDefault();
     void selected.active.save();
   }

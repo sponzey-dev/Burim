@@ -2,7 +2,7 @@ import { bindText } from "./i18n.js";
 
 const icons = {
   add: "+", close: "×", refresh: "↻", more: "⋯", terminal: "›_", codex: "",
-  editor: "✎", skills: "◇", plugins: "", recent: "◷", folder: "",
+  editor: "✎", skills: "◇", plugins: "", recent: "◷", folder: "", update: "↑",
 };
 
 export function decorateButton(button, icon, label, shortcut = "") {
@@ -79,7 +79,7 @@ export function closeActionMenu() {
   active?.hidePopover();
 }
 
-export function createActionMenu(label, { icon, name } = {}) {
+export function createActionMenu(label, { icon, name, dismissOnOutsidePointerDown = false } = {}) {
   const container = document.createElement("div");
   container.className = "action-control";
   const trigger = document.createElement("button");
@@ -91,10 +91,11 @@ export function createActionMenu(label, { icon, name } = {}) {
 
   const popover = document.createElement("div");
   popover.className = "action-popover";
-  popover.setAttribute("popover", "auto");
+  popover.setAttribute("popover", dismissOnOutsidePointerDown ? "manual" : "auto");
   popover.setAttribute("role", "group");
   bindText(popover, name || label, "aria-label");
   container.append(trigger, popover);
+  const escapeTarget = dismissOnOutsidePointerDown ? document : popover;
 
   function position() {
     const anchor = trigger.getBoundingClientRect();
@@ -108,6 +109,27 @@ export function createActionMenu(label, { icon, name } = {}) {
     popover.style.top = `${y}px`;
   }
 
+  function dismissOutside(event) {
+    if (!container.contains(event.target)) popover.hidePopover();
+  }
+
+  function dismissWithEscape(event) {
+    if (event.key !== "Escape" || event.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const restoreFocus = popover.contains(event.target);
+    popover.hidePopover();
+    if (restoreFocus) trigger.focus();
+  }
+
+  function open() {
+    if (trigger.disabled || popover.matches(":popover-open")) return;
+    closeActionMenu();
+    popover.showPopover({ source: trigger });
+    position();
+    popover.querySelector("button:not(:disabled)")?.focus();
+  }
+
   popover.addEventListener("beforetoggle", (event) => {
     const open = event.newState === "open";
     trigger.setAttribute("aria-expanded", String(open));
@@ -115,9 +137,14 @@ export function createActionMenu(label, { icon, name } = {}) {
       active = popover;
       window.addEventListener("resize", position);
       document.addEventListener("scroll", position, true);
+      escapeTarget.addEventListener("keydown", dismissWithEscape, dismissOnOutsidePointerDown);
+      // The context menu can open before the button-up event of the same click.
+      if (dismissOnOutsidePointerDown) document.addEventListener("pointerdown", dismissOutside, true);
     } else {
       window.removeEventListener("resize", position);
       document.removeEventListener("scroll", position, true);
+      escapeTarget.removeEventListener("keydown", dismissWithEscape, dismissOnOutsidePointerDown);
+      document.removeEventListener("pointerdown", dismissOutside, true);
       if (active === popover) active = undefined;
     }
   });
@@ -128,24 +155,14 @@ export function createActionMenu(label, { icon, name } = {}) {
       trigger.focus();
       return;
     }
-    closeActionMenu();
-    popover.showPopover({ source: trigger });
-    position();
-    popover.querySelector("button:not(:disabled)")?.focus();
-  });
-  popover.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || event.isComposing) return;
-    event.preventDefault();
-    event.stopPropagation();
-    popover.hidePopover();
-    trigger.focus();
+    open();
   });
   popover.addEventListener("click", (event) => {
     if (!event.target.closest("button:not(:disabled)")) return;
     popover.hidePopover();
     trigger.focus();
   }, true);
-  return { container, trigger, popover };
+  return { container, trigger, popover, open };
 }
 
 export function addActionGroup(popover, title, ...entries) {

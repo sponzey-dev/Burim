@@ -1,6 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import { bindMessage, renderMessage } from "./i18n.js";
 
+export function fileIcon(name) {
+  const dot = name.lastIndexOf(".");
+  const extension = dot === -1 ? "" : name.slice(dot + 1).toLowerCase();
+  if (/^(c|cpp|css|go|html|java|js|jsx|py|rb|rs|sh|swift|ts|tsx)$/.test(extension)) return "file-code";
+  if (/^(md|mdx|rst|txt)$/.test(extension)) return "file-text";
+  if (/^(csv|env|gitignore|ini|json|lock|toml|xml|yaml|yml)$/.test(extension)) return "file-data";
+  if (/^(gif|ico|jpe?g|png|svg|webp)$/.test(extension)) return "file-image";
+  return "file";
+}
+
 export function createExplorer(root, id, open) {
   let selected;
   const rows = new Map();
@@ -18,8 +28,15 @@ export function createExplorer(root, id, open) {
       const fragment = document.createDocumentFragment();
       for (const entry of entries.sort((a, b) => Number(b.directory) - Number(a.directory))) {
         const button = document.createElement("button");
-        button.style.paddingInlineStart = (7 + 13 * depth) + "px";
-        button.textContent = entry.path.split("/").at(-1);
+        button.className = "tree-row";
+        const name = entry.path.split("/").at(-1);
+        const icon = document.createElement("span");
+        icon.className = `tree-icon ${entry.directory ? "tree-folder" : fileIcon(name)}`;
+        icon.setAttribute("aria-hidden", "true");
+        const label = document.createElement("span");
+        label.className = "tree-label";
+        label.textContent = name;
+        button.append(icon, label);
         button.title = entry.path;
         button.dataset.path = entry.path;
         rows.set(entry.path, button);
@@ -30,6 +47,8 @@ export function createExplorer(root, id, open) {
           continue;
         }
         const group = document.createElement("div");
+        group.className = "tree-group";
+        group.style.setProperty("--tree-depth", depth + 1);
         group.hidden = true;
         fragment.append(group);
         button.setAttribute("aria-expanded", "false");
@@ -51,6 +70,7 @@ export function createExplorer(root, id, open) {
       const reason = document.createElement("p");
       reason.textContent = renderMessage(error);
       const retry = document.createElement("button");
+      retry.className = "tree-retry";
       bindMessage(retry, "ui.retry_tree", { path: path || "/" });
       retry.onclick = () => {
         retry.disabled = true;

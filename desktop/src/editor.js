@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { saveWithConflict } from "./file-dialogs.js";
 import { bindMessage, translateTree } from "./i18n.js";
 
-export function createEditor(workspace, opened, report, changed) {
+export function createEditor(workspace, opened, report, changed, draft) {
   const panel = document.createElement("section");
   panel.className = "editor-panel";
   panel.innerHTML = `
@@ -20,10 +20,11 @@ export function createEditor(workspace, opened, report, changed) {
   const ref = { id: workspace.id, documentId: opened.id };
   const base = path.split("/").at(-1);
   panel.querySelector(".editor-path").textContent = path;
-  input.value = opened.text;
-  input.setSelectionRange(0, 0);
+  input.value = draft?.text ?? opened.text;
+  input.setSelectionRange(draft?.selectionStart ?? 0, draft?.selectionEnd ?? 0);
   let busy = false;
-  const dirty = () => opened.text !== input.value;
+  let retained = Boolean(draft);
+  const dirty = () => retained || opened.text !== input.value;
   const fullPath = () => workspace.path.replace(/\/$/, "") + "/" + path;
   function render() {
     input.readOnly = busy;
@@ -44,6 +45,8 @@ export function createEditor(workspace, opened, report, changed) {
         change => invoke("editor_save", { ...ref, ...change }));
       if (!result) return false;
       opened.text = result.text;
+      opened.base = result.base;
+      retained = false;
       if (input.value !== result.text) input.value = result.text;
       return true;
     } catch (error) {
@@ -62,6 +65,10 @@ export function createEditor(workspace, opened, report, changed) {
   return {
     kind: "editor", panel, path, fullPath, dirty, focus, save, busy: () => busy,
     close: () => invoke("editor_close", ref),
+    draft: () => ({
+      target: opened.target, base: opened.base, text: input.value,
+      selectionStart: input.selectionStart, selectionEnd: input.selectionEnd,
+    }),
     name: () => workspace.items.some(i => i.path !== path && i.path?.split("/").at(-1) === base)
       ? path : base,
   };
