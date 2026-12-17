@@ -1,6 +1,6 @@
 const hangul = /^[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]$/u;
 
-export function bindTerminalIme(terminal, preview) {
+export function bindTerminalIme(terminal, preview, selectAll = () => {}) {
   const { element, textarea } = terminal;
   const document = element.ownerDocument;
   const mac = document?.defaultView?.navigator?.platform.startsWith("Mac");
@@ -48,6 +48,15 @@ export function bindTerminalIme(terminal, preview) {
     return !composing && !event.ctrlKey && !event.metaKey && !event.altKey && hangul.test(event.key);
   }
 
+  function onSelectAll(event) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.repeat) return;
+    const flushedComposition = Boolean(draft || (composing && compositionText));
+    preserveComposition();
+    selectAll(flushedComposition);
+  }
+
   function onKeydown(event) {
     if (mac && composing && event.key === "Meta") {
       // Keep xterm from sending marked text when Command is pressed on its own.
@@ -55,6 +64,10 @@ export function bindTerminalIme(terminal, preview) {
       return;
     }
     if (mac && event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+      if (event.code === "KeyA" || (!event.code && event.key?.toLowerCase() === "a")) {
+        onSelectAll(event);
+        return;
+      }
       const arrow = event.code || event.key;
       if (arrow === "ArrowLeft" || arrow === "ArrowRight") {
         event.preventDefault();
@@ -85,6 +98,7 @@ export function bindTerminalIme(terminal, preview) {
   const handlers = {
     input: onInput,
     keydown: onKeydown,
+    "burim-select-all": onSelectAll,
     keypress(event) { if (isHangulKey(event)) event.stopPropagation(); },
     compositionstart() { commit(); composing = true; compositionText = ""; },
     compositionupdate(event) { compositionText = event.data ?? ""; },
@@ -128,7 +142,7 @@ export function bindTerminalIme(terminal, preview) {
   };
 }
 
-export function attachTerminalIme(terminal) {
+export function attachTerminalIme(terminal, selectAll) {
   const screen = terminal.element.querySelector(".xterm-screen");
   const draft = document.createElement("span");
   draft.className = "terminal-ime-draft";
@@ -151,7 +165,7 @@ export function attachTerminalIme(terminal) {
     draft.textContent = text;
     draft.hidden = !text;
     place();
-  });
+  }, selectAll);
   return () => {
     unbind();
     subscription.dispose();

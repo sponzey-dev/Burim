@@ -280,6 +280,7 @@ dialog {
   padding: 21px; max-width: calc(100vw - 24px); max-height: calc(100dvh - 24px); overflow: auto;
 }
 #confirm-paths { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 24dvh; overflow: auto; }
+#codex-retry-path { overflow-wrap: anywhere; }
 dialog p { margin-top: 8px; }
 dialog::backdrop { background: #0009; }
 #skill-github-dialog { width: min(480px, 80vw); overflow-wrap: anywhere; }

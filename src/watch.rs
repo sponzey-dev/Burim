@@ -209,7 +209,7 @@ fn versioned_claude_name(name: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-fn process_argv(pid: i32) -> Option<Vec<Vec<u8>>> {
+pub(crate) fn process_argv(pid: i32) -> Option<Vec<Vec<u8>>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut length = 0;
     // Ask the kernel for its buffer size before passing a writable allocation.
@@ -259,7 +259,7 @@ fn process_argv(pid: i32) -> Option<Vec<Vec<u8>>> {
     )
 }
 
-fn working_directory(pid: i32) -> Option<PathBuf> {
+pub(crate) fn working_directory(pid: i32) -> Option<PathBuf> {
     let mut info = MaybeUninit::<libc::proc_vnodepathinfo>::uninit();
     let len = size_of::<libc::proc_vnodepathinfo>();
     // proc_pidinfo initializes the structure when it returns its full size.

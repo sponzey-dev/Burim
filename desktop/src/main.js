@@ -161,6 +161,7 @@ async function refreshExternalActivity() {
           }
           if (item.agent?.terminalId !== terminalId || item.agent?.pid !== agent?.pid ||
               item.agent?.started !== agent?.started || item.agent?.name !== agent?.name) {
+            if (item.agent?.name === "Codex" && agent?.name !== "Codex") item.codexStatus.reset();
             item.agentStatus = undefined;
             item.agent = agent && { ...agent, terminalId };
           }
@@ -289,7 +290,10 @@ function activate(workspace, item, focus = true) {
   if (updateItem) setTabSelected(updateItem, false);
   panels.hidden = !item;
   element("no-tabs").hidden = Boolean(item);
-  if (!item) return element("first-terminal").focus();
+  if (!item) {
+    if (focus) element("first-terminal").focus();
+    return;
+  }
   item.row.scrollIntoView({ block: "nearest", inline: "nearest" });
   workspace.explorer?.mark(item.path);
   item.resize?.();
@@ -336,16 +340,49 @@ function addItem(workspace, item, show = true) {
   return item;
 }
 
-function newTerminal(workspace, savedNumber) {
+function newTerminal(workspace, savedNumber, codex, projectAgent) {
   if (!workspace || closing) return;
   const number = savedNumber ?? workspace.sequence + 1;
   workspace.sequence = Math.max(workspace.sequence, number);
-  const item = createTerminal(workspace, number, canInput, report, renderAgents);
+  const item = createTerminal(workspace, number, canInput, report, renderAgents, () => {
+    if (workspaces.get(workspace.id) !== workspace) return;
+    const focused = item.panel.contains(document.activeElement) || item.row.contains(document.activeElement);
+    if (removeItem(workspace, item, focused)) {
+      void item.close()?.catch(report);
+    }
+  });
   item.terminal.onWriteParsed(() => {
     if (isCurrentAgent(item) && updateAgentState(workspace, item)) renderAgents();
   });
   addItem(workspace, item, savedNumber == null);
-  return item.mount().then(() => item);
+  return item.mount(codex, () => isCurrentAgent(item) && item.agentObserved &&
+    item.agent.name === "Codex" && !item.agentStatus?.blocked, projectAgent).then(started => {
+    if (started === false) removeItem(workspace, item, true);
+    return workspace.items.includes(item) ? item : undefined;
+  });
+}
+
+async function openProjectAgent(workspace, kind, resume) {
+  closeActionMenu();
+  if (!canOpenFolder() || workspace.startingAgents.has(kind)) return;
+  workspace.startingAgents.add(kind);
+  report();
+  try {
+    const conversation = resume ? await invoke("project_conversation", { id: workspace.id, agent: kind }) : null;
+    if (!canOpenFolder() || workspaces.get(workspace.id) !== workspace) return;
+    if (conversation?.terminal != null) {
+      const item = workspace.items.find(item => item.terminalId?.() === conversation.terminal);
+      if (!item) throw { key: "agent_menu.conversation_changed" };
+      select(workspace, item);
+    } else {
+      select(workspace);
+      await newTerminal(workspace, null, null, { kind, resume: conversation?.id ?? null });
+    }
+  } catch (error) {
+    report(error);
+  } finally {
+    workspace.startingAgents.delete(kind);
+  }
 }
 
 async function openFile(workspace, path, savedTab) {
@@ -725,6 +762,15 @@ function createWorkspace(folder) {
   const skills = document.createElement("button");
   bindMessage(skills, "ui.project_skills");
   addActionGroup(menu.popover, name, terminal, skills, close);
+  for (const [kind, label] of [["codex", "Codex"], ["claude", "Claude Code"]]) {
+    const resume = document.createElement("button");
+    const fresh = document.createElement("button");
+    bindMessage(resume, "agent_menu.resume", { agent: label });
+    bindMessage(fresh, "agent_menu.new", { agent: label });
+    resume.onclick = () => void openProjectAgent(workspace, kind, true);
+    fresh.onclick = () => void openProjectAgent(workspace, kind, false);
+    addActionGroup(menu.popover, "", resume, fresh);
+  }
   item.append(button, menu.container);
   list.append(item);
 
@@ -738,7 +784,7 @@ function createWorkspace(folder) {
   element("agent-lists").append(agents);
   const workspace = {
     ...folder, name, menu, button, sidebarPath, badge, panel, tree, agents,
-    items: [], sequence: 0, opening: new Set(), lastOpen: 0,
+    items: [], sequence: 0, opening: new Set(), lastOpen: 0, startingAgents: new Set(),
   };
   workspace.explorer = createExplorer(tree, folder.id, path => openFile(workspace, path));
   setupAgents(workspace, externalBadge);
@@ -844,9 +890,10 @@ async function restoreLastWorkspace() {
       workspaces.set(folder.id, workspace);
       return workspace;
     }, (workspace, tab) => tab.kind === "terminal"
-      ? newTerminal(workspace, tab.number)
+      ? newTerminal(workspace, tab.number, tab.codex)
       : openFile(workspace, tab.path, tab),
-    activate, (path, error, drafts) => {
+    (workspace, item) => activate(workspace, workspace.items.includes(item) ? item : workspace.active),
+    (path, error, drafts) => {
       restorationFailures.push({ path, error });
       recoveredDrafts.push(...drafts);
     });
@@ -1015,6 +1062,23 @@ function confirmClose(quit, workspaces, single = false) {
   });
 }
 
+function removeItem(workspace, item, focus) {
+  const index = workspace.items.indexOf(item);
+  if (index === -1) return false;
+  workspace.items.splice(index, 1);
+  item.dispose?.();
+  item.row.remove();
+  item.panel.remove();
+  for (const entry of workspace.items) updateTab(entry);
+  if (item === workspace.active) {
+    const next = workspace.items[index] ?? workspace.items[index - 1];
+    if (workspace === selected && updateTabActive()) workspace.active = next;
+    else activate(workspace, next, focus);
+  }
+  renderAgents();
+  return true;
+}
+
 async function closeItem(workspace, item) {
   if (!canOpenFolder() || item.busy?.()) return;
   closing = true;
@@ -1029,19 +1093,9 @@ async function closeItem(workspace, item) {
         return;
       }
     }
+    if (!workspace.items.includes(item)) return;
     await item.close?.();
-    const i = workspace.items.indexOf(item);
-    workspace.items.splice(i, 1);
-    item.dispose?.();
-    item.row.remove();
-    item.panel.remove();
-    for (const entry of workspace.items) updateTab(entry);
-    if (item === workspace.active) {
-      const next = workspace.items[i] ?? workspace.items[i - 1];
-      if (workspace === selected && updateTabActive()) workspace.active = next;
-      else activate(workspace, next);
-    }
-    renderAgents();
+    removeItem(workspace, item, true);
   } catch (error) {
     report(error);
   } finally {
@@ -1096,6 +1150,7 @@ async function closeWorkspace(quit = false, workspace = selected) {
       }
     }
     if (quit) {
+      await Promise.all(candidates.flatMap(({ items }) => items.map(item => item.flushResumeReports?.())));
       const session = restoreReadFailed && !workspaces.size ? null
         : captureWorkspaces(workspaces.values(), selected, kept, recoveredDrafts);
       await invoke("quit", { session });

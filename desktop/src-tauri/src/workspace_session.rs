@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::i18n::Message;
-use crate::{Text, message, skills::Repository};
+use crate::{ShellExit, Text, Workspaces, codex_resume::Resume, message, skills::Repository};
 
 const VERSION: u32 = 1;
 
@@ -27,8 +27,88 @@ struct Workspace {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum Tab {
-    Terminal { number: u32 },
-    Editor { path: PathBuf, draft: Option<Draft> },
+    Terminal {
+        number: u32,
+        #[serde(default, skip_serializing)]
+        terminal: Option<u32>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "read_resume"
+        )]
+        codex: Option<Resume>,
+    },
+    Editor {
+        path: PathBuf,
+        draft: Option<Draft>,
+    },
+}
+
+fn read_resume<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Resume>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(input)?).ok())
+}
+
+impl Workspace {
+    fn remove_exited_shells(&mut self, exited: impl Fn(u32) -> bool) {
+        let mut index = 0;
+        let mut removed_before_active = 0;
+        let count = self.tabs.len();
+        self.tabs.retain(|tab| {
+            let closed = matches!(tab, Tab::Terminal { terminal: Some(id), .. } if exited(*id));
+            if closed && self.active.is_some_and(|active| index < active) {
+                removed_before_active += 1;
+            }
+            index += 1;
+            !closed
+        });
+        if self.tabs.len() != count {
+            self.active = self
+                .active
+                .zip(self.tabs.len().checked_sub(1))
+                .map(|(active, last)| active.saturating_sub(removed_before_active).min(last));
+        }
+    }
+}
+
+impl Session {
+    pub(super) fn capture_codex(&mut self, workspaces: &Workspaces) {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pending = Vec::new();
+        for workspace in &mut self.workspaces {
+            let live = workspaces
+                .folders
+                .values()
+                .find(|folder| folder.path == workspace.path);
+            workspace.remove_exited_shells(|id| {
+                live.and_then(|folder| folder.shells.get(&id))
+                    .is_some_and(|shell| matches!(shell.exit, ShellExit::Exited))
+            });
+            for tab in &mut workspace.tabs {
+                let Tab::Terminal {
+                    terminal, codex, ..
+                } = tab
+                else {
+                    continue;
+                };
+                let shell = terminal.take().and_then(|id| live?.shells.get(&id));
+                *codex = shell
+                    .and_then(|shell| shell.resume.current(shell.pty.as_ref(), &workspace.path));
+                if let Some(id) = codex.as_ref().and_then(|resume| resume.id.as_ref()) {
+                    if !seen.insert(id.clone()) {
+                        *codex = None;
+                    }
+                } else if let Some(saved) = shell.and_then(|shell| shell.pending_codex.as_ref()) {
+                    pending.push((codex, saved));
+                }
+            }
+        }
+        // A conversation already open in another tab takes precedence over a pending link.
+        for (tab, resume) in pending {
+            if resume.id.as_ref().is_some_and(|id| seen.insert(id.clone())) {
+                *tab = Some(resume.clone());
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -100,6 +180,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn omits_shells_that_exit_during_quit_and_keeps_the_active_draft() {
+        let mut workspace: Workspace = serde_json::from_value(serde_json::json!({
+            "path": "/api", "active": 1, "tabs": [
+                {"kind": "terminal", "number": 1, "terminal": 10},
+                {"kind": "editor", "path": "notes.txt", "draft": {
+                    "base": "base", "target": "/api/notes.txt", "text": "draft",
+                    "selectionStart": 0, "selectionEnd": 5
+                }},
+                {"kind": "terminal", "number": 2, "terminal": 11}
+            ]
+        }))
+        .unwrap();
+        workspace.remove_exited_shells(|id| id == 10);
+        assert_eq!(workspace.active, Some(0));
+        assert!(matches!(
+            &workspace.tabs[0], Tab::Editor { draft: Some(draft), .. } if draft.text == "draft"
+        ));
+        assert!(matches!(
+            workspace.tabs[1],
+            Tab::Terminal {
+                terminal: Some(11),
+                ..
+            }
+        ));
+
+        workspace.active = Some(1);
+        workspace.remove_exited_shells(|id| id == 11);
+        assert_eq!(workspace.active, Some(0));
+        assert_eq!(workspace.tabs.len(), 1);
+    }
+
+    #[test]
     fn round_trips_workspace_order_and_distinguishes_missing_and_invalid_records() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("session.json");
@@ -109,6 +221,14 @@ mod tests {
             {"path": "/b/api", "active": null, "tabs": []}
         ]});
         write(&file, &serde_json::from_value(value.clone()).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(read(&file).unwrap().unwrap()).unwrap(),
+            value
+        );
+        let mut invalid_codex = value.clone();
+        invalid_codex["workspaces"][0]["tabs"][0]["codex"] = serde_json::json!("invalid");
+        invalid_codex["workspaces"][0]["tabs"][0]["terminal"] = 100.into();
+        fs::write(&file, invalid_codex.to_string()).unwrap();
         assert_eq!(
             serde_json::to_value(read(&file).unwrap().unwrap()).unwrap(),
             value

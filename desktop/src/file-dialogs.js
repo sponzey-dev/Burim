@@ -6,6 +6,12 @@ function choose(dialog) {
   });
 }
 
+export async function confirmCodexRetry(executable) {
+  const dialog = document.getElementById("codex-retry-dialog");
+  dialog.querySelector("#codex-retry-path").textContent = executable;
+  return await choose(dialog) === "confirm";
+}
+
 export function confirmDocument(path, { keep = false, save = true } = {}) {
   const dialog = document.getElementById("unsaved");
   dialog.querySelector("p").textContent = path;

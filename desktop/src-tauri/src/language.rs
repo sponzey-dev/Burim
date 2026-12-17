@@ -12,6 +12,7 @@ const MODES: [(&str, Mode); 3] = [
     ("language-ko", Mode::Ko),
     ("language-en", Mode::En),
 ];
+pub(super) const SELECT_ALL_ID: &str = "select-all-input";
 
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct Selection {
@@ -32,6 +33,7 @@ struct LanguageMenu {
     check_for_updates: MenuItem<Wry>,
     notifications: MenuItem<Wry>,
     quit: MenuItem<Wry>,
+    select_all: MenuItem<Wry>,
     app_name: String,
 }
 
@@ -97,6 +99,7 @@ impl LanguageMenu {
             option.set_checked(state.mode == mode)?;
         }
         self.quit.set_text(state.locale.text("app.quit"))?;
+        self.select_all.set_text(state.locale.text("ui.select_all"))?;
         self.notifications.set_text(state.locale.text("notifications.settings"))?;
         self.check_for_updates.set_text(state.locale.text("update.menu"))?;
         self.about.set_text(
@@ -114,6 +117,17 @@ pub(super) fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let menu = Menu::default(app)?;
     let items = menu.items()?;
     let application = items[0].as_submenu_unchecked();
+    // The default macOS Edit command sends selectAll: to WebKit's whole page.
+    let edit = items[2].as_submenu_unchecked();
+    let select_all = MenuItem::with_id(
+        app,
+        SELECT_ALL_ID,
+        state.locale.text("ui.select_all"),
+        true,
+        Some("Cmd+A"),
+    )?;
+    edit.remove_at(edit.items()?.len() - 1)?;
+    edit.append(&select_all)?;
     let app_name = app.package_info().name.clone();
     let about = MenuItem::with_id(
         app,
@@ -174,6 +188,7 @@ pub(super) fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         check_for_updates,
         notifications,
         quit,
+        select_all,
         app_name,
     });
     Ok(menu)

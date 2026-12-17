@@ -4,7 +4,7 @@ use tauri::WebviewWindow;
 #[derive(Deserialize, Serialize)]
 pub(super) struct NotificationSnapshot {
     live: Vec<String>,
-    new_events: Vec<NotificationContent>,
+    events: Vec<NotificationContent>,
     waiting: usize,
     revision: u64,
 }
@@ -12,8 +12,16 @@ pub(super) struct NotificationSnapshot {
 #[derive(Deserialize, Serialize)]
 struct NotificationContent {
     id: String,
+    kind: NotificationKind,
     title: String,
     body: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum NotificationKind {
+    Blocked,
+    Done,
 }
 
 #[tauri::command]

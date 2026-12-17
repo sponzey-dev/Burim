@@ -4,7 +4,11 @@
 typedef void (*BurimNotificationEvent)(int kind, const char *value);
 static BurimNotificationEvent sendEvent;
 static UNUserNotificationCenter *center;
-static NSSet<NSString *> *liveIDs;
+static NSSet<NSString *> *offeredIDs;
+static NSMutableSet<NSString *> *handledIDs;
+static NSMutableDictionary<NSString *, NSDictionary *> *pendingEvents;
+static __weak NSWindow *mainWindow;
+static NSInteger waitingCount;
 static NSUInteger revision;
 static BOOL askingPermission;
 
@@ -38,6 +42,9 @@ void burim_notifications_init(BurimNotificationEvent event) {
     center = UNUserNotificationCenter.currentNotificationCenter;
     delegate = [BurimNotificationDelegate new];
     center.delegate = delegate;
+    offeredIDs = [NSSet set];
+    handledIDs = [NSMutableSet set];
+    pendingEvents = [NSMutableDictionary dictionary];
 }
 
 static BOOL authorized(UNNotificationSettings *settings) {
@@ -52,11 +59,40 @@ static BOOL inBackground(NSWindow *window) {
 static void reportSettings(UNNotificationSettings *settings) {
     if (settings.authorizationStatus == UNAuthorizationStatusNotDetermined) {
         sendEvent(1, "notifications.permission_prompt");
-    } else if (authorized(settings) && (settings.alertSetting == UNNotificationSettingEnabled ||
-                                        settings.notificationCenterSetting == UNNotificationSettingEnabled)) {
+    } else if (authorized(settings) && settings.alertSetting == UNNotificationSettingEnabled &&
+               settings.alertStyle != UNAlertStyleNone) {
         sendEvent(1, "notifications.permission_allowed");
+    } else if (authorized(settings) && settings.notificationCenterSetting == UNNotificationSettingEnabled) {
+        sendEvent(1, "notifications.permission_center_only");
     } else {
         sendEvent(1, "notifications.permission_denied");
+    }
+}
+
+static void applySettings(UNNotificationSettings *settings) {
+    BOOL hasPermission = authorized(settings);
+    NSApp.dockTile.badgeLabel = waitingCount > 0 && hasPermission &&
+        settings.badgeSetting == UNNotificationSettingEnabled
+        ? [NSString stringWithFormat:@"%ld", (long)waitingCount] : nil;
+    if (!hasPermission) return;
+
+    NSDictionary *events = [pendingEvents copy];
+    [pendingEvents removeAllObjects];
+    for (NSString *identifier in events) {
+        NSDictionary *event = events[identifier];
+        if ([event[@"kind"] isEqualToString:@"done"] && !inBackground(mainWindow)) continue;
+        UNMutableNotificationContent *content = [UNMutableNotificationContent new];
+        content.title = event[@"title"];
+        content.body = event[@"body"];
+        [center addNotificationRequest:[UNNotificationRequest requestWithIdentifier:identifier
+            content:content trigger:nil] withCompletionHandler:^(NSError *error) {
+            if (error) NSLog(@"Burim could not post a notification (code %ld)", (long)error.code);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (![offeredIDs containsObject:identifier]) {
+                    [center removeDeliveredNotificationsWithIdentifiers:@[identifier]];
+                }
+            });
+        }];
     }
 }
 
@@ -69,6 +105,7 @@ void burim_notifications_permission(BOOL request) {
         [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 reportSettings(settings);
+                applySettings(settings);
                 if (!request || askingPermission || !NSApp.active ||
                     settings.authorizationStatus != UNAuthorizationStatusNotDetermined) return;
                 askingPermission = YES;
@@ -92,43 +129,35 @@ void burim_notifications_publish(void *nativeWindow, const char *snapshot) {
         NSDictionary *state = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:NULL];
         if (!state || [state[@"revision"] unsignedIntegerValue] <= revision) return;
         revision = [state[@"revision"] unsignedIntegerValue];
-        NSSet *next = [NSSet setWithArray:state[@"live"]];
-        NSMutableSet *removed = [liveIDs mutableCopy];
-        [removed minusSet:next];
-        liveIDs = next;
+        mainWindow = window;
+        waitingCount = [state[@"waiting"] integerValue];
         if (!center) return;
+        NSSet *live = [NSSet setWithArray:state[@"live"]];
+        [handledIDs intersectSet:live];
+        NSMutableSet *next = [NSMutableSet set];
+        BOOL background = inBackground(window);
+        for (NSDictionary *event in state[@"events"]) {
+            NSString *identifier = event[@"id"];
+            if (![live containsObject:identifier]) continue;
+            [next addObject:identifier];
+            if ([handledIDs containsObject:identifier]) continue;
+            [handledIDs addObject:identifier];
+            if ([event[@"kind"] isEqualToString:@"blocked"] || background) {
+                pendingEvents[identifier] = event;
+            }
+        }
+        NSMutableSet *removed = [offeredIDs mutableCopy];
+        [removed minusSet:next];
+        offeredIDs = next;
         if (removed.count) {
+            [pendingEvents removeObjectsForKeys:removed.allObjects];
             [center removePendingNotificationRequestsWithIdentifiers:removed.allObjects];
             [center removeDeliveredNotificationsWithIdentifiers:removed.allObjects];
         }
-        NSUInteger currentRevision = revision;
-        NSInteger count = [state[@"waiting"] integerValue];
-        if (count == 0) NSApp.dockTile.badgeLabel = nil;
-        BOOL wasInBackground = inBackground(window);
+        if (waitingCount == 0) NSApp.dockTile.badgeLabel = nil;
         [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (currentRevision == revision) {
-                    NSApp.dockTile.badgeLabel = count > 0 && authorized(settings) &&
-                        settings.badgeSetting == UNNotificationSettingEnabled
-                        ? [NSString stringWithFormat:@"%ld", (long)count] : nil;
-                }
-                if (!wasInBackground || !inBackground(window) || !authorized(settings)) return;
-                for (NSDictionary *event in state[@"new_events"]) {
-                    NSString *identifier = event[@"id"];
-                    if (![liveIDs containsObject:identifier]) continue;
-                    UNMutableNotificationContent *content = [UNMutableNotificationContent new];
-                    content.title = event[@"title"];
-                    content.body = event[@"body"];
-                    [center addNotificationRequest:[UNNotificationRequest requestWithIdentifier:identifier
-                        content:content trigger:nil] withCompletionHandler:^(NSError *error) {
-                        if (error) NSLog(@"Burim could not post a notification (code %ld)", (long)error.code);
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            if (![liveIDs containsObject:identifier]) {
-                                [center removeDeliveredNotificationsWithIdentifiers:@[identifier]];
-                            }
-                        });
-                    }];
-                }
+                applySettings(settings);
             });
         }];
     });

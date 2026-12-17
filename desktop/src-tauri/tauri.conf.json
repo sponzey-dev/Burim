@@ -1,6 +1,6 @@
 {
   "productName": "Sponzey Burim",
-  "version": "0.0.6",
+  "version": "0.1.0",
   "identifier": "com.sponzey.burim",
   "build": {
     "beforeBuildCommand": "npm run build",
@@ -15,7 +15,7 @@
         "height": 690,
         "minWidth": 620,
         "minHeight": 420,
-        "titleBarStyle": "Transparent",
+        "titleBarStyle": "Visible",
         "backgroundColor": "#19252d"
       }
     ],

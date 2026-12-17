@@ -9,6 +9,7 @@ function fixture() {
   });
   const handlers = new Map();
   const sent = [];
+  const selections = [];
   let draft = "";
   const dispose = bindTerminalIme({
     textarea: area,
@@ -18,14 +19,28 @@ function fixture() {
       removeEventListener(type) { handlers.delete(type); },
     },
     input: (text) => sent.push(text),
-  }, (text) => { draft = text; });
+  }, (text) => { draft = text; }, flushed => selections.push(flushed));
   function emit(type, values = {}) {
     let stopped = false;
     handlers.get(type)?.({ target: area, preventDefault() {}, ...values, stopPropagation() { stopped = true; } });
     return stopped;
   }
-  return { emit, sent, draft: () => draft, dispose };
+  return { emit, sent, selections, draft: () => draft, dispose };
 }
+
+test("Command+A and the native Edit menu target the prompt and preserve marked input", () => {
+  const { emit, sent, selections } = fixture();
+  let prevented = 0;
+  const command = { metaKey: true, code: "KeyA", key: "ㅁ", preventDefault: () => { prevented++; } };
+  emit("input", { inputType: "insertText", data: "한" });
+  assert.ok(emit("keydown", command));
+  assert.ok(emit("keydown", { ...command, repeat: true }));
+  assert.equal(emit("keydown", { ...command, shiftKey: true }), false);
+  assert.ok(emit("burim-select-all"));
+  assert.equal(prevented, 2);
+  assert.deepEqual(selections, [true, false]);
+  assert.deepEqual(sent, ["한"]);
+});
 
 test("Command arrows commit a Korean replacement draft before moving to the line boundary", () => {
   const { emit, sent, draft } = fixture();

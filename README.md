@@ -6,7 +6,7 @@ Sponzey Burim is a macOS workspace for developers who use AI coding agents acros
 
 ## Install on macOS
 
-**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.0.6_macos_arm64.dmg` and `SHA256SUMS` from the [v0.0.6 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.6).
+**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.1.0_macos_arm64.dmg` and `SHA256SUMS` from the [v0.1.0 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.0).
 
 This release uses an ad hoc signature and has no Apple notarization or verified Developer ID. macOS may block the first launch. Managed Macs can prohibit an exception.
 
@@ -22,11 +22,28 @@ This release uses an ad hoc signature and has no Apple notarization or verified 
 3. Install and sign in to Codex CLI or Claude Code separately. Run `codex` or `claude` in a workspace terminal and answer questions and approvals there. **Agents** groups sessions by project across open workspaces. Select an entry to jump to its terminal. Continue external CLI sessions in their original terminals.
 4. Right-click a project or choose **⋯ → Project skills…**. The separate window stays with that project. Use × to close a single item or **⋯ → Close workspace** to close the project.
 
+Exiting a terminal’s main shell closes its tab. Exiting an agent or a nested shell returns you to the main shell in the same tab.
+
+A project’s **⋯** menu can continue its last recorded Codex or Claude Code conversation from the project root. If it’s already running in Burim, the menu selects that terminal. Choose **New Codex conversation** or **New Claude Code conversation** to start in a separate tab.
+
+If the Codex installation for a saved conversation changes, Burim opens a shell in the same tab and keeps the conversation linked. Choose **Resume conversation** to review the updated executable path. Continuing closes that tab’s shell and opens the saved conversation.
+
+Run `codex` or `claude` without arguments in Burim’s built-in zsh to continue the last conversation Burim recorded for that directory. If the same agent is already running in the project, the new launch starts a separate conversation. Use `command codex` or `command claude` to explicitly start fresh.
+
 **Skills.** Use **Global Skills** or **Project skills…** to open the relevant scope. Create or import skills in the **Main Repository**, install them for Codex or Claude Code by copy or symbolic link, and review diagnostics and backups.
 
 **Profiles and plugins.** Personal and Work keep separate repositories, recent folders, and plugin settings. Use **Plugins** to register a trusted local package such as the [project tags example](plugins/project-tags/README.md).
 
 ## Release history
+
+### [v0.1.0](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.0)
+
+- Use the project’s **⋯** menu to resume its last Codex or Claude Code conversation or start a new one in a separate terminal. If the saved conversation is already open in Burim, the menu switches to its tab.
+- Running `codex` or `claude` without arguments in Burim’s built-in zsh can continue the last conversation recorded for that directory. A second instance of the same agent in the project starts a new conversation.
+- After a normal quit, a Codex conversation with a verified ID reopens in its original tab. If the Codex executable changed, review its new path before resuming the saved conversation in that tab.
+- Exiting a terminal’s main shell closes its tab. Exiting an agent or a nested shell returns to the main shell in the same tab.
+- Compatible Codex versions report when they need input. Burim can display those alerts while the app is in use. Configure input and completion alerts separately under **Agent Notifications…**.
+- **⌘A** selects the input in the Codex prompt, including text composed with the macOS input method.
 
 ### [v0.0.6](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.6)
 

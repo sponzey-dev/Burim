@@ -25,6 +25,13 @@ export function createAgentNotifications(invoke, element, report) {
   let badge;
   let active = new Map();
 
+  function publish(waiting) {
+    badge = waiting;
+    const events = Array.from(active.values(), event => event.notification).filter(Boolean);
+    const snapshot = { live: Array.from(active.keys()), events, waiting, revision: ++revision };
+    void invoke("publish_agent_notifications", { snapshot }).catch(report);
+  }
+
   function permission(request = false) {
     void invoke("agent_notification_permission", { request }).catch(report);
   }
@@ -54,6 +61,12 @@ export function createAgentNotifications(invoke, element, report) {
       }
       Object.assign(settings, next);
       error.hidden = true;
+      if (!input.checked) {
+        for (const event of active.values()) {
+          if (event.kind === type) delete event.notification;
+        }
+      }
+      if (badge != null) publish(badge);
       if (input.checked) permission(true);
     };
   }
@@ -61,6 +74,7 @@ export function createAgentNotifications(invoke, element, report) {
   return {
     permission: showPermission,
     focus() {
+      if (currentPermission === "notifications.permission_prompt") triedPermission = false;
       if (dialog.open) refreshSettings();
     },
     settings() {
@@ -76,7 +90,6 @@ export function createAgentNotifications(invoke, element, report) {
       // Use the classified state, never the number of times the sidebar rendered.
       const oldByItem = new Map(Array.from(active.values(), event => [event.item, event]));
       const next = new Map();
-      const new_events = [];
       for (const { workspace, item } of agents) {
         for (const kind of agentEvents(item.agentStatus)) {
           const old = oldByItem.get(item);
@@ -85,20 +98,21 @@ export function createAgentNotifications(invoke, element, report) {
             continue;
           }
           const id = `${prefix}-${++sequence}`;
-          next.set(id, { id, kind, workspace, item, agent: item.agent });
+          const event = { id, kind, workspace, item, agent: item.agent };
           if (settings[kind]) {
             const parent = workspace.agentPath?.textContent;
             const name = parent?.startsWith("#") ? `${workspace.name} · ${parent}`
               : parent ? `${parent}/${workspace.name}` : workspace.name;
-            new_events.push({
-              id,
+            event.notification = {
+              id, kind,
               title: `${name} · ${item.agent.name} · ${item.name()}`,
               body: t(`notifications.${kind}`),
-            });
+            };
           }
+          next.set(id, event);
         }
       }
-      const changed = next.size !== active.size || new_events.length ||
+      const changed = next.size !== active.size ||
         Array.from(next.keys()).some(id => !active.has(id));
       active = next;
       if (!triedPermission && agents.length && document.hasFocus() && (settings.blocked || settings.done)) {
@@ -106,9 +120,7 @@ export function createAgentNotifications(invoke, element, report) {
         permission(true);
       }
       if (!changed && badge === waiting && !refreshBadge) return;
-      badge = waiting;
-      const snapshot = { live: Array.from(active.keys()), new_events, waiting, revision: ++revision };
-      void invoke("publish_agent_notifications", { snapshot }).catch(report);
+      publish(waiting);
     },
   };
 }

@@ -1,7 +1,18 @@
 import "./style.css";
 import { t } from "./i18n.js";
 
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+
+void listen("select-all-input", () => {
+  const input = document.activeElement;
+  if (!input || !input.dispatchEvent(new Event("burim-select-all", { bubbles: true, cancelable: true }))) return;
+  if (input instanceof HTMLInputElement || input instanceof HTMLTextAreaElement) {
+    input.select();
+  } else if (input.isContentEditable) {
+    document.getSelection()?.selectAllChildren(input);
+  }
+}).catch(console.error);
 
 const label = getCurrentWindow().label;
 const startup = label === "about" ? import("./about.js")

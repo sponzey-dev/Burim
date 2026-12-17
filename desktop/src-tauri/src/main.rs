@@ -1,6 +1,6 @@
 use crate::i18n::{Message, Text};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use skills::Repository;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -13,7 +13,9 @@ use std::sync::{
 use tauri::{AppHandle, Emitter, Manager, State, ipc::Channel};
 
 mod about;
+mod agent_launch;
 mod codex;
+mod codex_resume;
 mod editor;
 mod external_cli;
 #[path = "../../../src/i18n.rs"]
@@ -46,6 +48,7 @@ mod watch;
 #[derive(Default)]
 struct Desktop {
     workspaces: Mutex<Workspaces>,
+    agent_launch: Mutex<Option<agent_launch::Runtime>>,
     quitting: AtomicBool,
     external_stop: Mutex<Option<Sender<()>>>,
     plugin_stop: Mutex<Option<Sender<()>>>,
@@ -86,9 +89,19 @@ struct TerminalAgent {
 
 struct Shell {
     agent: Option<TerminalAgent>,
+    resume: codex_resume::Reports,
+    pending_codex: Option<codex_resume::Resume>,
     pty: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     input: SyncSender<String>,
+    exit: ShellExit,
+    launched_agent: Option<agent_launch::Agent>,
+}
+
+enum ShellExit {
+    Agent,
+    Watching(Channel<TerminalEvent>),
+    Exited,
 }
 
 #[derive(Serialize)]
@@ -110,6 +123,7 @@ struct RecentFolders {
 enum TerminalEvent {
     Output(Vec<u8>),
     Ended(Option<String>),
+    ShellExited,
 }
 
 fn message(error: impl std::fmt::Display) -> Text {
@@ -117,6 +131,22 @@ fn message(error: impl std::fmt::Display) -> Text {
 }
 
 impl Workspaces {
+    fn poll_shell_exits(&mut self) {
+        // The PTY stream can close before the shell, or outlive it through a background job.
+        for shell in self
+            .folders
+            .values_mut()
+            .flat_map(|folder| folder.shells.values_mut())
+        {
+            if let ShellExit::Watching(output) = &shell.exit
+                && matches!(shell.child.try_wait(), Ok(Some(_)))
+            {
+                let _ = output.send(TerminalEvent::ShellExited);
+                shell.exit = ShellExit::Exited;
+            }
+        }
+    }
+
     fn internal_terminals(&self) -> BTreeMap<u32, String> {
         self.folders
             .values()
@@ -180,6 +210,65 @@ impl Workspaces {
     }
 }
 
+impl Workspace {
+    fn conversation_tab(
+        &mut self,
+        agent: agent_launch::Agent,
+        conversation: &str,
+        runtime: Option<&agent_launch::Runtime>,
+        snapshot: &watch::Snapshot,
+    ) -> Result<Option<u32>, Text> {
+        let mut unidentified = false;
+        for (&id, shell) in &mut self.shells {
+            if !shell.running()? {
+                continue;
+            }
+            let live = match agent {
+                agent_launch::Agent::Codex => {
+                    let reported = shell.resume.reported(shell.pty.as_ref());
+                    let pending = shell
+                        .prompt_has_foreground()
+                        .then_some(shell.pending_codex.as_ref())
+                        .flatten();
+                    reported
+                        .or(pending)
+                        .and_then(|resume| Some((resume.cwd().to_owned(), resume.id.clone()?)))
+                }
+                agent_launch::Agent::Claude => runtime
+                    .and_then(|runtime| runtime.live_claude(id, shell.pty.as_ref()))
+                    .map(|live| (live.cwd, live.session_id)),
+            };
+            if live
+                .as_ref()
+                .is_some_and(|(cwd, id)| cwd == &self.path && id == conversation)
+            {
+                return Ok(Some(id));
+            }
+            if live.is_none() {
+                let tty = shell.pty.tty_name();
+                let tty = tty
+                    .as_ref()
+                    .and_then(|path| path.file_name())
+                    .and_then(|name| name.to_str());
+                unidentified |= shell.launched_agent == Some(agent)
+                    || snapshot.iter().any(|(key, process)| {
+                        key.agent == agent.watched()
+                            && tty == Some(process.terminal.as_str())
+                            && codex_resume::Owner::foreground(key.pid, shell.pty.as_ref())
+                                .is_some()
+                    });
+            }
+        }
+        if unidentified {
+            Err(Message::new("agent_menu.conversation_unverified")
+                .with("agent", agent.label())
+                .into())
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 #[tauri::command]
 fn external_activity(desktop: State<'_, Desktop>) -> Result<external_cli::Activity, Text> {
     let workspaces = desktop.workspaces.lock().map_err(message)?;
@@ -202,9 +291,10 @@ fn external_activity(desktop: State<'_, Desktop>) -> Result<external_cli::Activi
 fn observe_external(app: AppHandle) -> Sender<()> {
     watch::observe(move || {
         let desktop = app.state::<Desktop>();
-        let Ok(workspaces) = desktop.workspaces.lock() else {
+        let Ok(mut workspaces) = desktop.workspaces.lock() else {
             return false;
         };
+        workspaces.poll_shell_exits();
         let internal = workspaces.internal_terminals();
         drop(workspaces);
 
@@ -560,18 +650,25 @@ fn pty_size(cols: u16, rows: u16) -> Result<PtySize, Text> {
     })
 }
 
-fn spawn_shell(path: &Path, size: PtySize, output: Channel<TerminalEvent>) -> Result<Shell, Text> {
-    let executable = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
-    let mut command = CommandBuilder::new(executable);
-    command.args(["-l", "-i"]);
-    command.cwd(path);
+fn spawn_terminal(
+    mut command: CommandBuilder,
+    size: PtySize,
+    output: Channel<TerminalEvent>,
+    launched_agent: Option<agent_launch::Agent>,
+) -> Result<Shell, Text> {
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
+    let resume = codex_resume::Reports::install(&mut command);
     let native = native_pty_system();
     let pair = native.openpty(size).map_err(message)?;
     let mut reader = pair.master.try_clone_reader().map_err(message)?;
     let mut writer = pair.master.take_writer().map_err(message)?;
     let child = pair.slave.spawn_command(command).map_err(message)?;
+    let exit = if launched_agent.is_some() {
+        ShellExit::Agent
+    } else {
+        ShellExit::Watching(output.clone())
+    };
     drop(pair.slave);
     let (input, writes) = sync_channel::<String>(64);
     std::thread::spawn(move || {
@@ -607,15 +704,31 @@ fn spawn_shell(path: &Path, size: PtySize, output: Channel<TerminalEvent>) -> Re
     });
     Ok(Shell {
         agent: None,
+        resume,
+        pending_codex: None,
         pty: pair.master,
         child,
         input,
+        exit,
+        launched_agent,
     })
 }
 
 impl Shell {
     fn running(&mut self) -> Result<bool, Text> {
         Ok(self.child.try_wait().map_err(message)?.is_none())
+    }
+
+    fn prompt_has_foreground(&self) -> bool {
+        let group = self
+            .pty
+            .process_group_leader()
+            .and_then(|group| u32::try_from(group).ok());
+        self.launched_agent.is_none()
+            && self
+                .child
+                .process_id()
+                .is_some_and(|pid| group == Some(pid))
     }
 }
 
@@ -633,6 +746,71 @@ impl Drop for Shell {
     }
 }
 
+#[derive(Serialize)]
+struct TerminalStart {
+    terminal: u32,
+    codex: bool,
+    agent: bool,
+    retry: bool,
+}
+
+#[derive(Deserialize)]
+struct ProjectAgentRequest {
+    kind: agent_launch::Agent,
+    resume: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ProjectConversation {
+    terminal: Option<u32>,
+    id: String,
+}
+
+#[tauri::command]
+fn project_conversation(
+    desktop: State<'_, Desktop>,
+    id: u32,
+    agent: agent_launch::Agent,
+) -> Result<ProjectConversation, Text> {
+    let snapshot = watch::snapshot().map_err(|_| {
+        Message::new("agent_menu.conversation_unverified").with("agent", agent.label())
+    })?;
+    let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+    let runtime = desktop.agent_launch.lock().map_err(message)?;
+    let folder = workspaces.folder_mut(id)?;
+    let conversation = agent_launch::Conversation::latest(&folder.path, agent)?;
+    let id = conversation.id().to_owned();
+    let terminal = folder.conversation_tab(agent, &id, runtime.as_ref(), &snapshot)?;
+    Ok(ProjectConversation { terminal, id })
+}
+
+fn shell_command(path: &Path) -> CommandBuilder {
+    let executable = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
+    let mut command = CommandBuilder::new(executable);
+    command.args(["-l", "-i"]);
+    command.cwd(path);
+    command
+}
+
+#[tauri::command]
+fn codex_retry_candidate(
+    desktop: State<'_, Desktop>,
+    id: u32,
+    terminal: u32,
+) -> Result<codex_resume::Candidate, Text> {
+    let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+    if workspaces.shell_mut(id, terminal)?.pending_codex.is_none() {
+        return Err(Message::new("workspace_restore.codex_no_pending").into());
+    }
+    let paths = workspaces
+        .folders
+        .values()
+        .map(|folder| folder.path.clone())
+        .collect::<Vec<_>>();
+    codex_resume::Candidate::find(&paths)
+        .ok_or_else(|| Message::new("workspace_restore.codex_not_found").into())
+}
+
 #[tauri::command]
 fn start_terminal(
     desktop: State<'_, Desktop>,
@@ -640,15 +818,132 @@ fn start_terminal(
     cols: u16,
     rows: u16,
     output: Channel<TerminalEvent>,
-) -> Result<u32, Text> {
+    codex: Option<codex_resume::Resume>,
+    previous: Option<u32>,
+    candidate: Option<codex_resume::Candidate>,
+    project_agent: Option<ProjectAgentRequest>,
+) -> Result<TerminalStart, Text> {
+    use agent_launch::{Agent, Conversation};
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+    let paths = workspaces
+        .folders
+        .values()
+        .map(|folder| folder.path.clone())
+        .collect::<Vec<_>>();
     let terminal = workspaces.allocate_item();
     let folder = workspaces.folder_mut(id)?;
     let path = project_path::project_directory(&folder.path)?;
-    folder
-        .shells
-        .insert(terminal, spawn_shell(&path, pty_size(cols, rows)?, output)?);
-    Ok(terminal)
+    let runtime = desktop.agent_launch.lock().map_err(message)?;
+    let mut pending_codex = previous
+        .and_then(|id| folder.shells.get(&id))
+        .and_then(|shell| shell.pending_codex.clone());
+    let (command, running_agent) = if let Some(request) = project_agent {
+        if runtime.is_none() {
+            return Err(Message::new("agent_menu.start_unavailable").into());
+        }
+        if let Some(expected) = request.resume {
+            let conversation = Conversation::latest(&path, request.kind)?;
+            if conversation.id() != expected {
+                return Err(Message::new("agent_menu.conversation_changed").into());
+            }
+            let snapshot = watch::snapshot().map_err(|_| {
+                Message::new("agent_menu.conversation_unverified")
+                    .with("agent", request.kind.label())
+            })?;
+            if folder
+                .conversation_tab(request.kind, &expected, runtime.as_ref(), &snapshot)?
+                .is_some()
+            {
+                return Err(Message::new("agent_menu.conversation_opened").into());
+            }
+            match conversation {
+                Conversation::Codex(codex) if codex.needs_confirmation(&path) => {
+                    codex_resume::Candidate::find(&paths)
+                        .ok_or_else(|| Message::new("workspace_restore.codex_not_found"))?;
+                    pending_codex = Some(codex);
+                    (shell_command(&path), None)
+                }
+                Conversation::Codex(codex) => (codex.command(&path)?, Some(Agent::Codex)),
+                Conversation::Claude(session) => {
+                    let mut command = request.kind.command(&path, &paths)?;
+                    command.args(["--resume", &session.session_id]);
+                    (command, Some(Agent::Claude))
+                }
+            }
+        } else {
+            (request.kind.command(&path, &paths)?, Some(request.kind))
+        }
+    } else if let Some(candidate) = candidate {
+        let shell = previous
+            .and_then(|id| folder.shells.get_mut(&id))
+            .ok_or_else(|| Message::new("workspace_restore.codex_no_pending"))?;
+        let resume = pending_codex
+            .as_ref()
+            .ok_or_else(|| Message::new("workspace_restore.codex_no_pending"))?;
+        if shell.running()? && !shell.prompt_has_foreground() {
+            return Err(Message::new("workspace_restore.codex_shell_busy").into());
+        }
+        (
+            resume.retry_command(&path, &paths, &candidate)?,
+            Some(Agent::Codex),
+        )
+    } else if let Some(codex) = codex {
+        if codex.needs_confirmation(&path) {
+            pending_codex = Some(codex);
+            (shell_command(&path), None)
+        } else {
+            (codex.command(&path)?, Some(Agent::Codex))
+        }
+    } else {
+        (shell_command(&path), None)
+    };
+    let mut command = command;
+    if let Some(runtime) = runtime.as_ref() {
+        if let Some(agent) = running_agent {
+            command = runtime.track(command, &path, terminal, agent);
+        } else {
+            runtime.configure_shell(&mut command, &path, terminal);
+        }
+    }
+    let mut shell = spawn_terminal(command, pty_size(cols, rows)?, output, running_agent)?;
+    let retry = pending_codex.is_some();
+    shell.pending_codex = pending_codex;
+    folder.shells.insert(terminal, shell);
+    if let Some(previous) = previous {
+        folder.shells.remove(&previous);
+    }
+    Ok(TerminalStart {
+        terminal,
+        codex: running_agent == Some(Agent::Codex),
+        agent: running_agent.is_some(),
+        retry,
+    })
+}
+
+#[tauri::command]
+fn record_codex_resume(
+    desktop: State<'_, Desktop>,
+    id: u32,
+    terminal: u32,
+    report: &str,
+) -> Result<bool, Text> {
+    let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+    let folder = workspaces.folder_mut(id)?;
+    let Some(shell) = folder.shells.get_mut(&terminal) else {
+        return Ok(false);
+    };
+    if let Some((updated, recent)) = shell
+        .resume
+        .record(report, &folder.path, shell.pty.as_ref())
+    {
+        if updated {
+            shell.pending_codex = None;
+        }
+        if let Some(resume) = recent {
+            agent_launch::remember_codex(&resume);
+        }
+    }
+    Ok(shell.pending_codex.is_some())
 }
 
 #[tauri::command]
@@ -657,10 +952,9 @@ fn close_terminal(desktop: State<'_, Desktop>, id: u32, terminal: u32) -> Result
         .workspaces
         .lock()
         .map_err(message)?
-        .folder_mut(id)?
-        .shells
-        .remove(&terminal)
-        .ok_or(Message::new("error.terminal_inactive"))?;
+        .folders
+        .get_mut(&id)
+        .and_then(|folder| folder.shells.remove(&terminal));
     drop(shell);
     Ok(())
 }
@@ -734,10 +1028,15 @@ fn quit(
     desktop: State<'_, Desktop>,
     session: Option<workspace_session::Session>,
 ) -> Result<(), Text> {
-    if let Some(session) = session {
-        workspace_session::save(&session)?;
-    }
-    let folders = std::mem::take(&mut desktop.workspaces.lock().map_err(message)?.folders);
+    let folders = {
+        let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+        if let Some(mut session) = session {
+            workspaces.poll_shell_exits();
+            session.capture_codex(&workspaces);
+            workspace_session::save(&session)?;
+        }
+        std::mem::take(&mut workspaces.folders)
+    };
     drop(folders);
     desktop.quitting.store(true, Ordering::Relaxed);
     app.exit(0);
@@ -783,6 +1082,9 @@ fn install_native_quit(app: &AppHandle) {
 }
 
 fn main() {
+    if let Some(code) = agent_launch::handle_args() {
+        std::process::exit(code);
+    }
     let builder = tauri::Builder::default().manage(language::Language::load());
     #[cfg(target_os = "macos")]
     let builder =
@@ -807,6 +1109,15 @@ fn main() {
                 "agent-notifications" => {
                     let _ = app.emit_to("main", "open-agent-notification-settings", ());
                 }
+                language::SELECT_ALL_ID => {
+                    if let Some(window) = app
+                        .webview_windows()
+                        .into_values()
+                        .find(|window| window.is_focused().unwrap_or(false))
+                    {
+                        let _ = app.emit_to(window.label(), "select-all-input", ());
+                    }
+                }
                 id => language::select(app, id),
             });
 
@@ -827,6 +1138,7 @@ fn main() {
                 notifications::initialize(app.handle());
             }
             let desktop = app.state::<Desktop>();
+            *desktop.agent_launch.lock().map_err(message)? = agent_launch::Runtime::new().ok();
             let mut stop = desktop.external_stop.lock().map_err(message)?;
             *stop = Some(observe_external(app.handle().clone()));
             *desktop.plugin_stop.lock().map_err(message)? =
@@ -852,6 +1164,9 @@ fn main() {
             restore_folder,
             workspace_session::load_workspace_session,
             start_terminal,
+            project_conversation,
+            codex_retry_candidate,
+            record_codex_resume,
             close_terminal,
             write_terminal,
             resize_terminal,
@@ -941,6 +1256,9 @@ fn main() {
                     let folders = std::mem::take(&mut workspaces.folders);
                     drop(workspaces);
                     drop(folders);
+                }
+                if let Ok(mut runtime) = app.state::<Desktop>().agent_launch.lock() {
+                    runtime.take();
                 }
             }
             if let tauri::RunEvent::ExitRequested { api, .. } = event {

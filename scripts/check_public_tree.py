@@ -12,6 +12,7 @@ ROOT_FILES = {
     ".gitignore", "Cargo.toml", "Cargo.lock", "README.md", "README.ko.md",
     "LICENSE", "THIRD_PARTY_LICENSES.txt", "run.sh",
 }
+TERMINAL_STARTUP = "desktop/src-tauri/src/agent_startup.zsh"
 DIRECTORIES = {"desktop", "plugins", "src", "tests", "scripts"}
 PRIVATE_NAME = {"node_modules", "target", "dist", "gen", ".git", ".DS_Store", "__pycache__"}
 EXTENSIONS = {
@@ -27,6 +28,7 @@ REQUIRED = {
     "tests/fixtures/codex", ".github/workflows/release-macos.yml",
     "scripts/check_public_tree.py", "scripts/release_version.py",
     "scripts/package_macos.sh", "scripts/publish_macos.sh", "scripts/release_notes.py",
+    TERMINAL_STARTUP,
 }
 SECRET_PATTERNS = [
     rb"/Users/dongwooshin(?:/|\b)",
@@ -53,7 +55,7 @@ def icon_paths():
 
 def permitted(name):
     path = PurePosixPath(name)
-    return name in ROOT_FILES or name == "tests/fixtures/codex" or (
+    return name in ROOT_FILES or name in {"tests/fixtures/codex", TERMINAL_STARTUP} or (
         len(path.parts) >= 2 and path.parts[0] in DIRECTORIES
         and not any(part.startswith(".") or part in PRIVATE_NAME for part in path.parts)
         and path.suffix.lower() in EXTENSIONS

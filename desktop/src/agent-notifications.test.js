@@ -39,7 +39,9 @@ test("notification snapshots preserve event identity, scope, settings, and waiti
       item: { name: () => "Terminal 1", agentStatus: done, agent: { name: "Claude Code", pid: 2 } },
     };
     notifications.sync([a, b], 1);
-    const [first, second] = writes[0].new_events;
+    const [first, second] = writes[0].events;
+    assert.equal(first.kind, "blocked");
+    assert.equal(second.kind, "done");
     assert.equal(first.title, "client-a/api · Codex · Terminal 2");
     assert.equal(second.title, "client-b/api · Claude Code · Terminal 1");
     assert.equal(notifications.get(first.id).item, a.item);
@@ -49,12 +51,14 @@ test("notification snapshots preserve event identity, scope, settings, and waiti
     notifications.sync([a, b], 0);
     a.item.agentStatus = blocked;
     notifications.sync([a, b], 1);
-    assert.deepEqual(writes.slice(1).map(snapshot => snapshot.new_events), [[], []]);
+    assert.deepEqual(writes.slice(1).map(snapshot => snapshot.events), [[first, second], [first, second]]);
 
     a.item.agent = { name: "Codex", pid: 3 };
     notifications.sync([a, b], 1);
     assert.equal(notifications.get(first.id), undefined);
-    assert.equal(writes.at(-1).new_events.length, 1);
+    assert.equal(writes.at(-1).events.length, 2);
+    assert.notEqual(writes.at(-1).events[0].id, first.id);
+    assert.equal(writes.at(-1).events[1].id, second.id);
 
     notifications.settings();
     const input = element("notify-done");
@@ -62,18 +66,39 @@ test("notification snapshots preserve event identity, scope, settings, and waiti
     fail = true;
     input.checked = false;
     input.onchange();
+    assert.deepEqual(writes.at(-1).events.map(event => event.kind), ["blocked", "done"]);
     assert.equal(input.checked, true);
     assert.equal(element("notify-save-error").hidden, false);
     fail = false;
     input.checked = false;
     input.onchange();
+    assert.deepEqual(writes.at(-1).events.map(event => event.kind), ["blocked"]);
     const reopened = createAgentNotifications(invoke, element, assert.fail);
     reopened.settings();
     assert.equal(input.checked, false);
     assert.equal(element("notify-blocked").checked, true);
     reopened.sync([a, b], 1);
-    assert.equal(writes.at(-1).new_events.length, 1);
-    assert.equal(writes.at(-1).new_events[0].title, first.title);
+    assert.equal(writes.at(-1).events.length, 1);
+    assert.equal(writes.at(-1).events[0].title, first.title);
+
+    const waitingOption = element("notify-blocked");
+    waitingOption.checked = false;
+    waitingOption.onchange();
+    assert.deepEqual(writes.at(-1).events, []);
+    assert.equal(writes.at(-1).waiting, 1);
+    const disabled = createAgentNotifications(invoke, element, assert.fail);
+    disabled.settings();
+    assert.equal(waitingOption.checked, false);
+    disabled.sync([a], 1);
+    assert.deepEqual(writes.at(-1).events, []);
+    waitingOption.checked = true;
+    waitingOption.onchange();
+    assert.deepEqual(writes.at(-1).events, []);
+    a.item.agentStatus = { state: "working" };
+    disabled.sync([a], 0);
+    a.item.agentStatus = blocked;
+    disabled.sync([a], 1);
+    assert.deepEqual(writes.at(-1).events.map(event => event.kind), ["blocked"]);
     reopened.sync([], 0);
     assert.deepEqual(writes.at(-1).live, []);
     assert.equal(writes.at(-1).waiting, 0);

@@ -1,0 +1,571 @@
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
+
+use portable_pty::{CommandBuilder, MasterPty};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use tempfile::{NamedTempFile, TempDir};
+
+use crate::{
+    Text,
+    codex_resume::{Candidate, Owner, Resume, session_id},
+    i18n::Message,
+    skills::Repository,
+};
+
+const HELPER: &str = "BURIM_AGENT_HELPER";
+const ROOT: &str = "BURIM_AGENT_PROJECT";
+const RUNTIME: &str = "BURIM_AGENT_RUNTIME";
+const TERMINAL: &str = "BURIM_AGENT_TERMINAL";
+const CLAUDE_OWNER: &str = "BURIM_CLAUDE_OWNER";
+const ZDOTDIR: &str = "BURIM_USER_ZDOTDIR";
+
+pub(super) struct Runtime {
+    directory: TempDir,
+    executable: PathBuf,
+}
+
+impl Runtime {
+    pub(super) fn new() -> io::Result<Self> {
+        let directory = tempfile::Builder::new().prefix("burim-agent-").tempdir()?;
+        for name in [".zshenv", ".zprofile", ".zshrc", ".zlogin"] {
+            let script =
+                format!("_burim_startup={name}\nsource -- \"$BURIM_AGENT_RUNTIME/zsh-startup\"\n");
+            fs::write(directory.path().join(name), script)?;
+        }
+        fs::write(
+            directory.path().join("zsh-startup"),
+            include_str!("agent_startup.zsh"),
+        )?;
+        Ok(Self {
+            directory,
+            executable: env::current_exe()?.canonicalize()?,
+        })
+    }
+
+    fn environment(&self, command: &mut CommandBuilder, project: &Path, terminal: u32) {
+        command.env(HELPER, &self.executable);
+        command.env(ROOT, project);
+        command.env(RUNTIME, self.directory.path());
+        command.env(TERMINAL, terminal.to_string());
+    }
+
+    pub(super) fn configure_shell(
+        &self,
+        command: &mut CommandBuilder,
+        project: &Path,
+        terminal: u32,
+    ) {
+        if Path::new(&command.get_argv()[0]).file_name() != Some(OsStr::new("zsh")) {
+            return;
+        }
+        self.environment(command, project, terminal);
+        if let Some(original) = env::var_os("ZDOTDIR") {
+            command.env(ZDOTDIR, original);
+        } else {
+            command.env_remove(ZDOTDIR);
+        }
+        command.env("ZDOTDIR", self.directory.path());
+    }
+
+    pub(super) fn track(
+        &self,
+        original: CommandBuilder,
+        project: &Path,
+        terminal: u32,
+        agent: Agent,
+    ) -> CommandBuilder {
+        let argv = original.get_argv();
+        let mut command = CommandBuilder::new(&self.executable);
+        command.args(["--burim-agent-track", agent.name()]);
+        command.args(argv);
+        if let Some(cwd) = original.get_cwd() {
+            command.cwd(cwd);
+        }
+        self.environment(&mut command, project, terminal);
+        command
+    }
+
+    pub(super) fn live_claude(&self, terminal: u32, pty: &dyn MasterPty) -> Option<ClaudeLive> {
+        let group = pty.process_group_leader()?;
+        let file = File::open(live_path(self.directory.path(), terminal, group)).ok()?;
+        let live: ClaudeLive = serde_json::from_reader(file.take(16 * 1024)).ok()?;
+        (Owner::foreground(group, pty).as_ref() == Some(&live.owner)).then_some(live)
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Agent {
+    Codex,
+    Claude,
+}
+
+impl Agent {
+    fn parse(name: &OsStr) -> Option<Self> {
+        match name.to_str()? {
+            "codex" => Some(Self::Codex),
+            "claude" => Some(Self::Claude),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        self.watched().label()
+    }
+
+    pub(super) fn watched(self) -> crate::watch::Agent {
+        match self {
+            Self::Codex => crate::watch::Agent::Codex,
+            Self::Claude => crate::watch::Agent::Claude,
+        }
+    }
+
+    pub(super) fn command(self, root: &Path, projects: &[PathBuf]) -> Result<CommandBuilder, Text> {
+        let executable = match self {
+            Self::Codex => Candidate::find(projects).map(|found| found.executable().to_owned()),
+            Self::Claude => claude_executable(projects),
+        }
+        .ok_or_else(|| Message::new("agent_menu.executable_missing").with("agent", self.label()))?;
+        let mut command = CommandBuilder::new(executable);
+        command.cwd(root);
+        Ok(command)
+    }
+}
+
+fn claude_executable(projects: &[PathBuf]) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = env::var_os("PATH").unwrap_or_default();
+    let home_bin = Repository::skills_home()
+        .ok()
+        .map(|home| home.join(".local/bin"));
+    env::split_paths(&path)
+        .chain(home_bin)
+        .chain([
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ])
+        .find_map(|directory| {
+            if !directory.is_absolute() {
+                return None;
+            }
+            let launcher = directory.canonicalize().ok()?.join("claude");
+            let bin = launcher.canonicalize().ok()?;
+            if projects
+                .iter()
+                .any(|root| launcher.starts_with(root) || bin.starts_with(root))
+            {
+                return None;
+            }
+            let file = fs::metadata(&bin).ok()?;
+            (file.is_file() && file.permissions().mode() & 0o111 != 0).then_some(launcher)
+        })
+}
+
+pub(super) enum Conversation {
+    Codex(Resume),
+    Claude(ClaudeSession),
+}
+
+impl Conversation {
+    pub(super) fn latest(root: &Path, agent: Agent) -> Result<Self, Text> {
+        let missing = || Message::new("agent_menu.no_conversation").with("agent", agent.label());
+        match agent {
+            Agent::Codex => read_record::<Resume>(root, agent)
+                .filter(|resume| {
+                    resume.cwd() == root && resume.id.as_deref().is_some_and(session_id)
+                })
+                .map(Self::Codex)
+                .ok_or_else(|| missing().into()),
+            Agent::Claude => {
+                let session = read_record::<ClaudeSession>(root, agent)
+                    .filter(|session| session.cwd == root && session_id(&session.session_id))
+                    .ok_or_else(missing)?;
+                if claude_transcript(&session).is_none() {
+                    return Err(Message::new("agent_menu.conversation_missing").into());
+                }
+                Ok(Self::Claude(session))
+            }
+        }
+    }
+
+    pub(super) fn id(&self) -> &str {
+        match self {
+            Self::Codex(resume) => resume.id.as_deref().expect("validated conversation ID"),
+            Self::Claude(session) => &session.session_id,
+        }
+    }
+}
+
+fn key(path: &Path, agent: Agent) -> String {
+    let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
+    format!("{}-{digest:x}", agent.name())
+}
+
+fn record_path(path: &Path, agent: Agent) -> Option<PathBuf> {
+    Some(
+        Repository::skills_home()
+            .ok()?
+            .join("Library/Application Support/Burim/agent-conversations")
+            .join(key(path, agent))
+            .with_extension("json"),
+    )
+}
+
+fn write_record(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    fs::create_dir_all(parent)?;
+    let mut temporary = NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(&mut temporary, value)?;
+    temporary.write_all(b"\n")?;
+    temporary.persist(path)?;
+    Ok(())
+}
+
+fn read_record<T: DeserializeOwned>(path: &Path, agent: Agent) -> Option<T> {
+    let file = File::open(record_path(path, agent)?).ok()?;
+    serde_json::from_reader(file.take(16 * 1024)).ok()
+}
+
+pub(super) fn remember_codex(resume: &Resume) {
+    if let Some(path) = record_path(resume.cwd(), Agent::Codex) {
+        let _ = write_record(&path, resume);
+    }
+}
+
+struct Lease {
+    file: File,
+    solo: bool,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = lock(&self.file, libc::LOCK_UN);
+    }
+}
+
+fn lock(file: &File, flags: libc::c_int) -> io::Result<()> {
+    // flock acts on this open descriptor. The descriptor stays open for the lease lifetime.
+    if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+impl Lease {
+    fn acquire(runtime: &Path, project: &Path, agent: Agent) -> io::Result<Self> {
+        let identity = runtime.join(key(project, agent));
+        let open = |path: PathBuf| {
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+        };
+        let decision = open(identity.with_extension("decision"))?;
+        lock(&decision, libc::LOCK_EX)?;
+        let file = open(identity.with_extension("active"))?;
+        let solo = match lock(&file, libc::LOCK_EX | libc::LOCK_NB) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
+            Err(error) => return Err(error),
+        };
+        // All launched copies count as active. The decision lock serializes the check.
+        lock(&file, libc::LOCK_SH)?;
+        Ok(Self { file, solo })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct ClaudeSession {
+    pub(super) session_id: String,
+    transcript_path: PathBuf,
+    cwd: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct ClaudeHook {
+    hook_event_name: String,
+    #[serde(flatten)]
+    session: ClaudeSession,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct ClaudeLive {
+    owner: Owner,
+    pub(super) session_id: String,
+    pub(super) cwd: PathBuf,
+}
+
+fn live_path(runtime: &Path, terminal: u32, group: i32) -> PathBuf {
+    runtime.join(format!("claude-{terminal}-{group}.json"))
+}
+
+fn claude_transcript(session: &ClaudeSession) -> Option<PathBuf> {
+    if !crate::codex_resume::session_id(&session.session_id) {
+        return None;
+    }
+    let home = Repository::skills_home().ok()?;
+    let config = env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or(home.join(".claude"));
+    let projects = config.join("projects").canonicalize().ok()?;
+    let transcript = session.transcript_path.canonicalize().ok()?;
+    let filename = format!("{}.jsonl", session.session_id);
+    (transcript.starts_with(projects)
+        && transcript.file_name() == Some(OsStr::new(&filename))
+        && fs::metadata(&transcript).is_ok_and(|file| file.is_file() && file.len() > 0))
+    .then_some(transcript)
+}
+
+fn claude_hook() {
+    let event = serde_json::from_reader::<_, ClaudeHook>(io::stdin().lock().take(256 * 1024));
+    let (
+        Ok(ClaudeHook {
+            hook_event_name,
+            mut session,
+        }),
+        Some(root),
+    ) = (event, env::var_os(ROOT))
+    else {
+        return;
+    };
+    let Ok(cwd) = session.cwd.canonicalize() else {
+        return;
+    };
+    if !cwd.starts_with(PathBuf::from(root)) || !session_id(&session.session_id) {
+        return;
+    }
+    if hook_event_name == "SessionStart" {
+        let _ = record_live_claude(&session.session_id, cwd);
+        return;
+    }
+    if hook_event_name == "SessionEnd" {
+        let _ = clear_live_claude(&session.session_id);
+    }
+    if !matches!(hook_event_name.as_str(), "Stop" | "SessionEnd") {
+        return;
+    }
+    let Some(transcript) = claude_transcript(&session) else {
+        return;
+    };
+    session.cwd = cwd;
+    session.transcript_path = transcript;
+    if let Some(path) = record_path(&session.cwd, Agent::Claude) {
+        let _ = write_record(&path, &session);
+    }
+}
+
+fn live_hook_target() -> Option<(PathBuf, Owner)> {
+    let runtime = PathBuf::from(env::var_os(RUNTIME)?);
+    let terminal = env::var(TERMINAL).ok()?.parse().ok()?;
+    let group = env::var(CLAUDE_OWNER).ok()?.parse().ok()?;
+    let owner = Owner::in_group(group, group)?;
+    Some((live_path(&runtime, terminal, group), owner))
+}
+
+fn record_live_claude(session_id: &str, cwd: PathBuf) -> Option<()> {
+    let (path, owner) = live_hook_target()?;
+    let mut file = NamedTempFile::new_in(path.parent()?).ok()?;
+    let live = ClaudeLive {
+        owner,
+        session_id: session_id.to_owned(),
+        cwd,
+    };
+    serde_json::to_writer(&mut file, &live).ok()?;
+    file.persist(path).ok()?;
+    Some(())
+}
+
+fn clear_live_claude(session_id: &str) -> Option<()> {
+    let (path, owner) = live_hook_target()?;
+    let live: ClaudeLive = serde_json::from_reader(File::open(&path).ok()?.take(16 * 1024)).ok()?;
+    if live.session_id == session_id && live.owner == owner {
+        let _ = fs::remove_file(path);
+    }
+    Some(())
+}
+
+fn claude_settings() -> String {
+    let update = serde_json::json!([{
+        "hooks":[{"type":"command","command":"\"$BURIM_AGENT_HELPER\" --burim-claude-session","timeout":3}]
+    }]);
+    serde_json::json!({"hooks":{"SessionStart":update,"Stop":update,"SessionEnd":update}})
+        .to_string()
+}
+
+fn configure_resume(command: &mut Command, agent: Agent, cwd: &Path, root: &Path, solo: bool) {
+    let program = Path::new(command.get_program());
+    let Ok(executable) = program.canonicalize() else {
+        return;
+    };
+    if !program.is_absolute() || program.starts_with(root) || executable.starts_with(root) {
+        return;
+    }
+    match agent {
+        Agent::Codex if solo => {
+            let Some(resume) = read_record::<Resume>(cwd, agent) else {
+                return;
+            };
+            let Ok(saved) = resume.command(root) else {
+                return;
+            };
+            if resume.cwd() == cwd && Path::new(&saved.get_argv()[0]) == executable {
+                command.args(&saved.get_argv()[1..]);
+            }
+        }
+        Agent::Claude => {
+            if solo
+                && let Some(session) = read_record::<ClaudeSession>(cwd, agent)
+                && session.cwd == cwd
+                && claude_transcript(&session).is_some()
+            {
+                command.args(["--resume", &session.session_id]);
+            }
+        }
+        Agent::Codex => {}
+    }
+}
+
+fn run_agent(
+    agent: Agent,
+    executable: OsString,
+    args: Vec<OsString>,
+    resume: bool,
+) -> io::Result<ExitStatus> {
+    let mut command = Command::new(executable);
+    let registration = env::current_dir().ok().and_then(|cwd| {
+        let cwd = cwd.canonicalize().ok()?;
+        let root = PathBuf::from(env::var_os(ROOT)?).canonicalize().ok()?;
+        let runtime = PathBuf::from(env::var_os(RUNTIME)?);
+        cwd.starts_with(&root).then_some((cwd, root, runtime))
+    });
+    let mut live = None;
+    command.env_remove(CLAUDE_OWNER);
+    let _lease = if let Some((cwd, root, runtime)) = registration {
+        let lease = Lease::acquire(&runtime, &root, agent).ok();
+        if resume
+            && args.is_empty()
+            && let Some(lease) = &lease
+        {
+            configure_resume(&mut command, agent, &cwd, &root, lease.solo);
+        }
+        if agent == Agent::Claude
+            && (!resume || args.is_empty())
+            && Path::new(command.get_program()).is_absolute()
+            && Path::new(command.get_program())
+                .canonicalize()
+                .is_ok_and(|path| !path.starts_with(&root))
+        {
+            command.args(["--settings", &claude_settings()]);
+            if let Ok(terminal) = env::var(TERMINAL).unwrap_or_default().parse()
+                && let Ok(pid) = i32::try_from(std::process::id())
+                && unsafe { libc::getpgrp() } == pid
+            {
+                command.env(CLAUDE_OWNER, pid.to_string());
+                live = Some(live_path(&runtime, terminal, pid));
+            }
+        }
+        lease
+    } else {
+        None
+    };
+    // The agent and wrapper share the foreground group. Ctrl+C should reach the
+    // agent without causing the wrapper to release its lease during a turn.
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        libc::signal(libc::SIGQUIT, libc::SIG_IGN);
+        command.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let status = command.args(args).status();
+    if let Some(live) = live {
+        let _ = fs::remove_file(live);
+    }
+    status
+}
+
+pub(super) fn handle_args() -> Option<i32> {
+    let mut args = env::args_os().skip(1);
+    match args.next()?.to_str()? {
+        argument @ ("--burim-agent-launch" | "--burim-agent-track") => {
+            let agent = Agent::parse(&args.next()?)?;
+            let executable = args.next()?;
+            match run_agent(
+                agent,
+                executable,
+                args.collect(),
+                argument == "--burim-agent-launch",
+            ) {
+                Ok(status) => Some(
+                    status
+                        .code()
+                        .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)),
+                ),
+                Err(error) => {
+                    eprintln!("{}: {error}", agent.name());
+                    Some(127)
+                }
+            }
+        }
+        "--burim-claude-session" => {
+            claude_hook();
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_first_launch_for_the_project_and_agent_can_resume() {
+        let runtime = tempfile::tempdir().unwrap();
+        let project = Path::new("/first/api");
+        let first = Lease::acquire(runtime.path(), project, Agent::Codex).unwrap();
+        assert!(first.solo);
+        let second = Lease::acquire(runtime.path(), project, Agent::Codex).unwrap();
+        assert!(!second.solo);
+        assert!(
+            Lease::acquire(runtime.path(), project, Agent::Claude)
+                .unwrap()
+                .solo
+        );
+        assert!(
+            Lease::acquire(runtime.path(), Path::new("/second/api"), Agent::Codex)
+                .unwrap()
+                .solo
+        );
+        drop(first);
+        assert!(
+            !Lease::acquire(runtime.path(), project, Agent::Codex)
+                .unwrap()
+                .solo
+        );
+        drop(second);
+        assert!(
+            Lease::acquire(runtime.path(), project, Agent::Codex)
+                .unwrap()
+                .solo
+        );
+    }
+}

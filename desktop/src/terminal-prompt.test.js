@@ -1,0 +1,38 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import xterm from "@xterm/xterm";
+import { bindCodexPromptSelection } from "./terminal-prompt.js";
+
+test("Codex prompt selection uses the live composer and leaves the host clipboard alone", async () => {
+  const terminal = new xterm.Terminal({ cols: 32, rows: 10, allowProposedApi: true });
+  const textarea = new EventTarget();
+  textarea.ownerDocument = { activeElement: textarea };
+  Object.defineProperty(terminal, "textarea", { value: textarea });
+  const sent = [];
+  terminal.onData(data => sent.push(data));
+  let codex = true;
+  const prompt = bindCodexPromptSelection(terminal, () => codex);
+  const write = data => new Promise(resolve => terminal.write(data, resolve));
+  const draw = "\x1b[6;3H\x1b[1m›\x1b[0m first line\x1b[7;5Hsecond line\x1b[7;9H";
+  await write("\x1b[?1049h\x1b[?1002h" + draw);
+  prompt.selectAll(false);
+  assert.deepEqual(sent, []);
+  await write("\x1b[?1006h");
+  prompt.selectAll(false);
+  assert.deepEqual(sent, ["\x1b[<0;5;6M\x1b[<32;32;10M"]);
+  await write("\x1b[6;32H\x1b[2m↑\x1b[0m\x1b[7;9H");
+  prompt.selectAll(false);
+  assert.equal(sent.length, 1);
+  await write("\x1b[6;32H\x1b[0K\x1b[7;9H");
+  await write("\x1b[?25l");
+  prompt.selectAll(false);
+  await write("\x1b[?25h");
+  codex = false;
+  prompt.selectAll(false);
+  codex = true;
+  await write("\x1b[?1049l" + draw);
+  prompt.selectAll(false);
+  assert.equal(sent.length, 1);
+  prompt.dispose();
+  terminal.dispose();
+});

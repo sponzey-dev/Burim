@@ -1,8 +1,29 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { advanceAgentState, inspectScreen, agentEvents, nextWaitingAgent } from "./agent-state.js";
+import { advanceAgentState, createCodexStatus, inspectScreen, agentEvents, nextWaitingAgent, terminalState } from "./agent-state.js";
 
 const classify = (agent, lines) => inspectScreen(agent, lines).state;
+
+test("Codex progress is independent of the visible screen and the selected terminal", () => {
+  const inactive = createCodexStatus();
+  const selected = createCodexStatus();
+  inactive.update("state=working:app=codex");
+  selected.update("state=idle:app=codex");
+  const item = { agent: { name: "Codex" }, running: () => true, codexStatus: inactive };
+  const working = advanceAgentState(undefined, terminalState(item), false);
+  assert.equal(working.state, "working");
+  assert.equal(selected.current().state, "idle");
+  inactive.update("state=blocked:app=codex:kind=question:id=startup/hooks");
+  assert.equal(terminalState(item).state, "blocked");
+  inactive.update("state=clear:id=startup/hooks");
+  assert.equal(terminalState(item).state, "working");
+  inactive.update("state=done:app=claude");
+  assert.equal(terminalState(item).state, "working");
+  inactive.update("state=done:app=codex");
+  assert.equal(advanceAgentState(working, terminalState(item), false).state, "done");
+  inactive.update("state=clear");
+  assert.equal(inactive.current(), undefined);
+});
 
 test("an uncertain repaint preserves the request identity, a resolved request ends it", () => {
   let previous;

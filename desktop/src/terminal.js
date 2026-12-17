@@ -2,23 +2,27 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { attachTerminalIme } from "./terminal-ime.js";
+import { bindCodexPromptSelection } from "./terminal-prompt.js";
 import { bindMessage, t } from "./i18n.js";
+import { createCodexStatus } from "./agent-state.js";
+import { confirmCodexRetry } from "./file-dialogs.js";
 
-export function createTerminal(workspace, number, canInput, report, changed) {
+export function createTerminal(workspace, number, canInput, report, changed, shellExited) {
   const id = workspace.id;
   const panel = document.createElement("section");
   panel.className = "terminal-panel";
-  panel.innerHTML = '<div class="terminal-host"></div><div class="session-status" role="status" hidden><span></span><button></button></div>';
+  panel.innerHTML = '<div class="terminal-host"></div><div class="session-status" role="status" hidden><span></span><button></button><button></button></div>';
   const [host, status] = panel.children;
-  const [text, restart] = status.children;
+  const [text, restart, retry] = status.children;
   bindMessage(restart, "ui.shell_restart");
+  bindMessage(retry, "workspace_restore.codex_retry");
   const terminal = new Terminal({
     fontFamily: 'Menlo, "Courier New", monospace', fontSize: 13, cursorBlink: true,
     theme: { background: "#121a20", foreground: "#e6eff1", cursor: "#85e2ca" },
   });
   const fit = new FitAddon();
   terminal.loadAddon(fit);
-  let run, cleanup, disposed = false;
+  let run, cleanup, closeRequest, disposed = false, choosingRetry = false;
   const visible = () => Boolean(host.clientWidth && host.clientHeight && !disposed);
   function resize() {
     if (visible() && terminal.element) fit.fit();
@@ -27,33 +31,83 @@ export function createTerminal(workspace, number, canInput, report, changed) {
     if (visible() && canInput()) terminal.focus();
   }
   function notice(key, values) {
-    status.hidden = !key;
-    bindMessage(text, key, values);
-    restart.hidden = run.starting && !run.ended;
+    const canRetry = run.retry && !run.codex && !run.starting;
+    if (!key && canRetry && run.retryFailed) key = "workspace_restore.codex_retry_exited";
+    status.hidden = !key && !canRetry;
+    bindMessage(text, key ?? (canRetry ? "workspace_restore.codex_installation_changed" : null), values);
+    restart.hidden = !run.ended;
+    retry.hidden = !canRetry;
+    retry.disabled = choosingRetry;
   }
-  async function start() {
-    if (disposed || run?.starting || run?.live) return;
-    const previous = run?.id;
-    const current = run = { starting: true };
-    terminal.reset();
-    notice("ui.shell_starting");
+  let resumeReports = Promise.resolve();
+  const codexStatus = createCodexStatus();
+  terminal.parser.registerOscHandler(7501, payload => {
+    codexStatus.update(payload);
+    return true;
+  });
+  terminal.parser.registerOscHandler(7577, report => {
+    const current = run;
+    if (!disposed && current?.ready && !current.ended && report.length <= 2048) {
+      resumeReports = resumeReports.then(async () => {
+        const { terminal } = await current.ready;
+        if (!disposed && current === run) {
+          const pendingRetry = await invoke("record_codex_resume", { id, terminal, report });
+          if (current === run && !pendingRetry && current.retry) {
+            current.retry = false;
+            if (current.live) notice(null);
+          }
+        }
+      }).catch(() => {});
+    }
+    return true;
+  });
+  function finishShell(current) {
+    if (current.starting) return;
+    void resumeReports.then(() => {
+      if (!disposed && current === run) shellExited();
+    });
+  }
+  async function start(codex = null, preserveOutput = false, candidate = null, projectAgent = null) {
+    if (disposed || run?.starting || (run?.live && !candidate)) return;
+    const previous = run;
+    const current = run = {
+      id: previous?.id, starting: true, codex: Boolean(codex || candidate),
+      retryFailed: Boolean(previous?.codex && previous.retry),
+    };
+    codexStatus.reset();
+    if (!preserveOutput) terminal.reset();
+    notice(current.codex ? "workspace_restore.codex_starting" : projectAgent ? "agent_menu.starting" : "ui.shell_starting");
     resize();
     const output = new Channel();
     output.onmessage = ({ event, data }) => {
-      if (disposed || current !== run || run.ended) return;
+      if (disposed || current !== run || current.shellExited) return;
+      if (event === "shellExited") {
+        current.shellExited = true;
+        current.live = false;
+        finishShell(current);
+        return;
+      }
+      if (current.ended) return;
       if (event === "output") terminal.write(new Uint8Array(data));
-      else {
-        run.ended = true;
-        run.live = false;
+      else if (event === "ended") {
+        current.ended = true;
+        current.live = false;
         notice(data ? "ui.shell_exited_with_detail" : "ui.shell_exited", { detail: data });
         changed();
+        if (current.agent && !current.starting) void start(null, true);
       }
     };
     try {
-      if (previous != null) await invoke("close_terminal", { id, terminal: previous });
       const { cols, rows } = terminal;
-      current.id = await invoke("start_terminal", { id, cols, rows, output });
-      if (disposed || current !== run || run.ended) return;
+      current.ready = invoke("start_terminal", {
+        id, cols, rows, output, codex, previous: previous?.id ?? null, candidate, projectAgent,
+      });
+      const result = await current.ready;
+      current.id = result.terminal;
+      current.codex = result.codex;
+      current.agent = result.agent;
+      current.retry = result.retry;
+      if (disposed || current !== run || current.ended || current.shellExited) return;
       current.live = true;
       notice(null);
       resize();
@@ -61,13 +115,46 @@ export function createTerminal(workspace, number, canInput, report, changed) {
       focus();
     } catch (detail) {
       current.ended = true;
-      notice("ui.shell_failed", { detail });
+      if (projectAgent) {
+        report(detail);
+        return false;
+      } else if (candidate && current === run && !disposed) {
+        run = previous;
+        notice("workspace_restore.codex_failed", { detail });
+      } else if (current.codex) report({ key: "workspace_restore.codex_failed", args: { detail } });
+      else notice("ui.shell_failed", { detail });
     } finally {
       current.starting = false;
+      if (current === run && current.live) notice(null);
+      if (current === run && current.ended && !current.codex && current.retry) {
+        notice("ui.shell_exited");
+      }
       changed();
+      if (current.shellExited) finishShell(current);
+      else if ((current.agent || (current.codex && !projectAgent)) && current.ended && current === run && !disposed) {
+        await start(null, true);
+      }
     }
   }
-  restart.addEventListener("click", start);
+  restart.addEventListener("click", () => { if (!choosingRetry) void start(); });
+  retry.addEventListener("click", async () => {
+    if (choosingRetry || !run?.retry || !visible() || !canInput()) return;
+    choosingRetry = true;
+    retry.disabled = true;
+    const current = run;
+    try {
+      const candidate = await invoke("codex_retry_candidate", { id, terminal: current.id });
+      if (current !== run || !visible() || !canInput()) return;
+      if (!await confirmCodexRetry(candidate.executable) || disposed || current !== run) return;
+      await start(null, true, candidate);
+    } catch (detail) {
+      if (!disposed && current === run) notice("workspace_restore.codex_failed", { detail });
+    } finally {
+      choosingRetry = false;
+      retry.disabled = false;
+      focus();
+    }
+  });
   let pending = Promise.resolve();
   terminal.onData((data) => {
     if (!visible() || !canInput() || !run?.live) return;
@@ -84,17 +171,29 @@ export function createTerminal(workspace, number, canInput, report, changed) {
   terminal.onResize(syncSize);
   const observer = new ResizeObserver(resize);
   return {
-    kind: "terminal", number, panel, terminal, resize, focus, name: () => t("ui.terminal") + " " + number,
-    terminalId: () => run?.id, running: () => run?.live, busy: () => run?.starting,
-    mount() {
+    kind: "terminal", number, panel, terminal, codexStatus, resize, focus, name: () => t("ui.terminal") + " " + number,
+    terminalId: () => run?.id, running: () => run?.live, busy: () => run?.starting || choosingRetry,
+    flushResumeReports: () => resumeReports,
+    mount(codex, isCodexPrompt, projectAgent) {
       terminal.open(host);
       bindMessage(terminal.textarea, "terminal.input", undefined, "aria-label");
-      cleanup = attachTerminalIme(terminal);
+      const prompt = bindCodexPromptSelection(terminal, () =>
+        visible() && canInput() && run?.live && isCodexPrompt());
+      const ime = attachTerminalIme(terminal, prompt.selectAll);
+      cleanup = () => {
+        ime();
+        prompt.dispose();
+      };
       observer.observe(host);
-      return start();
+      return start(codex, false, null, projectAgent);
     },
-    async close() {
-      if (run?.id != null) await invoke("close_terminal", { id, terminal: run.id });
+    close() {
+      if (run?.id == null) return;
+      closeRequest ??= invoke("close_terminal", { id, terminal: run.id }).catch(error => {
+        closeRequest = undefined;
+        throw error;
+      });
+      return closeRequest;
     },
     dispose() {
       disposed = true;

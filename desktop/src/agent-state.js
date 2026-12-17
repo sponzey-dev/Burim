@@ -1,3 +1,39 @@
+export function createCodexStatus() {
+  const records = new Map();
+  const states = {
+    working: { state: "working" },
+    blocked: { state: "blocked" },
+    done: { state: "idle", completed: true },
+    idle: { state: "idle", interrupted: true },
+    error: { state: "idle", interrupted: true },
+  };
+  return {
+    update(payload) {
+      if (payload.length > 2048) return;
+      const fields = new Map();
+      for (const part of payload.split(":")) {
+        const index = part.indexOf("=");
+        const key = part.slice(0, index);
+        if (index < 1 || fields.has(key)) return;
+        fields.set(key, part.slice(index + 1));
+      }
+      const id = fields.get("id") ?? "";
+      const app = fields.get("app");
+      const state = fields.get("state");
+      if (id && !["startup/trust", "startup/hooks", "startup/update"].includes(id)) return;
+      if (state === "clear" && (!app || app === "codex")) records.delete(id);
+      else if (app === "codex" && Object.hasOwn(states, state)) records.set(id, states[state]);
+    },
+    current() {
+      for (const [id, observation] of records) {
+        if (id && observation.state === "blocked") return observation;
+      }
+      return records.get("");
+    },
+    reset() { records.clear(); },
+  };
+}
+
 // Inspect the live screen, never the user's scrollback or stored conversation.
 export function inspectScreen(agent, lines) {
   const codex = agent === "Codex";
@@ -56,6 +92,10 @@ export function nextWaitingAgent(items, current) {
 
 export function terminalState(item) {
   if (!item.agent || !item.running()) return { state: "unknown" };
+  if (item.agent.name === "Codex") {
+    const status = item.codexStatus?.current();
+    if (status) return status;
+  }
   const { buffer, rows } = item.terminal;
   const lines = [];
   for (let i = 0; i < rows; i++) {
