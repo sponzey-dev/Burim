@@ -38,6 +38,7 @@ for (const [id, icon, key, shortcut] of [
   ["open", "add", "ui.open_folder", "⌘O"],
   ["open-empty", "folder", "ui.open_folder", "⌘O"],
   ["new-terminal", "add", "ui.new_terminal"],
+  ["refresh-workspace-files", "refresh", "editor.files_refresh"],
   ["recent-toggle", "recent", "ui.recent_folders"],
   ["recent-cancel", "close", "ui.close_recent"],
 ]) {
@@ -56,19 +57,28 @@ const updateMonitor = createUpdateMonitor(() => invoke("update_check"), release 
   if (release) describeButton(updateButton, () => t("update.open_available", { version: release.version }));
 });
 installIconHints();
-for (const header of document.querySelectorAll(".side-section > button")) {
+for (const header of document.querySelectorAll(".side-section button[aria-controls][aria-expanded]")) {
   const content = element(header.getAttribute("aria-controls"));
   header.onclick = () => {
     content.hidden = !content.hidden;
     header.setAttribute("aria-expanded", String(!content.hidden));
   };
 }
+element("refresh-workspace-files").onclick = () => {
+  if (!canOpenFolder() || !selected) return;
+  const workspace = selected;
+  void workspace.explorer.refresh().then(ok => {
+    if (ok && selected === workspace && !fileWatchReady) updateFileWatch(true);
+  });
+};
 setupSidebarLayout(document.querySelector(".sidebar-panes"));
 setupSidebarWidth(document.body, element("sidebar-resizer"));
 const list = element("workspaces");
 const tabs = element("work-tabs");
 const panels = element("panels");
 const dialog = element("confirm");
+const recentConversationDialog = element("recent-conversations");
+let recentConversationRequest;
 const archiveDialog = element("skill-archive-dialog");
 const createSkillDialog = element("skill-create-dialog");
 element("skill-archive-cancel").addEventListener("click", () => archiveDialog.close("cancel"));
@@ -212,6 +222,7 @@ function select(workspace, target = workspace?.active) {
     element("no-tabs").hidden = panels.hidden = true;
     element("open-empty").focus();
   }
+  updateFileWatch();
 }
 
 function toggleGlobalSkills() {
@@ -362,27 +373,158 @@ function newTerminal(workspace, savedNumber, codex, projectAgent) {
   });
 }
 
-async function openProjectAgent(workspace, kind, resume) {
+async function openProjectAgent(workspace, kind, resume, recent) {
   closeActionMenu();
-  if (!canOpenFolder() || workspace.startingAgents.has(kind)) return;
+  if (!(recent ? recent.active() : canOpenFolder()) || workspace.startingAgents.has(kind)) return;
   workspace.startingAgents.add(kind);
   report();
   try {
-    const conversation = resume ? await invoke("project_conversation", { id: workspace.id, agent: kind }) : null;
-    if (!canOpenFolder() || workspaces.get(workspace.id) !== workspace) return;
+    const conversation = resume ? await invoke("project_conversation", {
+      id: workspace.id, agent: kind, conversationId: recent?.id ?? null,
+    }) : null;
+    if (!(recent ? recent.active() : canOpenFolder()) || workspaces.get(workspace.id) !== workspace) return;
     if (conversation?.terminal != null) {
       const item = workspace.items.find(item => item.terminalId?.() === conversation.terminal);
       if (!item) throw { key: "agent_menu.conversation_changed" };
+      if (recent) recentConversationDialog.close();
       select(workspace, item);
     } else {
+      if (recent) recentConversationDialog.close();
       select(workspace);
-      await newTerminal(workspace, null, null, { kind, resume: conversation?.id ?? null });
+      await newTerminal(workspace, null, null, {
+        kind, resume: conversation?.id ?? null, fromRecent: Boolean(recent),
+      });
     }
   } catch (error) {
-    report(error);
+    if (!recent) report(error);
+    else if (recent.active()) recent.showError(error);
   } finally {
     workspace.startingAgents.delete(kind);
   }
+}
+
+async function openRecentConversations(workspace) {
+  closeActionMenu();
+  if (!canOpenFolder() || workspaces.get(workspace.id) !== workspace) return;
+  const dialog = recentConversationDialog;
+  const path = element("recent-conversations-project");
+  const status = element("recent-conversations-status");
+  const error = element("recent-conversations-error");
+  const list = element("recent-conversations-list");
+  const request = recentConversationRequest = {};
+  const active = () => dialog.open && recentConversationRequest === request;
+  const showError = detail => {
+    error.hidden = !detail;
+    bindText(error, detail ? () => renderMessage(detail) : "");
+  };
+  path.textContent = workspace.path;
+  list.replaceChildren();
+  showError();
+  status.hidden = false;
+  bindMessage(status, "agent_menu.history_loading");
+  dialog.showModal();
+  let selecting = false;
+  try {
+    const entries = await invoke("recent_project_conversations", { id: workspace.id });
+    if (!active()) return;
+    status.hidden = entries.length > 0;
+    bindMessage(status, "agent_menu.history_empty");
+    for (const entry of entries) {
+      const row = document.createElement("li");
+      const description = () => {
+        const agent = entry.agent === "codex" ? "Codex" : "Claude Code";
+        const when = entry.confirmedAt == null ? t("agent_menu.history_legacy")
+          : new Date(entry.confirmedAt).toLocaleString(document.documentElement.lang);
+        const label = `${agent} · ${when} · ${entry.id.slice(-8)}`;
+        return entry.open ? `${label} · ${t("agent_menu.history_open")}` : label;
+      };
+      const button = document.createElement("button");
+      button.type = "button";
+      const title = () => entry.name ? `${entry.name} · ${description()}` : description();
+      button.onclick = async () => {
+        if (selecting || !active()) return;
+        selecting = true;
+        showError();
+        try {
+          await openProjectAgent(workspace, entry.agent, true, { id: entry.id, active, showError });
+        } finally {
+          selecting = false;
+        }
+      };
+      const edit = document.createElement("button");
+      edit.type = "button";
+      bindMessage(edit, "agent_menu.history_edit_name");
+      const refreshName = () => {
+        bindText(button, title);
+        bindText(edit, () => t("agent_menu.history_edit_name_for", { conversation: title() }), "aria-label");
+      };
+      refreshName();
+      edit.onclick = () => {
+        if (selecting || !active()) return;
+        showError();
+        edit.focus();
+        openRecentConversationName(workspace, entry, description, refreshName);
+      };
+      row.append(button, edit);
+      list.append(row);
+    }
+  } catch (detail) {
+    if (!active()) return;
+    status.hidden = true;
+    showError(detail);
+  }
+}
+
+function openRecentConversationName(workspace, entry, description, refresh) {
+  const dialog = element("recent-conversation-name");
+  const form = dialog.querySelector("form");
+  const fields = form.querySelector("fieldset");
+  const input = element("recent-conversation-name-input");
+  const error = element("recent-conversation-name-error");
+  const remove = element("recent-conversation-name-remove");
+  const cancel = element("recent-conversation-name-cancel");
+  const showError = detail => {
+    error.hidden = !detail;
+    bindText(error, detail ? () => renderMessage(detail) : "");
+  };
+  const saveName = async name => {
+    if (fields.disabled) return;
+    fields.disabled = true;
+    showError();
+    try {
+      entry.name = await invoke("set_recent_conversation_name", {
+        id: workspace.id, agent: entry.agent, conversationId: entry.id, name,
+      });
+      refresh();
+      dialog.close();
+    } catch (detail) {
+      showError(detail);
+      fields.disabled = false;
+      (name === null ? remove : input).focus();
+    }
+  };
+  form.onsubmit = event => {
+    event.preventDefault();
+    void saveName(input.value);
+  };
+  input.onkeydown = event => {
+    if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault();
+      form.requestSubmit();
+    }
+  };
+  remove.onclick = () => void saveName(null);
+  cancel.onclick = () => dialog.close();
+  dialog.oncancel = event => {
+    if (fields.disabled) event.preventDefault();
+  };
+  bindText(element("recent-conversation-name-target"), description);
+  input.value = entry.name ?? "";
+  remove.hidden = !entry.name;
+  fields.disabled = false;
+  showError();
+  dialog.showModal();
+  input.select();
 }
 
 async function openFile(workspace, path, savedTab) {
@@ -399,7 +541,8 @@ async function openFile(workspace, path, savedTab) {
     const draftBase = savedDraft ? { target: savedDraft.target, base: savedDraft.base } : null;
     const doc = await invoke("editor_open", { id: workspace.id, path, draftBase });
     if (!workspaces.has(workspace.id)) return;
-    const item = createEditor(workspace, doc, report, () => updateTab(item), savedDraft);
+    const item = createEditor(workspace, doc, report, () => updateTab(item), savedDraft,
+      target => openFile(workspace, target));
     return addItem(workspace, item, !savedTab && workspace === selected && request === workspace.lastOpen && globalSkillsView.hidden);
   } catch (detail) {
     if (savedTab) throw detail;
@@ -761,7 +904,10 @@ function createWorkspace(folder) {
   close.className = "menu-danger";
   const skills = document.createElement("button");
   bindMessage(skills, "ui.project_skills");
-  addActionGroup(menu.popover, name, terminal, skills, close);
+  const recentConversations = document.createElement("button");
+  bindMessage(recentConversations, "agent_menu.history");
+  recentConversations.onclick = () => void openRecentConversations(workspace);
+  addActionGroup(menu.popover, name, terminal, recentConversations, skills, close);
   for (const [kind, label] of [["codex", "Codex"], ["claude", "Claude Code"]]) {
     const resume = document.createElement("button");
     const fresh = document.createElement("button");
@@ -801,6 +947,7 @@ function createWorkspace(folder) {
   };
   button.onclick = () => select(workspace);
   workspace.dispose = () => {
+    workspace.explorer.dispose();
     for (const entry of workspace.items) {
       entry.dispose?.();
       entry.row.remove();
@@ -1259,6 +1406,29 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) void updateMonitor.checkWhenDue();
 });
 void updateMonitor.checkWhenDue();
+let fileWatchWorkspace;
+let fileWatchRevision = 0;
+let fileWatchReady = false;
+function updateFileWatch(retry = false) {
+  const workspace = !document.hidden && element("trees").getClientRects().length ? selected : undefined;
+  if (workspace === fileWatchWorkspace && !retry) return;
+  fileWatchWorkspace = workspace;
+  fileWatchReady = false;
+  const revision = ++fileWatchRevision;
+  void invoke("watch_workspace_files", { id: workspace?.id ?? null, revision }).then(started => {
+    if (revision !== fileWatchRevision || !started) return;
+    fileWatchReady = true;
+    return workspace.explorer.changed([], true);
+  }).catch(() => {});
+}
+await listen("workspace-files-changed", ({ payload }) => {
+  const workspace = fileWatchWorkspace;
+  if (!workspace || payload.id !== workspace.id || payload.revision !== fileWatchRevision) return;
+  void workspace.explorer.changed(payload.folders, payload.rescan);
+  if (payload.reset) updateFileWatch(true);
+}).catch(report);
+new ResizeObserver(() => updateFileWatch()).observe(element("trees"));
+document.addEventListener("visibilitychange", () => updateFileWatch());
 void restoreLastWorkspace();
 window.addEventListener("compositionstart", () => { composing = true; }, true);
 window.addEventListener("compositionend", () => { composing = false; }, true);

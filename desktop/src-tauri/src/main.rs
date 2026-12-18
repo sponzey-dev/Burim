@@ -18,6 +18,7 @@ mod codex;
 mod codex_resume;
 mod editor;
 mod external_cli;
+mod file_events;
 #[path = "../../../src/i18n.rs"]
 mod i18n;
 mod language;
@@ -52,6 +53,7 @@ struct Desktop {
     quitting: AtomicBool,
     external_stop: Mutex<Option<Sender<()>>>,
     plugin_stop: Mutex<Option<Sender<()>>>,
+    file_events: Mutex<file_events::FileEvents>,
 }
 
 #[derive(Default)]
@@ -223,21 +225,16 @@ impl Workspace {
             if !shell.running()? {
                 continue;
             }
-            let live = match agent {
-                agent_launch::Agent::Codex => {
-                    let reported = shell.resume.reported(shell.pty.as_ref());
-                    let pending = shell
-                        .prompt_has_foreground()
-                        .then_some(shell.pending_codex.as_ref())
-                        .flatten();
-                    reported
-                        .or(pending)
-                        .and_then(|resume| Some((resume.cwd().to_owned(), resume.id.clone()?)))
-                }
-                agent_launch::Agent::Claude => runtime
-                    .and_then(|runtime| runtime.live_claude(id, shell.pty.as_ref()))
-                    .map(|live| (live.cwd, live.session_id)),
-            };
+            let mut live = shell.current_conversation(id, agent, runtime);
+            if live.is_none()
+                && agent == agent_launch::Agent::Codex
+                && shell.prompt_has_foreground()
+            {
+                live = shell
+                    .pending_codex
+                    .as_ref()
+                    .and_then(|resume| Some((resume.cwd().to_owned(), resume.id.clone()?)));
+            }
             if live
                 .as_ref()
                 .is_some_and(|(cwd, id)| cwd == &self.path && id == conversation)
@@ -715,6 +712,24 @@ fn spawn_terminal(
 }
 
 impl Shell {
+    fn current_conversation(
+        &self,
+        terminal: u32,
+        agent: agent_launch::Agent,
+        runtime: Option<&agent_launch::Runtime>,
+    ) -> Option<(PathBuf, String)> {
+        match agent {
+            agent_launch::Agent::Codex => {
+                let resume = self.resume.reported(self.pty.as_ref())?;
+                Some((resume.cwd().to_owned(), resume.id.clone()?))
+            }
+            agent_launch::Agent::Claude => {
+                let live = runtime?.live_claude(terminal, self.pty.as_ref())?;
+                Some((live.cwd, live.session_id))
+            }
+        }
+    }
+
     fn running(&mut self) -> Result<bool, Text> {
         Ok(self.child.try_wait().map_err(message)?.is_none())
     }
@@ -755,9 +770,12 @@ struct TerminalStart {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ProjectAgentRequest {
     kind: agent_launch::Agent,
     resume: Option<String>,
+    #[serde(default)]
+    from_recent: bool,
 }
 
 #[derive(Serialize)]
@@ -771,6 +789,7 @@ fn project_conversation(
     desktop: State<'_, Desktop>,
     id: u32,
     agent: agent_launch::Agent,
+    conversation_id: Option<String>,
 ) -> Result<ProjectConversation, Text> {
     let snapshot = watch::snapshot().map_err(|_| {
         Message::new("agent_menu.conversation_unverified").with("agent", agent.label())
@@ -778,10 +797,55 @@ fn project_conversation(
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let runtime = desktop.agent_launch.lock().map_err(message)?;
     let folder = workspaces.folder_mut(id)?;
-    let conversation = agent_launch::Conversation::latest(&folder.path, agent)?;
+    let conversation = match conversation_id {
+        Some(id) => agent_launch::Conversation::selected(&folder.path, agent, &id)?,
+        None => agent_launch::Conversation::latest(&folder.path, agent)?,
+    };
     let id = conversation.id().to_owned();
     let terminal = folder.conversation_tab(agent, &id, runtime.as_ref(), &snapshot)?;
     Ok(ProjectConversation { terminal, id })
+}
+
+#[tauri::command]
+fn recent_project_conversations(
+    desktop: State<'_, Desktop>,
+    id: u32,
+) -> Result<Vec<agent_launch::RecentConversation>, Text> {
+    use agent_launch::{Agent, Conversation};
+    let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+    let runtime = desktop.agent_launch.lock().map_err(message)?;
+    let folder = workspaces.folder_mut(id)?;
+    let mut recent = Conversation::recent(&folder.path)?;
+    for (&id, shell) in &mut folder.shells {
+        if !matches!(shell.running(), Ok(true)) {
+            continue;
+        }
+        for agent in [Agent::Codex, Agent::Claude] {
+            if let Some((cwd, conversation)) =
+                shell.current_conversation(id, agent, runtime.as_ref())
+                && cwd == folder.path
+                && let Some(entry) = recent
+                    .iter_mut()
+                    .find(|entry| entry.agent == agent && entry.id == conversation)
+            {
+                entry.open = true;
+            }
+        }
+    }
+    Ok(recent)
+}
+
+#[tauri::command]
+fn set_recent_conversation_name(
+    desktop: State<'_, Desktop>,
+    id: u32,
+    agent: agent_launch::Agent,
+    conversation_id: String,
+    name: Option<String>,
+) -> Result<Option<String>, Text> {
+    let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+    let folder = workspaces.folder_mut(id)?;
+    agent_launch::Conversation::set_name(&folder.path, agent, &conversation_id, name.as_deref())
 }
 
 fn shell_command(path: &Path) -> CommandBuilder {
@@ -842,7 +906,11 @@ fn start_terminal(
             return Err(Message::new("agent_menu.start_unavailable").into());
         }
         if let Some(expected) = request.resume {
-            let conversation = Conversation::latest(&path, request.kind)?;
+            let conversation = if request.from_recent {
+                Conversation::selected(&path, request.kind, &expected)?
+            } else {
+                Conversation::latest(&path, request.kind)?
+            };
             if conversation.id() != expected {
                 return Err(Message::new("agent_menu.conversation_changed").into());
             }
@@ -940,7 +1008,7 @@ fn record_codex_resume(
             shell.pending_codex = None;
         }
         if let Some(resume) = recent {
-            agent_launch::remember_codex(&resume);
+            agent_launch::remember_codex(&folder.path, resume);
         }
     }
     Ok(shell.pending_codex.is_some())
@@ -1165,6 +1233,8 @@ fn main() {
             workspace_session::load_workspace_session,
             start_terminal,
             project_conversation,
+            recent_project_conversations,
+            set_recent_conversation_name,
             codex_retry_candidate,
             record_codex_resume,
             close_terminal,
@@ -1183,6 +1253,9 @@ fn main() {
             plugin_alerts::unregister_plugin,
             plugin_alerts::set_plugin_enabled,
             editor::editor_list,
+            file_events::watch_workspace_files,
+            editor::editor_preview_image,
+            editor::editor_preview_open_web,
             editor::editor_open,
             editor::editor_save,
             editor::editor_close,
@@ -1245,6 +1318,9 @@ fn main() {
         .expect("could not launch Burim")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                if let Ok(mut watch) = app.state::<Desktop>().file_events.lock() {
+                    watch.stop();
+                }
                 if let Ok(mut stop) = app.state::<Desktop>().plugin_stop.lock() {
                     stop.take();
                 }

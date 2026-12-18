@@ -33,7 +33,7 @@ pub(crate) fn files(folder: &Path, relative: &Path) -> io::Result<Vec<PathBuf>> 
     Ok(result)
 }
 
-fn resolve(folder: &Path, relative: &Path) -> io::Result<PathBuf> {
+pub(crate) fn resolve(folder: &Path, relative: &Path) -> io::Result<PathBuf> {
     let path = folder.join(relative).canonicalize()?;
     if relative.is_absolute() || !path.starts_with(folder) {
         return Err(io::Error::other(

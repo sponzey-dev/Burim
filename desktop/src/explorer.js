@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { bindMessage, renderMessage } from "./i18n.js";
+import { bindMessage, bindText, renderMessage } from "./i18n.js";
 
 export function fileIcon(name) {
   const dot = name.lastIndexOf(".");
@@ -11,9 +11,35 @@ export function fileIcon(name) {
   return "file";
 }
 
+export function createDirectoryRequest(read, apply, fail) {
+  let revision = 0;
+  const load = async () => {
+    const request = ++revision;
+    try {
+      const entries = await read();
+      if (request !== revision) return false;
+      apply(entries);
+      return true;
+    } catch (error) {
+      if (request === revision) fail(error);
+      return false;
+    }
+  };
+  load.invalidate = () => { revision++; };
+  return load;
+}
+
 export function createExplorer(root, id, open) {
   let selected;
+  let refreshing;
+  let changing;
+  let rescan = false;
+  const changedFolders = new Set();
   const rows = new Map();
+  const status = document.createElement("p");
+  status.setAttribute("role", "status");
+  status.hidden = true;
+
   function mark(path) {
     if (!path) return;
     rows.get(selected)?.removeAttribute("aria-current");
@@ -21,70 +47,208 @@ export function createExplorer(root, id, open) {
     rows.get(path)?.setAttribute("aria-current", "true");
   }
 
-  async function load(parent, path, depth) {
-    parent.setAttribute("aria-busy", "true");
-    try {
-      const entries = await invoke("editor_list", { id, path });
-      const fragment = document.createDocumentFragment();
-      for (const entry of entries.sort((a, b) => Number(b.directory) - Number(a.directory))) {
-        const button = document.createElement("button");
-        button.className = "tree-row";
-        const name = entry.path.split("/").at(-1);
-        const icon = document.createElement("span");
-        icon.className = `tree-icon ${entry.directory ? "tree-folder" : fileIcon(name)}`;
-        icon.setAttribute("aria-hidden", "true");
-        const label = document.createElement("span");
-        label.className = "tree-label";
-        label.textContent = name;
-        button.append(icon, label);
-        button.title = entry.path;
-        button.dataset.path = entry.path;
-        rows.set(entry.path, button);
-        fragment.append(button);
-        if (!entry.directory) {
-          button.onclick = () => open(entry.path);
-          if (selected === entry.path) mark(selected);
-          continue;
-        }
-        const group = document.createElement("div");
-        group.className = "tree-group";
-        group.style.setProperty("--tree-depth", depth + 1);
-        group.hidden = true;
-        fragment.append(group);
-        button.setAttribute("aria-expanded", "false");
-        button.onclick = () => {
-          group.hidden = !group.hidden;
-          button.setAttribute("aria-expanded", String(!group.hidden));
-          if (!group.hidden && !group.childElementCount && !group.hasAttribute("aria-busy")) {
-            void load(group, entry.path, depth + 1);
+  function branch(parent, path, depth) {
+    const current = { parent, children: new Map(), stale: true };
+    let notice;
+    function message(key, error) {
+      notice?.remove();
+      notice = document.createElement("div");
+      const detail = document.createElement("p");
+      notice.append(detail);
+      if (!error) bindMessage(detail, key);
+      else {
+        bindText(detail, () => renderMessage(error));
+        const retry = document.createElement("button");
+        retry.className = "tree-retry";
+        bindMessage(retry, "ui.retry_tree", { path: path || "/" });
+        retry.onclick = () => void load(current, true);
+        notice.append(retry);
+      }
+      parent.append(notice);
+    }
+    current.read = createDirectoryRequest(
+      () => invoke("editor_list", { id, path }),
+      entries => {
+        if (current.disposed) return;
+        current.stale = false;
+        notice?.remove();
+        notice = undefined;
+        const { children } = current;
+        const next = new Map();
+        const focused = document.activeElement;
+        for (const entry of entries) {
+          const node = children.get(entry.path);
+          if (node && Boolean(node.folder) !== entry.directory) {
+            remove(node);
+            children.delete(entry.path);
           }
-        };
-      }
-      if (!entries.length) {
-        const empty = document.createElement("p");
-        bindMessage(empty, "ui.empty_folder");
-        fragment.append(empty);
-      }
-      parent.replaceChildren(fragment);
-    } catch (error) {
-      const reason = document.createElement("p");
-      reason.textContent = renderMessage(error);
-      const retry = document.createElement("button");
-      retry.className = "tree-retry";
-      bindMessage(retry, "ui.retry_tree", { path: path || "/" });
-      retry.onclick = () => {
-        retry.disabled = true;
-        void load(parent, path, depth);
-      };
-      parent.replaceChildren(reason, retry);
-    } finally {
-      parent.removeAttribute("aria-busy");
+        }
+        let position = parent.firstChild;
+        for (const entry of entries.sort((a, b) => Number(b.directory) - Number(a.directory))) {
+          const node = children.get(entry.path) ?? row(entry, depth);
+          next.set(entry.path, node);
+          for (const item of [node.button, node.folder?.parent].filter(Boolean)) {
+            if (item !== position) parent.insertBefore(item, position);
+            position = item.nextSibling;
+          }
+        }
+        for (const [entry, node] of children) {
+          if (!next.has(entry)) remove(node);
+        }
+        current.children = next;
+        if (!entries.length) message("ui.empty_folder");
+        if (focused?.isConnected && parent.contains(focused) && focused !== document.activeElement) {
+          focused.focus({ preventScroll: true });
+        }
+      },
+      error => {
+        if (current.disposed) return;
+        current.stale = true;
+        message(null, error);
+      },
+    );
+    return current;
+  }
+
+  function row(entry, depth) {
+    const button = document.createElement("button");
+    button.className = "tree-row";
+    const name = entry.path.split("/").at(-1);
+    const icon = document.createElement("span");
+    icon.className = `tree-icon ${entry.directory ? "tree-folder" : fileIcon(name)}`;
+    icon.setAttribute("aria-hidden", "true");
+    const label = document.createElement("span");
+    label.className = "tree-label";
+    label.textContent = name;
+    button.append(icon, label);
+    button.title = entry.path;
+    button.dataset.path = entry.path;
+    rows.set(entry.path, button);
+    if (!entry.directory) {
+      button.onclick = () => open(entry.path);
+      if (selected === entry.path) mark(selected);
+      return { button };
+    }
+    const group = document.createElement("div");
+    group.className = "tree-group";
+    group.style.setProperty("--tree-depth", depth + 1);
+    group.hidden = true;
+    const folder = branch(group, entry.path, depth + 1);
+    button.setAttribute("aria-expanded", "false");
+    button.onclick = () => {
+      group.hidden = !group.hidden;
+      button.setAttribute("aria-expanded", String(!group.hidden));
+      if (!group.hidden) void refreshVisible(folder, false);
+    };
+    return { button, folder };
+  }
+
+  function remove(node) {
+    rows.delete(node.button.dataset.path);
+    node.button.remove();
+    if (node.folder) {
+      disposeBranch(node.folder);
+      node.folder.parent.remove();
     }
   }
 
-  root.onkeydown = event => {
+  function disposeBranch(current) {
+    current.disposed = true;
+    for (const node of current.children.values()) remove(node);
+  }
+
+  function load(current, force = false) {
+    if (current.disposed) return Promise.resolve(false);
+    if (current.pending && !force) return current.pending;
+    current.parent.setAttribute("aria-busy", "true");
+    const pending = current.read().finally(() => {
+      if (current.pending !== pending) return;
+      current.pending = undefined;
+      current.parent.removeAttribute("aria-busy");
+    });
+    current.pending = pending;
+    return pending;
+  }
+
+  function invalidate(current) {
+    current.stale = true;
+    current.read.invalidate();
+    current.pending = undefined;
+    current.parent.removeAttribute("aria-busy");
+    for (const node of current.children.values()) if (node.folder) invalidate(node.folder);
+  }
+
+  async function refreshVisible(current, force = true) {
+    if (current.disposed) return false;
+    if ((force || current.stale) && !await load(current, force)) return false;
+    const visible = [...current.children.values()].flatMap(({ folder }) =>
+      folder && !folder.parent.hidden ? [refreshVisible(folder, force)] : []);
+    return (await Promise.all(visible)).every(Boolean);
+  }
+
+  const tree = document.createElement("div");
+  root.append(status, tree);
+  const top = branch(tree, "", 0);
+
+  function refresh() {
+    if (refreshing) return refreshing;
+    status.hidden = false;
+    bindMessage(status, "editor.files_refreshing");
+    invalidate(top);
+    refreshing = refreshVisible(top).then(ok => {
+      bindMessage(status, ok ? "editor.files_refreshed" : "editor.files_refresh_failed");
+      return ok;
+    }).finally(() => { refreshing = undefined; });
+    return refreshing;
+  }
+
+  function visibleFolder(path) {
+    let folder = top;
+    let key = "";
+    for (const part of path ? path.split("/") : []) {
+      key = key ? `${key}/${part}` : part;
+      folder = folder.children.get(key)?.folder;
+      if (!folder) return undefined;
+      if (folder.parent.hidden) {
+        invalidate(folder);
+        return undefined;
+      }
+    }
+    return folder;
+  }
+
+  async function drainChanges() {
+    while (!top.disposed && (rescan || changedFolders.size)) {
+      if (refreshing) await refreshing;
+      const all = rescan;
+      const folders = [...changedFolders].sort((a, b) => a.split("/").length - b.split("/").length);
+      rescan = false;
+      changedFolders.clear();
+      if (all) {
+        invalidate(top);
+        await refreshVisible(top);
+      } else {
+        for (const path of folders) {
+          const folder = visibleFolder(path);
+          if (folder) await load(folder, true);
+        }
+      }
+    }
+  }
+
+  function changed(folders, all = false) {
+    for (const folder of folders) changedFolders.add(folder);
+    rescan ||= all;
+    changing ??= drainChanges().finally(() => {
+      changing = undefined;
+      if (!top.disposed && (rescan || changedFolders.size)) return changed([]);
+    });
+    return changing;
+  }
+
+  tree.onkeydown = event => {
     const current = event.target;
-    const visible = Array.from(root.querySelectorAll("button")).filter(row => row.clientHeight);
+    const visible = Array.from(tree.querySelectorAll("button")).filter(row => row.clientHeight);
     const index = visible.indexOf(current);
     if (index < 0 || event.isComposing) return;
     const expanded = current.getAttribute("aria-expanded");
@@ -98,7 +262,7 @@ export function createExplorer(root, id, open) {
         break;
       case "ArrowLeft":
         if (expanded === "true") current.click();
-        else if (current.parentElement !== root) next = current.parentElement.previousElementSibling;
+        else if (current.parentElement !== tree) next = current.parentElement.previousElementSibling;
         break;
       case "Home": next = visible[0]; break;
       case "End": next = visible.at(-1); break;
@@ -107,6 +271,6 @@ export function createExplorer(root, id, open) {
     event.preventDefault();
     next?.focus();
   };
-  void load(root, "", 0);
-  return { mark };
+  void load(top);
+  return { mark, refresh, changed, dispose: () => disposeBranch(top) };
 }

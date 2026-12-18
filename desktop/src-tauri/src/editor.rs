@@ -125,7 +125,9 @@ mod tests {
     }
 }
 use std::path::{Path, PathBuf};
+use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::State;
@@ -257,6 +259,16 @@ pub(super) fn editor_list(
     id: u32,
     path: PathBuf,
 ) -> Result<Vec<Entry>, Text> {
+    if cfg!(debug_assertions) && std::env::var_os("BURIM_FILE_WATCH_PROBE").is_some() {
+        eprintln!(
+            "file-tree-list {id} {}",
+            if path.as_os_str().is_empty() {
+                "root"
+            } else {
+                "branch"
+            }
+        );
+    }
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let folder = &workspaces.folder_mut(id)?.path;
     document::files(folder, &path)
@@ -272,6 +284,100 @@ pub(super) fn editor_list(
             Ok(Entry { path, directory })
         })
         .collect()
+}
+
+fn image_data(root: &Path, path: &Path) -> Option<String> {
+    const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+    let target = document::resolve(root, path).ok()?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&target)
+        .ok()?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::{ffi::CStr, os::fd::AsRawFd, os::unix::ffi::OsStrExt};
+        let mut actual = [0; libc::MAXPATHLEN as usize];
+        // Confirm the open descriptor still refers to the resolved file before reading bytes.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, actual.as_mut_ptr()) } == -1
+            || CStr::from_bytes_until_nul(&actual).ok()?.to_bytes() != target.as_os_str().as_bytes()
+        {
+            return None;
+        }
+    }
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "image/webp"
+    } else {
+        return None;
+    };
+    Some(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+}
+
+#[cfg(test)]
+#[test]
+fn preview_image_checks_workspace_and_image_bytes() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap();
+    let png = b"\x89PNG\r\n\x1a\n";
+    fs::write(root.join("valid.png"), png).unwrap();
+    fs::write(root.join("html.png"), "<img>").unwrap();
+    fs::write(outside.path().join("external.png"), png).unwrap();
+    symlink(outside.path().join("external.png"), root.join("link.png")).unwrap();
+    assert!(
+        image_data(&root, Path::new("valid.png"))
+            .unwrap()
+            .starts_with("data:image/png;base64,")
+    );
+    assert!(image_data(&root, Path::new("html.png")).is_none());
+    assert!(image_data(&root, Path::new("link.png")).is_none());
+    assert!(image_data(&root, &outside.path().join("external.png")).is_none());
+}
+
+#[tauri::command]
+pub(super) async fn editor_preview_image(
+    desktop: State<'_, Desktop>,
+    id: u32,
+    path: PathBuf,
+) -> Result<Option<String>, Text> {
+    let root = desktop
+        .workspaces
+        .lock()
+        .map_err(message)?
+        .folder_mut(id)?
+        .path
+        .clone();
+    tauri::async_runtime::spawn_blocking(move || image_data(&root, &path))
+        .await
+        .map_err(message)
+}
+
+#[tauri::command]
+pub(super) async fn editor_preview_open_web(url: String) -> Result<(), Text> {
+    let web = tauri::Url::parse(&url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+        .ok_or_else(|| Message::new("editor.preview_web_blocked"))?;
+    super::about::open_in_browser(web.to_string()).await
 }
 
 #[tauri::command]

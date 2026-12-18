@@ -4,13 +4,16 @@ fn main() {
         println!("cargo:rerun-if-changed=src/notifications.m");
         println!("cargo:rerun-if-changed=src/app_quit.m");
         println!("cargo:rerun-if-changed=src/window_appearance.m");
+        println!("cargo:rerun-if-changed=src/file_events.m");
         println!("cargo:rustc-link-lib=framework=UserNotifications");
         println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=CoreServices");
         cc::Build::new()
             .files([
                 "src/app_quit.m",
                 "src/notifications.m",
                 "src/window_appearance.m",
+                "src/file_events.m",
             ])
             .flag("-fobjc-arc")
             .compile("burim_macos");

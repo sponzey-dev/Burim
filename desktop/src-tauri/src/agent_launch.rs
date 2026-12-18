@@ -100,7 +100,7 @@ impl Runtime {
     }
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Agent {
     Codex,
@@ -180,26 +180,125 @@ pub(super) enum Conversation {
     Claude(ClaudeSession),
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RecentConversation {
+    pub(super) agent: Agent,
+    pub(super) id: String,
+    confirmed_at: Option<i64>,
+    name: Option<String>,
+    pub(super) open: bool,
+}
+
 impl Conversation {
     pub(super) fn latest(root: &Path, agent: Agent) -> Result<Self, Text> {
-        let missing = || Message::new("agent_menu.no_conversation").with("agent", agent.label());
-        match agent {
-            Agent::Codex => read_record::<Resume>(root, agent)
-                .filter(|resume| {
-                    resume.cwd() == root && resume.id.as_deref().is_some_and(session_id)
-                })
-                .map(Self::Codex)
-                .ok_or_else(|| missing().into()),
-            Agent::Claude => {
-                let session = read_record::<ClaudeSession>(root, agent)
-                    .filter(|session| session.cwd == root && session_id(&session.session_id))
-                    .ok_or_else(missing)?;
-                if claude_transcript(&session).is_none() {
-                    return Err(Message::new("agent_menu.conversation_missing").into());
+        let saved = match agent {
+            Agent::Codex => read_record(root, agent, false).map(Self::Codex),
+            Agent::Claude => read_record(root, agent, false).map(Self::Claude),
+        };
+        saved
+            .filter(|saved| saved.valid_id(root).is_some())
+            .ok_or_else(|| Message::new("agent_menu.no_conversation").with("agent", agent.label()))?
+            .verify()
+    }
+
+    pub(super) fn selected(root: &Path, agent: Agent, id: &str) -> Result<Self, Text> {
+        Self::records(root, agent)?
+            .into_iter()
+            .find(|entry| entry.record.valid_id(root) == Some(id))
+            .ok_or_else(|| Message::new("agent_menu.conversation_missing"))?
+            .record
+            .verify()
+    }
+
+    pub(super) fn recent(root: &Path) -> Result<Vec<RecentConversation>, Text> {
+        let mut recent = Vec::new();
+        for agent in [Agent::Codex, Agent::Claude] {
+            for entry in Self::records(root, agent)? {
+                if let Some(id) = entry.record.valid_id(root) {
+                    recent.push(RecentConversation {
+                        agent,
+                        id: id.to_owned(),
+                        confirmed_at: entry.confirmed_at,
+                        name: entry.name,
+                        open: false,
+                    });
                 }
-                Ok(Self::Claude(session))
             }
         }
+        recent.sort_by_key(|entry| std::cmp::Reverse(entry.confirmed_at));
+        Ok(recent)
+    }
+
+    pub(super) fn set_name(
+        root: &Path,
+        agent: Agent,
+        id: &str,
+        name: Option<&str>,
+    ) -> Result<Option<String>, Text> {
+        let name = name.map(str::trim);
+        if name == Some("") {
+            return Err(Message::new("agent_menu.history_name_required").into());
+        }
+        if !session_id(id) {
+            return Err(Message::new("agent_menu.conversation_missing").into());
+        }
+        let path = record_path(root, agent)
+            .ok_or_else(|| Message::new("agent_menu.history_name_save_failed"))?;
+        let result = match agent {
+            Agent::Codex => set_name(
+                &path,
+                |entry: &Resume| entry.cwd() == root && entry.id.as_deref() == Some(id),
+                name,
+            ),
+            Agent::Claude => set_name(
+                &path,
+                |entry: &ClaudeSession| entry.cwd == root && entry.session_id == id,
+                name,
+            ),
+        };
+        result.map_err(|error| {
+            let key = if error.kind() == io::ErrorKind::NotFound {
+                "agent_menu.conversation_missing"
+            } else {
+                "agent_menu.history_name_save_failed"
+            };
+            Message::new(key)
+        })?;
+        Ok(name.map(str::to_owned))
+    }
+
+    fn records(root: &Path, agent: Agent) -> Result<Vec<Confirmation<Self>>, Text> {
+        let path = record_path(root, agent)
+            .ok_or_else(|| Message::new("agent_menu.history_unavailable"))?;
+        let records = match agent {
+            Agent::Codex => History::read(&path).map(|history| history.into_entries(Self::Codex)),
+            Agent::Claude => History::read(&path).map(|history| history.into_entries(Self::Claude)),
+        };
+        records.or_else(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                Ok(Vec::new())
+            } else {
+                Err(Message::new("agent_menu.history_unavailable").into())
+            }
+        })
+    }
+
+    fn valid_id(&self, root: &Path) -> Option<&str> {
+        let (cwd, id) = match self {
+            Self::Codex(resume) => (resume.cwd(), resume.id.as_deref()?),
+            Self::Claude(session) => (session.cwd.as_path(), session.session_id.as_str()),
+        };
+        (cwd == root && session_id(id)).then_some(id)
+    }
+
+    fn verify(self) -> Result<Self, Text> {
+        if let Self::Claude(session) = &self
+            && claude_transcript(session).is_none()
+        {
+            return Err(Message::new("agent_menu.conversation_missing").into());
+        }
+        Ok(self)
     }
 
     pub(super) fn id(&self) -> &str {
@@ -235,14 +334,134 @@ fn write_record(path: &Path, value: &impl Serialize) -> io::Result<()> {
     Ok(())
 }
 
-fn read_record<T: DeserializeOwned>(path: &Path, agent: Agent) -> Option<T> {
-    let file = File::open(record_path(path, agent)?).ok()?;
-    serde_json::from_reader(file.take(16 * 1024)).ok()
+fn read_record<T: DeserializeOwned>(path: &Path, agent: Agent, nested: bool) -> Option<T> {
+    let path = record_path(path, agent)?;
+    if nested && let Ok(record) = History::<T>::read(&nested_record_path(&path)) {
+        return Some(record.latest);
+    }
+    let history = History::<T>::read(&path).ok()?;
+    Some(history.latest)
 }
 
-pub(super) fn remember_codex(resume: &Resume) {
+fn nested_record_path(path: &Path) -> PathBuf {
+    // A subfolder can also be registered as a workspace in its own right.
+    path.with_extension("shell.json")
+}
+
+fn set_name<T: Serialize + DeserializeOwned>(
+    path: &Path,
+    matches: impl Fn(&T) -> bool,
+    name: Option<&str>,
+) -> io::Result<()> {
+    let _guard = lock_history(path)?;
+    let mut history = History::<T>::read(path)?;
+    let saved = if matches(&history.latest) {
+        &mut history.name
+    } else {
+        &mut history
+            .previous
+            .iter_mut()
+            .find(|entry| matches(&entry.record))
+            .ok_or(io::ErrorKind::NotFound)?
+            .name
+    };
+    *saved = name.map(str::to_owned);
+    write_record(path, &history)
+}
+
+#[derive(Deserialize, Serialize)]
+struct Confirmation<T> {
+    record: T,
+    confirmed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct History<T> {
+    // Keep the existing last record at the top level. Legacy files contain just these fields.
+    #[serde(flatten)]
+    latest: T,
+    #[serde(default)]
+    confirmed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
+    previous: Vec<Confirmation<T>>,
+}
+
+impl<T: DeserializeOwned> History<T> {
+    fn read(path: &Path) -> io::Result<Self> {
+        Ok(serde_json::from_reader(std::io::BufReader::new(
+            File::open(path)?,
+        ))?)
+    }
+
+    fn into_entries<U>(self, wrap: impl Fn(T) -> U) -> Vec<Confirmation<U>> {
+        std::iter::once(Confirmation {
+            record: self.latest,
+            confirmed_at: self.confirmed_at,
+            name: self.name,
+        })
+        .chain(self.previous)
+        .map(|entry| Confirmation {
+            record: wrap(entry.record),
+            confirmed_at: entry.confirmed_at,
+            name: entry.name,
+        })
+        .collect()
+    }
+}
+
+fn lock_history(path: &Path) -> io::Result<File> {
+    // Claude hooks and the desktop process can update the same history concurrently.
+    let guard = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    lock(&guard, libc::LOCK_EX)?;
+    Ok(guard)
+}
+
+fn remember<T: Serialize + DeserializeOwned>(
+    path: &Path,
+    latest: T,
+    id: impl Fn(&T) -> Option<&str>,
+) -> io::Result<()> {
+    fs::create_dir_all(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    let _guard = lock_history(path)?;
+    let (previous, name) = match History::read(path) {
+        Ok(history) => {
+            let mut entries = history.into_entries(std::convert::identity);
+            let name = entries
+                .iter_mut()
+                .find(|entry| id(&entry.record) == id(&latest))
+                .and_then(|entry| entry.name.take());
+            entries.retain(|entry| id(&entry.record) != id(&latest));
+            (entries, name)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), None),
+        Err(error) => return Err(error),
+    };
+    write_record(
+        path,
+        &History {
+            latest,
+            confirmed_at: Some(chrono::Utc::now().timestamp_millis()),
+            name,
+            previous,
+        },
+    )
+}
+
+pub(super) fn remember_codex(root: &Path, resume: Resume) {
     if let Some(path) = record_path(resume.cwd(), Agent::Codex) {
-        let _ = write_record(&path, resume);
+        if resume.cwd() == root {
+            let _ = remember(&path, resume, |entry| entry.id.as_deref());
+        } else {
+            let _ = write_record(&nested_record_path(&path), &resume);
+        }
     }
 }
 
@@ -347,7 +566,8 @@ fn claude_hook() {
     let Ok(cwd) = session.cwd.canonicalize() else {
         return;
     };
-    if !cwd.starts_with(PathBuf::from(root)) || !session_id(&session.session_id) {
+    let root = PathBuf::from(root);
+    if !cwd.starts_with(&root) || !session_id(&session.session_id) {
         return;
     }
     if hook_event_name == "SessionStart" {
@@ -366,7 +586,11 @@ fn claude_hook() {
     session.cwd = cwd;
     session.transcript_path = transcript;
     if let Some(path) = record_path(&session.cwd, Agent::Claude) {
-        let _ = write_record(&path, &session);
+        if session.cwd == root {
+            let _ = remember(&path, session, |entry| Some(entry.session_id.as_str()));
+        } else {
+            let _ = write_record(&nested_record_path(&path), &session);
+        }
     }
 }
 
@@ -418,7 +642,7 @@ fn configure_resume(command: &mut Command, agent: Agent, cwd: &Path, root: &Path
     }
     match agent {
         Agent::Codex if solo => {
-            let Some(resume) = read_record::<Resume>(cwd, agent) else {
+            let Some(resume) = read_record::<Resume>(cwd, agent, cwd != root) else {
                 return;
             };
             let Ok(saved) = resume.command(root) else {
@@ -430,7 +654,7 @@ fn configure_resume(command: &mut Command, agent: Agent, cwd: &Path, root: &Path
         }
         Agent::Claude => {
             if solo
-                && let Some(session) = read_record::<ClaudeSession>(cwd, agent)
+                && let Some(session) = read_record::<ClaudeSession>(cwd, agent, cwd != root)
                 && session.cwd == cwd
                 && claude_transcript(&session).is_some()
             {
@@ -536,6 +760,162 @@ pub(super) fn handle_args() -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug, Deserialize, Serialize)]
+    struct TestRecord {
+        id: String,
+    }
+
+    fn record(id: &str) -> TestRecord {
+        TestRecord { id: id.to_owned() }
+    }
+
+    fn confirm(path: &Path, id: &str) -> io::Result<()> {
+        remember(path, record(id), |entry| Some(entry.id.as_str()))
+    }
+
+    fn name(path: &Path, id: &str, value: Option<&str>) -> io::Result<()> {
+        set_name(path, |entry: &TestRecord| entry.id == id, value)
+    }
+
+    #[test]
+    fn names_update_only_the_matching_record_without_reordering_or_reconfirming_it() {
+        let storage = tempfile::tempdir().unwrap();
+        let path = storage.path().join("history.json");
+        write_record(&path, &record("legacy")).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert_eq!(
+            name(&path, "missing", Some("Other")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        name(&path, "legacy", Some("결제 오류 확인")).unwrap();
+        confirm(&path, "second").unwrap();
+        let latest = History::<TestRecord>::read(&path).unwrap().confirmed_at;
+        name(&path, "legacy", Some("Payment fix")).unwrap();
+        name(&path, "second", Some("Tests")).unwrap();
+        let saved: serde_json::Value = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+        assert_eq!(saved["id"], "second");
+        assert_eq!(saved["confirmed_at"], latest.unwrap());
+        assert_eq!(saved["name"], "Tests");
+        assert_eq!(saved["previous"][0]["record"]["id"], "legacy");
+        assert!(saved["previous"][0]["confirmed_at"].is_null());
+        assert_eq!(saved["previous"][0]["name"], "Payment fix");
+
+        confirm(&path, "legacy").unwrap();
+        let saved: serde_json::Value = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+        assert_eq!(saved["name"], "Payment fix");
+        assert_eq!(saved["previous"][0]["name"], "Tests");
+        name(&path, "legacy", None).unwrap();
+        let saved: serde_json::Value = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+        assert!(saved.get("name").is_none());
+        assert_eq!(saved["previous"][0]["name"], "Tests");
+    }
+
+    #[test]
+    fn concurrent_name_change_and_confirmations_preserve_both_updates() {
+        let storage = tempfile::tempdir().unwrap();
+        let path = storage.path().join("history.json");
+        confirm(&path, "one").unwrap();
+        let barrier = std::sync::Barrier::new(3);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                barrier.wait();
+                name(&path, "one", Some("First task")).unwrap();
+            });
+            for id in ["one", "two"] {
+                let barrier = &barrier;
+                let path = &path;
+                threads.spawn(move || {
+                    barrier.wait();
+                    confirm(path, id).unwrap();
+                });
+            }
+        });
+        let saved: serde_json::Value = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+        assert_eq!(saved["previous"].as_array().unwrap().len(), 1);
+        let recorded_name = if saved["id"] == "one" {
+            assert_eq!(saved["previous"][0]["record"]["id"], "two");
+            &saved["name"]
+        } else {
+            assert_eq!(saved["id"], "two");
+            assert_eq!(saved["previous"][0]["record"]["id"], "one");
+            &saved["previous"][0]["name"]
+        };
+        assert_eq!(recorded_name, "First task");
+    }
+
+    #[test]
+    fn retains_legacy_record_and_refreshes_an_existing_id_without_duplicates() {
+        let storage = tempfile::tempdir().unwrap();
+        let path = storage.path().join("history.json");
+        write_record(&path, &record("legacy")).unwrap();
+        let legacy = History::<TestRecord>::read(&path).unwrap();
+        assert_eq!(legacy.latest.id, "legacy");
+        assert!(legacy.confirmed_at.is_none());
+
+        confirm(&path, "first").unwrap();
+        confirm(&path, "second").unwrap();
+        confirm(&path, "first").unwrap();
+
+        let history = History::<TestRecord>::read(&path).unwrap();
+        assert_eq!(history.latest.id, "first");
+        assert!(history.confirmed_at.is_some());
+        assert_eq!(history.previous.len(), 2);
+        assert_eq!(history.previous[0].record.id, "second");
+        assert_eq!(history.previous[1].record.id, "legacy");
+        assert!(history.previous[1].confirmed_at.is_none());
+        let old_reader: TestRecord = serde_json::from_reader(File::open(path).unwrap()).unwrap();
+        assert_eq!(old_reader.id, "first");
+    }
+
+    #[test]
+    fn concurrent_writers_keep_both_confirmed_ids() {
+        let storage = tempfile::tempdir().unwrap();
+        let path = storage.path().join("history.json");
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            for id in ["one", "two"] {
+                let path = &path;
+                let barrier = &barrier;
+                threads.spawn(move || {
+                    barrier.wait();
+                    confirm(path, id).unwrap();
+                });
+            }
+        });
+        let mut ids = History::<TestRecord>::read(&path)
+            .unwrap()
+            .into_entries(|entry| entry.id)
+            .into_iter()
+            .map(|entry| entry.record)
+            .collect::<Vec<_>>();
+        ids.sort();
+        assert_eq!(ids, ["one", "two"]);
+    }
+
+    #[test]
+    fn failed_replacement_leaves_the_last_good_history_readable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let storage = tempfile::tempdir().unwrap();
+        let path = storage.path().join("history.json");
+        confirm(&path, "one").unwrap();
+        confirm(&path, "two").unwrap();
+        name(&path, "one", Some("First task")).unwrap();
+        let before = fs::read(&path).unwrap();
+        let permissions = storage.path().metadata().unwrap().permissions();
+        fs::set_permissions(storage.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let result = confirm(&path, "three");
+        let rename = name(&path, "one", Some("Unsaved"));
+        fs::set_permissions(storage.path(), permissions).unwrap();
+        assert!(result.is_err());
+        assert!(rename.is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let saved = History::<TestRecord>::read(&path).unwrap();
+        assert_eq!(saved.latest.id, "two");
+        assert_eq!(saved.previous[0].record.id, "one");
+    }
 
     #[test]
     fn only_the_first_launch_for_the_project_and_agent_can_resume() {

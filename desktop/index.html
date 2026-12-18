@@ -18,7 +18,10 @@
         <ul id="workspaces" data-sidebar-pane="1" data-resize-label="sidebar.resize_workspaces" aria-label="Open folders" data-i18n-aria="ui.open_folders"></ul>
         <div class="sidebar-divider" role="separator" aria-orientation="horizontal" tabindex="0" hidden></div>
         <section id="explorer" class="side-section" data-sidebar-pane="2" data-resize-label="sidebar.resize_files" hidden>
-          <button aria-expanded="true" aria-controls="trees" data-i18n="editor.workspace_files">Workspace files</button>
+          <div class="side-section-header">
+            <button aria-expanded="true" aria-controls="trees" data-i18n="editor.workspace_files">Workspace files</button>
+            <button id="refresh-workspace-files" type="button" aria-label="Refresh workspace files"></button>
+          </div>
           <div id="trees"></div>
         </section>
         <div class="sidebar-divider" role="separator" aria-orientation="horizontal" tabindex="0" hidden></div>
@@ -113,6 +116,32 @@
           <button id="notify-allow" type="button" hidden data-i18n="notifications.allow">Allow Notifications</button>
           <button value="close" data-i18n="notifications.close">Close</button>
         </div>
+      </form>
+    </dialog>
+    <dialog id="recent-conversations" aria-labelledby="recent-conversations-title" aria-describedby="recent-conversations-project">
+      <h2 id="recent-conversations-title" data-i18n="agent_menu.history">Recent conversations</h2>
+      <p id="recent-conversations-project"></p>
+      <p id="recent-conversations-status" role="status"></p>
+      <p id="recent-conversations-error" role="alert" hidden></p>
+      <ul id="recent-conversations-list"></ul>
+      <form method="dialog" class="dialog-buttons">
+        <button autofocus data-i18n="notifications.close">Close</button>
+      </form>
+    </dialog>
+    <dialog id="recent-conversation-name" aria-labelledby="recent-conversation-name-title">
+      <form>
+        <h2 id="recent-conversation-name-title" data-i18n="agent_menu.history_edit_name_title">Edit conversation name</h2>
+        <p id="recent-conversation-name-target"></p>
+        <p id="recent-conversation-name-error" role="alert" hidden></p>
+        <fieldset>
+          <label for="recent-conversation-name-input" data-i18n="agent_menu.history_name_label">Conversation name</label>
+          <input id="recent-conversation-name-input" type="text" required autofocus>
+          <div class="dialog-buttons">
+            <button id="recent-conversation-name-remove" type="button" data-i18n="agent_menu.history_remove_name">Remove name</button>
+            <button id="recent-conversation-name-cancel" type="button" data-i18n="ui.cancel">Cancel</button>
+            <button type="submit" data-i18n="ui.save">Save</button>
+          </div>
+        </fieldset>
       </form>
     </dialog>
     <dialog id="confirm">
