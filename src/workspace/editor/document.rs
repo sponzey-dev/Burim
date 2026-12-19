@@ -52,7 +52,7 @@ pub(crate) fn read_text(path: &Path) -> io::Result<String> {
     Ok(text)
 }
 
-fn validate_text(text: &str) -> io::Result<()> {
+pub(crate) fn validate_text(text: &str) -> io::Result<()> {
     if text
         .chars()
         .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))

@@ -13,6 +13,7 @@ const MODES: [(&str, Mode); 3] = [
     ("language-en", Mode::En),
 ];
 pub(super) const SELECT_ALL_ID: &str = "select-all-input";
+pub(super) const CONVERSATION_QUICK_OPEN_ID: &str = "quick-open-conversation";
 
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct Selection {
@@ -30,10 +31,13 @@ struct LanguageMenu {
     submenu: Submenu<Wry>,
     options: [CheckMenuItem<Wry>; 3],
     about: MenuItem<Wry>,
+    editor_settings: MenuItem<Wry>,
     check_for_updates: MenuItem<Wry>,
     notifications: MenuItem<Wry>,
     quit: MenuItem<Wry>,
     select_all: MenuItem<Wry>,
+    quick_open: MenuItem<Wry>,
+    conversation_quick_open: MenuItem<Wry>,
     app_name: String,
 }
 
@@ -100,7 +104,11 @@ impl LanguageMenu {
         }
         self.quit.set_text(state.locale.text("app.quit"))?;
         self.select_all.set_text(state.locale.text("ui.select_all"))?;
+        self.quick_open.set_text(state.locale.text("quick_open.title"))?;
+        self.conversation_quick_open
+            .set_text(state.locale.text("conversation_quick_open.title"))?;
         self.notifications.set_text(state.locale.text("notifications.settings"))?;
+        self.editor_settings.set_text(state.locale.text("editor.settings_menu"))?;
         self.check_for_updates.set_text(state.locale.text("update.menu"))?;
         self.about.set_text(
             state
@@ -117,6 +125,23 @@ pub(super) fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let menu = Menu::default(app)?;
     let items = menu.items()?;
     let application = items[0].as_submenu_unchecked();
+    let file = items[1].as_submenu_unchecked();
+    let quick_open = MenuItem::with_id(
+        app,
+        crate::editor_quick_open::MENU_ID,
+        state.locale.text("quick_open.title"),
+        true,
+        Some("Cmd+P"),
+    )?;
+    file.insert(&quick_open, 0)?;
+    let conversation_quick_open = MenuItem::with_id(
+        app,
+        CONVERSATION_QUICK_OPEN_ID,
+        state.locale.text("conversation_quick_open.title"),
+        true,
+        Some("Cmd+Shift+P"),
+    )?;
+    file.insert(&conversation_quick_open, 1)?;
     // The default macOS Edit command sends selectAll: to WebKit's whole page.
     let edit = items[2].as_submenu_unchecked();
     let select_all = MenuItem::with_id(
@@ -138,6 +163,14 @@ pub(super) fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     )?;
     application.remove_at(0)?;
     application.insert(&about, 0)?;
+    let editor_settings = MenuItem::with_id(
+        app,
+        crate::editor_font::MENU_ID,
+        state.locale.text("editor.settings_menu"),
+        true,
+        Some("Cmd+Comma"),
+    )?;
+    application.insert(&editor_settings, 1)?;
     let check_for_updates = MenuItem::with_id(
         app,
         crate::update::MENU_ID,
@@ -145,7 +178,7 @@ pub(super) fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         true,
         None::<&str>,
     )?;
-    application.insert(&check_for_updates, 1)?;
+    application.insert(&check_for_updates, 2)?;
     let submenu = Submenu::with_id(app, "language", state.locale.text("language.menu"), true)?;
     let [system, ko, en] = MODES.map(|(id, mode)| {
         CheckMenuItem::with_id(
@@ -185,10 +218,13 @@ pub(super) fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         submenu,
         options,
         about,
+        editor_settings,
         check_for_updates,
         notifications,
         quit,
         select_all,
+        quick_open,
+        conversation_quick_open,
         app_name,
     });
     Ok(menu)

@@ -10,7 +10,11 @@ export function captureWorkspaces(workspaces, selected, kept = new Set(), recove
         path: workspace.path,
         active: index < 0 ? null : index,
         tabs: items.map(item => item.kind === "terminal"
-          ? { kind: "terminal", number: item.number, ...(item.terminalId && { terminal: item.terminalId() }) }
+          ? {
+              kind: "terminal", number: item.number,
+              ...(item.terminalId && { terminal: item.terminalId() }),
+              ...(item.customName && { name: item.customName }),
+            }
           : { kind: "editor", path: item.path, ...(kept.has(item) && { draft: item.draft() }) }),
       };
     }),

@@ -1,4 +1,28 @@
 use crate::i18n::{Message, Text};
+
+#[tauri::command]
+pub(super) async fn editor_undo_boundary(window: tauri::WebviewWindow) -> Result<bool, Text> {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn burim_editor_undo_boundary(webview: *mut std::ffi::c_void) -> bool;
+        }
+        let (sender, mut receiver) = tauri::async_runtime::channel(1);
+        window
+            .with_webview(move |webview| {
+                // The view and its undo manager belong to the GUI thread.
+                let separated = unsafe { burim_editor_undo_boundary(webview.inner()) };
+                let _ = sender.try_send(separated);
+            })
+            .map_err(crate::message)?;
+        Ok(receiver.recv().await.unwrap_or(false))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        Ok(true)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,7 +199,7 @@ pub(super) enum Change {
     Conflict { disk: String },
 }
 
-fn digest(text: &str) -> String {
+pub(super) fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text))
 }
 
@@ -286,25 +310,30 @@ pub(super) fn editor_list(
         .collect()
 }
 
-fn image_data(root: &Path, path: &Path) -> Option<String> {
-    const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
-    let target = document::resolve(root, path).ok()?;
+pub(super) fn open_project_file(target: &Path) -> std::io::Result<std::fs::File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&target)
-        .ok()?;
+        .open(target)?;
     #[cfg(target_os = "macos")]
     {
         use std::{ffi::CStr, os::fd::AsRawFd, os::unix::ffi::OsStrExt};
         let mut actual = [0; libc::MAXPATHLEN as usize];
         // Confirm the open descriptor still refers to the resolved file before reading bytes.
         if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, actual.as_mut_ptr()) } == -1
-            || CStr::from_bytes_until_nul(&actual).ok()?.to_bytes() != target.as_os_str().as_bytes()
+            || CStr::from_bytes_until_nul(&actual).map(CStr::to_bytes).ok()
+                != Some(target.as_os_str().as_bytes())
         {
-            return None;
+            return Err(std::io::Error::other("The opened file path changed."));
         }
     }
+    Ok(file)
+}
+
+fn image_data(root: &Path, path: &Path) -> Option<String> {
+    const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+    let target = document::resolve(root, path).ok()?;
+    let file = open_project_file(&target).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_IMAGE_BYTES {
         return None;

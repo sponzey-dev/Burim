@@ -10,9 +10,16 @@ pub(super) struct ExternalCli(Observation);
 
 #[derive(Serialize)]
 pub(super) struct Activity {
-    pub(super) terminals: BTreeMap<u32, super::TerminalAgent>,
+    pub(super) terminals: BTreeMap<u32, TerminalActivity>,
     status: &'static str,
     folders: BTreeMap<u32, FolderActivity>,
+}
+
+#[derive(Serialize)]
+pub(super) struct TerminalActivity {
+    #[serde(flatten)]
+    pub(super) agent: super::TerminalAgent,
+    pub(super) conversation: Option<super::agent_launch::ConversationLabel>,
 }
 
 #[derive(Default, Serialize)]

@@ -21,12 +21,27 @@
           <div class="side-section-header">
             <button aria-expanded="true" aria-controls="trees" data-i18n="editor.workspace_files">Workspace files</button>
             <button id="refresh-workspace-files" type="button" aria-label="Refresh workspace files"></button>
+            <button id="search-workspace-files" type="button" aria-pressed="false" aria-label="Search workspace files"></button>
           </div>
+          <section id="file-search" role="search" data-i18n-aria="file_search.open" hidden>
+            <div class="file-search-input">
+              <input type="search" spellcheck="false" data-i18n-aria="file_search.query" data-i18n-placeholder="file_search.query">
+              <button type="button" data-i18n="file_search.submit" disabled>Search</button>
+            </div>
+            <p role="status"></p>
+            <p class="file-search-notice"></p>
+            <p role="alert"></p>
+            <ul></ul>
+          </section>
           <div id="trees"></div>
         </section>
         <div class="sidebar-divider" role="separator" aria-orientation="horizontal" tabindex="0" hidden></div>
         <section id="agents" class="side-section" data-sidebar-pane="1" hidden>
-          <button aria-expanded="true" aria-controls="agent-lists" data-i18n="ui.agents">Agents</button>
+          <div class="side-section-header">
+            <button aria-expanded="true" aria-controls="agent-lists" data-i18n="ui.agents">Agents</button>
+            <button id="agent-input-filter" type="button" aria-pressed="false"
+              data-i18n="ui.agent_input_filter">Needs input only</button>
+          </div>
           <div id="agent-lists">
             <p id="agent-list-status" role="status" hidden></p>
           </div>
@@ -104,6 +119,23 @@
         </div>
       </section>
     </template>
+    <section id="quick-open" popover="auto" data-i18n-aria="quick_open.title">
+      <input type="search" autofocus role="combobox" aria-autocomplete="list" aria-expanded="false"
+        aria-controls="quick-open-list" spellcheck="false" data-i18n-aria="quick_open.query"
+        data-i18n-placeholder="quick_open.query">
+      <p role="status"></p>
+      <p role="alert"></p>
+      <ul id="quick-open-list" role="listbox"></ul>
+    </section>
+    <dialog id="conversation-quick-open" data-i18n-aria="conversation_quick_open.title">
+      <input type="search" autofocus role="combobox" aria-autocomplete="list" aria-expanded="false"
+        aria-controls="conversation-quick-open-list" spellcheck="false"
+        data-i18n-aria="conversation_quick_open.query" data-i18n-placeholder="conversation_quick_open.query">
+      <p role="status"></p>
+      <p data-load-error role="status"></p>
+      <p role="alert"></p>
+      <ul id="conversation-quick-open-list" role="listbox"></ul>
+    </dialog>
     <dialog id="agent-notification-settings" aria-labelledby="agent-notification-title">
       <form method="dialog">
         <h2 id="agent-notification-title" data-i18n="notifications.title">Agent Notifications</h2>
@@ -118,30 +150,52 @@
         </div>
       </form>
     </dialog>
+    <dialog id="editor-settings" aria-labelledby="editor-settings-title">
+      <h2 id="editor-settings-title" data-i18n="editor.settings_title">Editor Settings</h2>
+      <label for="editor-font-family" data-i18n="editor.font_family">Font Family</label>
+      <div class="editor-setting-row">
+        <input id="editor-font-family" data-editor-font="fontFamily" type="text" spellcheck="false" autofocus
+          aria-describedby="editor-font-family-hint editor-font-family-error">
+        <button type="button" data-font-reset="fontFamily" data-i18n="editor.font_family_reset">Reset Font</button>
+      </div>
+      <p class="editor-setting-hint" id="editor-font-family-hint" data-i18n="editor.font_family_hint">Separate fallback fonts with commas.</p>
+      <p id="editor-font-family-error" role="alert" hidden></p>
+      <label for="editor-font-size" data-i18n="editor.font_size">Font Size (px)</label>
+      <div class="editor-setting-row">
+        <input id="editor-font-size" data-editor-font="fontSize" type="number" min="6" max="100" step="any"
+          aria-describedby="editor-font-size-error">
+        <button type="button" data-font-reset="fontSize" data-i18n="editor.font_size_reset">Reset Size</button>
+      </div>
+      <p id="editor-font-size-error" role="alert" hidden></p>
+      <form method="dialog" class="dialog-buttons">
+        <button data-i18n="notifications.close">Close</button>
+      </form>
+    </dialog>
+    <dialog id="terminal-tab-name" aria-labelledby="terminal-tab-name-title">
+      <h2 id="terminal-tab-name-title">Terminal tab name</h2>
+      <input id="terminal-tab-name-input" type="text" autofocus spellcheck="false"
+        aria-labelledby="terminal-tab-name-title">
+      <p id="terminal-tab-name-error" role="alert" hidden></p>
+      <div class="dialog-buttons">
+        <button id="terminal-tab-name-save" type="button" data-i18n="ui.save">Save</button>
+        <button id="terminal-tab-name-close" type="button" data-i18n="notifications.close">Close</button>
+      </div>
+    </dialog>
     <dialog id="recent-conversations" aria-labelledby="recent-conversations-title" aria-describedby="recent-conversations-project">
       <h2 id="recent-conversations-title" data-i18n="agent_menu.history">Recent conversations</h2>
       <p id="recent-conversations-project"></p>
+      <input id="recent-conversations-search" type="search" spellcheck="false" hidden
+        data-i18n-aria="agent_menu.history_search" data-i18n-placeholder="agent_menu.history_search">
       <p id="recent-conversations-status" role="status"></p>
       <p id="recent-conversations-error" role="alert" hidden></p>
-      <ul id="recent-conversations-list"></ul>
-      <form method="dialog" class="dialog-buttons">
-        <button autofocus data-i18n="notifications.close">Close</button>
-      </form>
-    </dialog>
-    <dialog id="recent-conversation-name" aria-labelledby="recent-conversation-name-title">
       <form>
-        <h2 id="recent-conversation-name-title" data-i18n="agent_menu.history_edit_name_title">Edit conversation name</h2>
-        <p id="recent-conversation-name-target"></p>
-        <p id="recent-conversation-name-error" role="alert" hidden></p>
         <fieldset>
-          <label for="recent-conversation-name-input" data-i18n="agent_menu.history_name_label">Conversation name</label>
-          <input id="recent-conversation-name-input" type="text" required autofocus>
-          <div class="dialog-buttons">
-            <button id="recent-conversation-name-remove" type="button" data-i18n="agent_menu.history_remove_name">Remove name</button>
-            <button id="recent-conversation-name-cancel" type="button" data-i18n="ui.cancel">Cancel</button>
-            <button type="submit" data-i18n="ui.save">Save</button>
-          </div>
+          <ul id="recent-conversations-list"></ul>
         </fieldset>
+        <div class="dialog-buttons">
+          <button id="recent-conversations-save" type="submit" data-i18n="ui.save" disabled>Save</button>
+          <button id="recent-conversations-close" type="button" autofocus data-i18n="notifications.close">Close</button>
+        </div>
       </form>
     </dialog>
     <dialog id="confirm">

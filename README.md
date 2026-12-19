@@ -6,7 +6,7 @@ Sponzey Burim is a macOS workspace for developers who use AI coding agents acros
 
 ## Install on macOS
 
-**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.1.1_macos_arm64.dmg` and `SHA256SUMS` from the [v0.1.1 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.1).
+**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.1.2_macos_arm64.dmg` and `SHA256SUMS` from the [v0.1.2 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.2).
 
 This release uses an ad hoc signature and has no Apple notarization or verified Developer ID. macOS may block the first launch. Managed Macs can prohibit an exception.
 
@@ -18,15 +18,21 @@ This release uses an ad hoc signature and has no Apple notarization or verified 
 ## Workspaces, terminals, and files
 
 1. Press **⌘O** to open a folder and start its first terminal. Select projects under **Workspaces** on the left. The top row shows only the selected project’s open items. Use the top-row **+** to add a terminal, or open a project’s right-click or **⋯** menu and choose **New terminal**. Switch shells using their numbered tabs.
-2. Expand folders under **Workspace files** to open files. The visible tree for the selected local project updates when files are added, moved, renamed, or removed. Use **Refresh workspace files** to reread it on demand. Markdown files open in **Preview** by default. Choose **Source** to edit and **Preview** to see your current edits. Press **⌘S** to save the active file. A dot marks unsaved edits. Switching projects preserves tabs and drafts. Use **Recent folders** in the sidebar to reopen a project.
+2. Expand folders under **Workspace files** to open files. The visible tree for the selected local project updates when files are added, moved, renamed, or removed. Use **Refresh workspace files** to reread it on demand. Markdown files open in **Source** by default. Choose **Preview** to see your current edits. Press **⌘S** to save the active file. A dot marks unsaved edits. Switching projects preserves tabs and drafts. Use **Recent folders** in the sidebar to reopen a project.
 3. Install and sign in to Codex CLI or Claude Code separately. Run `codex` or `claude` in a workspace terminal and answer questions and approvals there. **Agents** groups sessions by project across open workspaces. Select an entry to jump to its terminal. Continue external CLI sessions in their original terminals.
 4. Right-click a project or choose **⋯ → Project skills…**. The separate window stays with that project. Use × to close a single item or **⋯ → Close workspace** to close the project.
+
+Press **⌘P** to open a file in the selected project by its name or relative path. Use **Search workspace files** next to **Workspace files** to search saved text and jump to a matching line. Use **⌘F** in an editor tab to find and replace text in the current file, including unsaved edits. In a terminal or agent tab, **⌘F** searches the current screen and scrollback. Move with **Enter** or **Shift+Enter**, then press **Esc** to return to the terminal.
+
+Open the terminal tab’s **⋯** menu to name it. The name returns with the tab after a normal restart. A saved conversation name appears on its agent tab and in **Agents**. Use the name editor beside the agent to change it.
+
+Turn on **Needs input only** in **Agents** to find Codex or Claude Code sessions waiting for a reply or approval across open projects. Select an entry to open its terminal.
 
 Exiting a terminal’s main shell closes its tab. Exiting an agent or a nested shell returns you to the main shell in the same tab.
 
 A project’s **⋯** menu can continue its last recorded Codex or Claude Code conversation from the project root. If it’s already running in Burim, the menu selects that terminal. Choose **New Codex conversation** or **New Claude Code conversation** to start in a separate tab.
 
-Choose **⋯ → Recent conversations** to reopen a specific conversation Burim recorded for that project. The list starts with the last saved conversation for each agent and adds conversations as Burim confirms them. Use **Edit name** to give a conversation a name you can recognize later. You can change or remove the name from the same dialog.
+Choose **⋯ → Recent conversations** to reopen a specific conversation Burim recorded for that project. The list starts with the last saved conversation for each agent and adds conversations as Burim confirms them. Enter a name directly in the list and click **Save**. To remove a name, clear the field and click **Save**. **Close** discards unsaved edits. Search by conversation or agent name, or pin a conversation to keep it at the top. Press **⌘⇧P** to search conversations across open projects.
 
 If the Codex installation for a saved conversation changes, Burim opens a shell in the same tab and keeps the conversation linked. Choose **Resume conversation** to review the updated executable path. Continuing closes that tab’s shell and opens the saved conversation.
 
@@ -37,6 +43,15 @@ Run `codex` or `claude` without arguments in Burim’s built-in zsh to continue 
 **Profiles and plugins.** Personal and Work keep separate repositories, recent folders, and plugin settings. Use **Plugins** to register a trusted local package such as the [project tags example](plugins/project-tags/README.md).
 
 ## Release history
+
+### [v0.1.2](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.2)
+
+- Press **⌘F** in a terminal or agent tab to find output on screen and in the scrollback. Move between matches and return to the same terminal with **Esc**.
+- Press **⌘P** to open a file by name or relative path in the selected project. Search saved file contents from **Workspace files** or find and replace text in the active editor, with undo available before saving.
+- Markdown opens in **Source**. Switch to **Preview** to see your edits. Change the editor font and size in **⌘,** settings.
+- Press **⌘⇧P** to find and reopen recorded conversations across open projects. Search by name or agent in **Recent conversations**, edit names directly, and pin conversations you want at the top.
+- Name terminal tabs to distinguish shells. Named conversations appear on their tabs and in **Agents**, where you can also rename them. The sidebar marks the active agent and can filter to sessions that need input.
+- Agent launch messages stay with the project or terminal that issued them.
 
 ### [v0.1.1](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.1)
 

@@ -17,6 +17,9 @@ mod agent_launch;
 mod codex;
 mod codex_resume;
 mod editor;
+mod editor_font;
+mod editor_quick_open;
+mod editor_search;
 mod external_cli;
 mod file_events;
 #[path = "../../../src/i18n.rs"]
@@ -54,6 +57,7 @@ struct Desktop {
     external_stop: Mutex<Option<Sender<()>>>,
     plugin_stop: Mutex<Option<Sender<()>>>,
     file_events: Mutex<file_events::FileEvents>,
+    editor_search_request: std::sync::atomic::AtomicU32,
 }
 
 #[derive(Default)]
@@ -87,6 +91,8 @@ struct TerminalAgent {
     name: &'static str,
     pid: i32,
     started: String,
+    #[serde(skip)]
+    conversation: Option<(agent_launch::Agent, String)>,
 }
 
 struct Shell {
@@ -164,27 +170,38 @@ impl Workspaces {
         &mut self,
         snapshot: Result<watch::Snapshot, String>,
         before: BTreeMap<u32, String>,
+        runtime: Option<&agent_launch::Runtime>,
     ) -> bool {
         let after = self.internal_terminals();
         let mut changed = false;
-        for (&id, shell) in self.folders.values_mut().flat_map(|f| f.shells.iter_mut()) {
-            // Require the same PTY throughout the scan. Background jobs don't own the prompt.
-            let agent = after
-                .get(&id)
-                .filter(|tty| before.get(&id) == Some(*tty))
-                .and_then(|tty| {
-                    let group = shell.pty.process_group_leader()?;
-                    let (key, _) = snapshot.as_ref().ok()?.iter().find(|(key, process)| {
-                        process.terminal == *tty && unsafe { libc::getpgid(key.pid) } == group
-                    })?;
-                    Some(TerminalAgent {
-                        name: key.agent.label(),
-                        pid: key.pid,
-                        started: key.started.clone(),
-                    })
-                });
-            changed |= shell.agent != agent;
-            shell.agent = agent;
+        for folder in self.folders.values_mut() {
+            for (&id, shell) in &mut folder.shells {
+                // Require the same PTY throughout the scan. Background jobs don't own the prompt.
+                let agent = after
+                    .get(&id)
+                    .filter(|tty| before.get(&id) == Some(*tty))
+                    .and_then(|tty| {
+                        let group = shell.pty.process_group_leader()?;
+                        let (key, _) = snapshot.as_ref().ok()?.iter().find(|(key, process)| {
+                            process.terminal == *tty && unsafe { libc::getpgid(key.pid) } == group
+                        })?;
+                        let kind = match key.agent {
+                            watch::Agent::Codex => agent_launch::Agent::Codex,
+                            watch::Agent::Claude => agent_launch::Agent::Claude,
+                        };
+                        let conversation = shell
+                            .current_conversation(id, kind, runtime)
+                            .and_then(|(cwd, id)| (cwd == folder.path).then_some((kind, id)));
+                        Some(TerminalAgent {
+                            name: key.agent.label(),
+                            pid: key.pid,
+                            started: key.started.clone(),
+                            conversation,
+                        })
+                    });
+                changed |= shell.agent != agent;
+                shell.agent = agent;
+            }
         }
         let internal = before
             .into_values()
@@ -278,7 +295,16 @@ fn external_activity(desktop: State<'_, Desktop>) -> Result<external_cli::Activi
     for folder in workspaces.folders.values() {
         for (&id, shell) in &folder.shells {
             if let Some(agent) = &shell.agent {
-                activity.terminals.insert(id, agent.clone());
+                let conversation = agent.conversation.as_ref().and_then(|(kind, id)| {
+                    agent_launch::Conversation::label(&folder.path, *kind, id)
+                });
+                activity.terminals.insert(
+                    id,
+                    external_cli::TerminalActivity {
+                        agent: agent.clone(),
+                        conversation,
+                    },
+                );
             }
         }
     }
@@ -301,7 +327,13 @@ fn observe_external(app: AppHandle) -> Sender<()> {
             return false;
         };
         // The set of open PTYs can change while ps is reading process information.
-        let changed = workspaces.update_agents(snapshot, internal);
+        let runtime = desktop.agent_launch.lock().ok();
+        let changed = workspaces.update_agents(
+            snapshot,
+            internal,
+            runtime.as_deref().and_then(Option::as_ref),
+        );
+        drop(runtime);
         drop(workspaces);
         if changed {
             let _ = app.emit("external-activity-changed", ());
@@ -848,6 +880,19 @@ fn set_recent_conversation_name(
     agent_launch::Conversation::set_name(&folder.path, agent, &conversation_id, name.as_deref())
 }
 
+#[tauri::command]
+fn set_recent_conversation_pinned(
+    desktop: State<'_, Desktop>,
+    id: u32,
+    agent: agent_launch::Agent,
+    conversation_id: String,
+    pinned: bool,
+) -> Result<(), Text> {
+    let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+    let folder = workspaces.folder_mut(id)?;
+    agent_launch::Conversation::set_pinned(&folder.path, agent, &conversation_id, pinned)
+}
+
 fn shell_command(path: &Path) -> CommandBuilder {
     let executable = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
     let mut command = CommandBuilder::new(executable);
@@ -1177,6 +1222,25 @@ fn main() {
                 "agent-notifications" => {
                     let _ = app.emit_to("main", "open-agent-notification-settings", ());
                 }
+                editor_quick_open::MENU_ID | language::CONVERSATION_QUICK_OPEN_ID => {
+                    if app
+                        .get_webview_window("main")
+                        .is_some_and(|window| window.is_focused().unwrap_or(false))
+                    {
+                        let _ = app.emit_to("main", event.id().as_ref(), ());
+                    }
+                }
+                editor_font::MENU_ID => {
+                    if let Some(main) = app.get_webview_window("main") {
+                        if main.is_minimized().unwrap_or(false) {
+                            let _ = main.unminimize();
+                        }
+                        if !main.is_focused().unwrap_or(false) {
+                            let _ = main.set_focus();
+                        }
+                        let _ = app.emit_to("main", "open-editor-settings", ());
+                    }
+                }
                 language::SELECT_ALL_ID => {
                     if let Some(window) = app
                         .webview_windows()
@@ -1217,6 +1281,9 @@ fn main() {
             skill_window::open_project_skills,
             skill_window::skill_window_context,
             language::current_language,
+            editor_font::load_editor_font,
+            editor_font::save_editor_font,
+            editor::editor_undo_boundary,
             about::about_info,
             about::about_open_link,
             update::update_check,
@@ -1235,6 +1302,7 @@ fn main() {
             project_conversation,
             recent_project_conversations,
             set_recent_conversation_name,
+            set_recent_conversation_pinned,
             codex_retry_candidate,
             record_codex_resume,
             close_terminal,
@@ -1253,6 +1321,11 @@ fn main() {
             plugin_alerts::unregister_plugin,
             plugin_alerts::set_plugin_enabled,
             editor::editor_list,
+            editor_quick_open::editor_quick_open_paths,
+            editor_quick_open::editor_quick_open_exists,
+            editor_search::editor_search,
+            editor_search::editor_cancel_search,
+            editor_search::editor_check_search_result,
             file_events::watch_workspace_files,
             editor::editor_preview_image,
             editor::editor_preview_open_web,

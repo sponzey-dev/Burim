@@ -187,7 +187,15 @@ pub(super) struct RecentConversation {
     pub(super) id: String,
     confirmed_at: Option<i64>,
     name: Option<String>,
+    pinned: bool,
     pub(super) open: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct ConversationLabel {
+    agent: Agent,
+    id: String,
+    name: Option<String>,
 }
 
 impl Conversation {
@@ -220,7 +228,8 @@ impl Conversation {
                         agent,
                         id: id.to_owned(),
                         confirmed_at: entry.confirmed_at,
-                        name: entry.name,
+                        name: entry.details.name,
+                        pinned: entry.details.pinned,
                         open: false,
                     });
                 }
@@ -228,6 +237,18 @@ impl Conversation {
         }
         recent.sort_by_key(|entry| std::cmp::Reverse(entry.confirmed_at));
         Ok(recent)
+    }
+
+    pub(super) fn label(root: &Path, agent: Agent, id: &str) -> Option<ConversationLabel> {
+        Self::records(root, agent)
+            .ok()?
+            .into_iter()
+            .find(|entry| entry.record.valid_id(root) == Some(id))
+            .map(|entry| ConversationLabel {
+                agent,
+                id: id.to_owned(),
+                name: entry.details.name,
+            })
     }
 
     pub(super) fn set_name(
@@ -240,32 +261,66 @@ impl Conversation {
         if name == Some("") {
             return Err(Message::new("agent_menu.history_name_required").into());
         }
+        Self::change_details(
+            root,
+            agent,
+            id,
+            "agent_menu.history_name_save_failed",
+            |details| {
+                details.name = name.map(str::to_owned);
+            },
+        )?;
+        Ok(name.map(str::to_owned))
+    }
+
+    pub(super) fn set_pinned(
+        root: &Path,
+        agent: Agent,
+        id: &str,
+        pinned: bool,
+    ) -> Result<(), Text> {
+        Self::change_details(
+            root,
+            agent,
+            id,
+            "agent_menu.history_pin_save_failed",
+            |details| {
+                details.pinned = pinned;
+            },
+        )
+    }
+
+    fn change_details(
+        root: &Path,
+        agent: Agent,
+        id: &str,
+        failed: &'static str,
+        update: impl FnOnce(&mut ConversationDetails),
+    ) -> Result<(), Text> {
         if !session_id(id) {
             return Err(Message::new("agent_menu.conversation_missing").into());
         }
-        let path = record_path(root, agent)
-            .ok_or_else(|| Message::new("agent_menu.history_name_save_failed"))?;
+        let path = record_path(root, agent).ok_or_else(|| Message::new(failed))?;
         let result = match agent {
-            Agent::Codex => set_name(
+            Agent::Codex => update_details(
                 &path,
                 |entry: &Resume| entry.cwd() == root && entry.id.as_deref() == Some(id),
-                name,
+                update,
             ),
-            Agent::Claude => set_name(
+            Agent::Claude => update_details(
                 &path,
                 |entry: &ClaudeSession| entry.cwd == root && entry.session_id == id,
-                name,
+                update,
             ),
         };
         result.map_err(|error| {
             let key = if error.kind() == io::ErrorKind::NotFound {
                 "agent_menu.conversation_missing"
             } else {
-                "agent_menu.history_name_save_failed"
+                failed
             };
-            Message::new(key)
-        })?;
-        Ok(name.map(str::to_owned))
+            Message::new(key).into()
+        })
     }
 
     fn records(root: &Path, agent: Agent) -> Result<Vec<Confirmation<Self>>, Text> {
@@ -348,33 +403,41 @@ fn nested_record_path(path: &Path) -> PathBuf {
     path.with_extension("shell.json")
 }
 
-fn set_name<T: Serialize + DeserializeOwned>(
+fn update_details<T: Serialize + DeserializeOwned>(
     path: &Path,
     matches: impl Fn(&T) -> bool,
-    name: Option<&str>,
+    update: impl FnOnce(&mut ConversationDetails),
 ) -> io::Result<()> {
     let _guard = lock_history(path)?;
     let mut history = History::<T>::read(path)?;
     let saved = if matches(&history.latest) {
-        &mut history.name
+        &mut history.details
     } else {
         &mut history
             .previous
             .iter_mut()
             .find(|entry| matches(&entry.record))
             .ok_or(io::ErrorKind::NotFound)?
-            .name
+            .details
     };
-    *saved = name.map(str::to_owned);
+    update(saved);
     write_record(path, &history)
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct ConversationDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pinned: bool,
 }
 
 #[derive(Deserialize, Serialize)]
 struct Confirmation<T> {
     record: T,
     confirmed_at: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
+    #[serde(flatten)]
+    details: ConversationDetails,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -384,8 +447,8 @@ struct History<T> {
     latest: T,
     #[serde(default)]
     confirmed_at: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
+    #[serde(flatten)]
+    details: ConversationDetails,
     #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
     previous: Vec<Confirmation<T>>,
 }
@@ -401,13 +464,13 @@ impl<T: DeserializeOwned> History<T> {
         std::iter::once(Confirmation {
             record: self.latest,
             confirmed_at: self.confirmed_at,
-            name: self.name,
+            details: self.details,
         })
         .chain(self.previous)
         .map(|entry| Confirmation {
             record: wrap(entry.record),
             confirmed_at: entry.confirmed_at,
-            name: entry.name,
+            details: entry.details,
         })
         .collect()
     }
@@ -431,17 +494,20 @@ fn remember<T: Serialize + DeserializeOwned>(
 ) -> io::Result<()> {
     fs::create_dir_all(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
     let _guard = lock_history(path)?;
-    let (previous, name) = match History::read(path) {
+    let (previous, details) = match History::read(path) {
         Ok(history) => {
             let mut entries = history.into_entries(std::convert::identity);
-            let name = entries
+            let details = entries
                 .iter_mut()
                 .find(|entry| id(&entry.record) == id(&latest))
-                .and_then(|entry| entry.name.take());
+                .map(|entry| std::mem::take(&mut entry.details))
+                .unwrap_or_default();
             entries.retain(|entry| id(&entry.record) != id(&latest));
-            (entries, name)
+            (entries, details)
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            (Vec::new(), ConversationDetails::default())
+        }
         Err(error) => return Err(error),
     };
     write_record(
@@ -449,7 +515,7 @@ fn remember<T: Serialize + DeserializeOwned>(
         &History {
             latest,
             confirmed_at: Some(chrono::Utc::now().timestamp_millis()),
-            name,
+            details,
             previous,
         },
     )
@@ -775,7 +841,47 @@ mod tests {
     }
 
     fn name(path: &Path, id: &str, value: Option<&str>) -> io::Result<()> {
-        set_name(path, |entry: &TestRecord| entry.id == id, value)
+        update_details(
+            path,
+            |entry: &TestRecord| entry.id == id,
+            |details| {
+                details.name = value.map(str::to_owned);
+            },
+        )
+    }
+
+    fn pin(path: &Path, id: &str, pinned: bool) -> io::Result<()> {
+        update_details(
+            path,
+            |entry: &TestRecord| entry.id == id,
+            |details| {
+                details.pinned = pinned;
+            },
+        )
+    }
+
+    #[test]
+    fn carries_pinned_status_when_a_different_record_becomes_latest_then_returns() {
+        let storage = tempfile::tempdir().unwrap();
+        let path = storage.path().join("history.json");
+        write_record(
+            &path,
+            &serde_json::json!({ "id": "first", "name": "결제", "pinned": true }),
+        )
+        .unwrap();
+
+        confirm(&path, "second").unwrap();
+        let saved: serde_json::Value = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+        assert_eq!(saved["id"], "second");
+        assert_ne!(saved["pinned"], true);
+        assert_eq!(saved["previous"][0]["record"]["id"], "first");
+        assert_eq!(saved["previous"][0]["pinned"], true);
+
+        confirm(&path, "first").unwrap();
+        let saved: serde_json::Value = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+        assert_eq!(saved["pinned"], true);
+        assert_eq!(saved["name"], "결제");
+        assert_eq!(saved["previous"][0]["record"]["id"], "second");
     }
 
     #[test]
@@ -813,15 +919,19 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_name_change_and_confirmations_preserve_both_updates() {
+    fn concurrent_pin_name_and_confirmations_preserve_each_update() {
         let storage = tempfile::tempdir().unwrap();
         let path = storage.path().join("history.json");
         confirm(&path, "one").unwrap();
-        let barrier = std::sync::Barrier::new(3);
+        let barrier = std::sync::Barrier::new(4);
         std::thread::scope(|threads| {
             threads.spawn(|| {
                 barrier.wait();
                 name(&path, "one", Some("First task")).unwrap();
+            });
+            threads.spawn(|| {
+                barrier.wait();
+                pin(&path, "one", true).unwrap();
             });
             for id in ["one", "two"] {
                 let barrier = &barrier;
@@ -834,15 +944,17 @@ mod tests {
         });
         let saved: serde_json::Value = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
         assert_eq!(saved["previous"].as_array().unwrap().len(), 1);
-        let recorded_name = if saved["id"] == "one" {
+        let (changed, other) = if saved["id"] == "one" {
             assert_eq!(saved["previous"][0]["record"]["id"], "two");
-            &saved["name"]
+            (&saved, &saved["previous"][0])
         } else {
             assert_eq!(saved["id"], "two");
             assert_eq!(saved["previous"][0]["record"]["id"], "one");
-            &saved["previous"][0]["name"]
+            (&saved["previous"][0], &saved)
         };
-        assert_eq!(recorded_name, "First task");
+        assert_eq!(changed["name"], "First task");
+        assert_eq!(changed["pinned"], true);
+        assert_ne!(other["pinned"], true);
     }
 
     #[test]
@@ -853,6 +965,7 @@ mod tests {
         let legacy = History::<TestRecord>::read(&path).unwrap();
         assert_eq!(legacy.latest.id, "legacy");
         assert!(legacy.confirmed_at.is_none());
+        assert!(!legacy.details.pinned);
 
         confirm(&path, "first").unwrap();
         confirm(&path, "second").unwrap();
@@ -908,13 +1021,28 @@ mod tests {
         fs::set_permissions(storage.path(), fs::Permissions::from_mode(0o500)).unwrap();
         let result = confirm(&path, "three");
         let rename = name(&path, "one", Some("Unsaved"));
+        let pinned = pin(&path, "one", true);
         fs::set_permissions(storage.path(), permissions).unwrap();
         assert!(result.is_err());
         assert!(rename.is_err());
+        assert!(pinned.is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
         let saved = History::<TestRecord>::read(&path).unwrap();
         assert_eq!(saved.latest.id, "two");
         assert_eq!(saved.previous[0].record.id, "one");
+        assert!(!saved.previous[0].details.pinned);
+
+        pin(&path, "one", true).unwrap();
+        let saved = History::<TestRecord>::read(&path).unwrap();
+        assert!(saved.previous[0].details.pinned);
+        assert_eq!(
+            saved.previous[0].details.name.as_deref(),
+            Some("First task")
+        );
+        pin(&path, "one", false).unwrap();
+        let saved = History::<TestRecord>::read(&path).unwrap();
+        assert!(!saved.previous[0].details.pinned);
+        assert_eq!(saved.latest.id, "two");
     }
 
     #[test]

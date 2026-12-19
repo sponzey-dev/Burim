@@ -29,6 +29,12 @@ struct Workspace {
 enum Tab {
     Terminal {
         number: u32,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "read_tab_name"
+        )]
+        name: Option<String>,
         #[serde(default, skip_serializing)]
         terminal: Option<u32>,
         #[serde(
@@ -42,6 +48,15 @@ enum Tab {
         path: PathBuf,
         draft: Option<Draft>,
     },
+}
+
+fn read_tab_name<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    let value = serde_json::Value::deserialize(input)?;
+    Ok(value
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned))
 }
 
 fn read_resume<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<Resume>, D::Error> {
@@ -183,12 +198,12 @@ mod tests {
     fn omits_shells_that_exit_during_quit_and_keeps_the_active_draft() {
         let mut workspace: Workspace = serde_json::from_value(serde_json::json!({
             "path": "/api", "active": 1, "tabs": [
-                {"kind": "terminal", "number": 1, "terminal": 10},
+                {"kind": "terminal", "number": 1, "terminal": 10, "name": "closed tab"},
                 {"kind": "editor", "path": "notes.txt", "draft": {
                     "base": "base", "target": "/api/notes.txt", "text": "draft",
                     "selectionStart": 0, "selectionEnd": 5
                 }},
-                {"kind": "terminal", "number": 2, "terminal": 11}
+                {"kind": "terminal", "number": 2, "terminal": 11, "name": "남은 탭"}
             ]
         }))
         .unwrap();
@@ -201,14 +216,43 @@ mod tests {
             workspace.tabs[1],
             Tab::Terminal {
                 terminal: Some(11),
+                name: Some(ref name),
                 ..
-            }
+            } if name == "남은 탭"
         ));
 
         workspace.active = Some(1);
         workspace.remove_exited_shells(|id| id == 11);
         assert_eq!(workspace.active, Some(0));
         assert_eq!(workspace.tabs.len(), 1);
+    }
+
+    #[test]
+    fn stores_optional_tab_names_under_their_original_workspace() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("workspace-session.json");
+        let snapshot: Session = serde_json::from_value(serde_json::json!({
+            "version": 1, "selected": "/b/api", "workspaces": [
+                {"path": "/a/api", "active": 0, "tabs": [
+                    {"kind": "terminal", "number": 1, "name": "결제 오류"},
+                    {"kind": "terminal", "number": 2}
+                ]},
+                {"path": "/b/api", "active": 0, "tabs": [
+                    {"kind": "terminal", "number": 1, "name": "Review"},
+                    {"kind": "terminal", "number": 2, "name": 10}
+                ]}
+            ]
+        }))
+        .unwrap();
+        write(&path, &snapshot).unwrap();
+        let restored = serde_json::to_value(read(&path).unwrap().unwrap()).unwrap();
+        let first = &restored["workspaces"][0]["tabs"];
+        let second = &restored["workspaces"][1]["tabs"];
+        assert_eq!(first[0]["name"], "결제 오류");
+        assert_eq!(second[0]["name"], "Review");
+        assert!(first[1].get("name").is_none());
+        assert!(second[1].get("name").is_none());
+        assert_eq!(restored["selected"], "/b/api");
     }
 
     #[test]

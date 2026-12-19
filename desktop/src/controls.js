@@ -2,7 +2,7 @@ import { bindText } from "./i18n.js";
 
 const icons = {
   add: "+", close: "×", refresh: "↻", more: "⋯", terminal: "›_", codex: "",
-  editor: "✎", skills: "◇", plugins: "", recent: "◷", folder: "", update: "↑",
+  editor: "✎", skills: "◇", plugins: "", recent: "◷", folder: "", update: "↑", search: "",
 };
 
 export function decorateButton(button, icon, label, shortcut = "") {

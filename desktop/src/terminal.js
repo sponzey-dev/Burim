@@ -2,6 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { attachTerminalIme } from "./terminal-ime.js";
+import { bindTerminalFind } from "./terminal-find.js";
 import { bindCodexPromptSelection } from "./terminal-prompt.js";
 import { bindMessage, t } from "./i18n.js";
 import { createCodexStatus } from "./agent-state.js";
@@ -11,8 +12,13 @@ export function createTerminal(workspace, number, canInput, report, changed, she
   const id = workspace.id;
   const panel = document.createElement("section");
   panel.className = "terminal-panel";
-  panel.innerHTML = '<div class="terminal-host"></div><div class="session-status" role="status" hidden><span></span><button></button><button></button></div>';
-  const [host, status] = panel.children;
+  panel.innerHTML = `<p class="agent-launch-error" role="alert" hidden></p>
+    <div class="terminal-find" role="search" hidden>
+      <input type="search"><span role="status"></span>
+      <button type="button"></button><button type="button"></button><button type="button">×</button>
+    </div>
+    <div class="terminal-host"></div><div class="session-status" role="status" hidden><span></span><button></button><button></button></div>`;
+  const [launchError, findBar, host, status] = panel.children;
   const [text, restart, retry] = status.children;
   bindMessage(restart, "ui.shell_restart");
   bindMessage(retry, "workspace_restore.codex_retry");
@@ -24,12 +30,13 @@ export function createTerminal(workspace, number, canInput, report, changed, she
   terminal.loadAddon(fit);
   let run, cleanup, closeRequest, disposed = false, choosingRetry = false;
   const visible = () => Boolean(host.clientWidth && host.clientHeight && !disposed);
+  const find = bindTerminalFind(findBar, terminal, () => visible() && canInput(), resize);
   function resize() {
-    if (visible() && terminal.element) fit.fit();
+    if (!visible() || !terminal.element) return;
+    fit.fit();
+    find.refresh();
   }
-  function focus() {
-    if (visible() && canInput()) terminal.focus();
-  }
+  const focus = find.focus;
   function notice(key, values) {
     const canRetry = run.retry && !run.codex && !run.starting;
     if (!key && canRetry && run.retryFailed) key = "workspace_restore.codex_retry_exited";
@@ -75,7 +82,10 @@ export function createTerminal(workspace, number, canInput, report, changed, she
       retryFailed: Boolean(previous?.codex && previous.retry),
     };
     codexStatus.reset();
-    if (!preserveOutput) terminal.reset();
+    if (!preserveOutput) {
+      terminal.reset();
+      find.refresh();
+    }
     notice(current.codex ? "workspace_restore.codex_starting" : projectAgent ? "agent_menu.starting" : "ui.shell_starting");
     resize();
     const output = new Channel();
@@ -116,8 +126,7 @@ export function createTerminal(workspace, number, canInput, report, changed, she
     } catch (detail) {
       current.ended = true;
       if (projectAgent) {
-        report(detail);
-        return false;
+        throw detail;
       } else if (candidate && current === run && !disposed) {
         run = previous;
         notice("workspace_restore.codex_failed", { detail });
@@ -170,8 +179,15 @@ export function createTerminal(workspace, number, canInput, report, changed, she
   }
   terminal.onResize(syncSize);
   const observer = new ResizeObserver(resize);
-  return {
-    kind: "terminal", number, panel, terminal, codexStatus, resize, focus, name: () => t("ui.terminal") + " " + number,
+  const defaultName = () => t("ui.terminal") + " " + number;
+  const item = {
+    kind: "terminal", number, panel, terminal, codexStatus, launchError, resize, focus, defaultName,
+    openFind: find.open,
+    name: () => {
+      const agent = item.agent;
+      const conversationName = run?.live && agent?.terminalId === run.id ? agent?.conversation?.name : null;
+      return conversationName ?? item.customName ?? defaultName();
+    },
     terminalId: () => run?.id, running: () => run?.live, busy: () => run?.starting || choosingRetry,
     flushResumeReports: () => resumeReports,
     mount(codex, isCodexPrompt, projectAgent) {
@@ -199,7 +215,9 @@ export function createTerminal(workspace, number, canInput, report, changed, she
       disposed = true;
       observer.disconnect();
       cleanup?.();
+      find.dispose();
       terminal.dispose();
     },
   };
+  return item;
 }

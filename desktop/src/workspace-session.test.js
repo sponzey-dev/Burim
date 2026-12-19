@@ -40,6 +40,25 @@ test("restores in order, skips an unavailable workspace and de-duplicates folder
   assert.equal(opened, folders[0]);
 });
 
+test("captures and restores names in the workspace that owns each terminal", async () => {
+  const a = { path: "/a/api", items: [
+    { kind: "terminal", number: 1, customName: "결제 오류", terminalId: () => 21 },
+    { kind: "terminal", number: 2 },
+  ] };
+  const b = { path: "/b/api", items: [{ kind: "terminal", number: 1, customName: "Review" }] };
+  a.active = a.items[0];
+  b.active = b.items[0];
+  const session = captureWorkspaces([a, b], b);
+  assert.deepEqual(session.workspaces[0].tabs, [
+    { kind: "terminal", number: 1, terminal: 21, name: "결제 오류" },
+    { kind: "terminal", number: 2 },
+  ]);
+  const restored = [];
+  await restoreWorkspaces(session, async path => ({ path }), async (_, tab) => tab,
+    (workspace, active) => restored.push([workspace.path, active.number, active.name]), assert.fail);
+  assert.deepEqual(restored, [["/a/api", 1, "결제 오류"], ["/b/api", 1, "Review"]]);
+});
+
 test("keeps only explicitly retained drafts and surfaces a draft whose file cannot reopen", async () => {
   const draft = { text: "draft", base: "original", selectionStart: 2, selectionEnd: 3 };
   const file = { kind: "editor", path: "README.md", draft: () => draft };
