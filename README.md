@@ -6,7 +6,7 @@ Sponzey Burim is a macOS workspace for developers who use AI coding agents acros
 
 ## Install on macOS
 
-**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.1.2_macos_arm64.dmg` and `SHA256SUMS` from the [v0.1.2 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.2).
+**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.1.3_macos_arm64.dmg` and `SHA256SUMS` from the [v0.1.3 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.3).
 
 This release uses an ad hoc signature and has no Apple notarization or verified Developer ID. macOS may block the first launch. Managed Macs can prohibit an exception.
 
@@ -32,7 +32,7 @@ Exiting a terminal’s main shell closes its tab. Exiting an agent or a nested s
 
 A project’s **⋯** menu can continue its last recorded Codex or Claude Code conversation from the project root. If it’s already running in Burim, the menu selects that terminal. Choose **New Codex conversation** or **New Claude Code conversation** to start in a separate tab.
 
-Choose **⋯ → Recent conversations** to reopen a specific conversation Burim recorded for that project. The list starts with the last saved conversation for each agent and adds conversations as Burim confirms them. Enter a name directly in the list and click **Save**. To remove a name, clear the field and click **Save**. **Close** discards unsaved edits. Search by conversation or agent name, or pin a conversation to keep it at the top. Press **⌘⇧P** to search conversations across open projects.
+Choose **⋯ → Recent conversations** to reopen a specific conversation Burim recorded for that project. The list starts with the last saved conversation for each agent and adds conversations as Burim confirms them. Enter a name directly in the list and click **Save**. Codex conversations share the name shown by `codex resume` when both use the same local Codex profile. Codex requires a name when renaming. For Claude Code, clear the field and click **Save** to remove the name in Burim. **Close** discards unsaved edits. Search by conversation or agent name, or pin a conversation to keep it at the top. Press **⌘⇧P** to search conversations across open projects.
 
 If the Codex installation for a saved conversation changes, Burim opens a shell in the same tab and keeps the conversation linked. Choose **Resume conversation** to review the updated executable path. Continuing closes that tab’s shell and opens the saved conversation.
 
@@ -43,6 +43,11 @@ Run `codex` or `claude` without arguments in Burim’s built-in zsh to continue 
 **Profiles and plugins.** Personal and Work keep separate repositories, recent folders, and plugin settings. Use **Plugins** to register a trusted local package such as the [project tags example](plugins/project-tags/README.md).
 
 ## Release history
+
+### [v0.1.3](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.3)
+
+- Codex conversations share the same title in Burim and the `codex resume` list when both use the same local Codex profile. Renaming from the Agents sidebar, the terminal tab, or Recent conversations updates the title in Codex. Titles changed in Codex appear in Burim.
+- Previously saved Burim names are available in the name editor. Save one to make it the shared title.
 
 ### [v0.1.2](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.2)
 

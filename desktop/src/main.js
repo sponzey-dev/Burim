@@ -396,13 +396,14 @@ function closeTerminalName() {
   terminalNameDialog.close();
 }
 
-function openNameEditor(item, { title, value, placeholder, apply }) {
+function openNameEditor(item, { title, value, previousName, placeholder, apply }) {
   closeActionMenu();
   terminalNameTarget = item;
   const input = element("terminal-tab-name-input");
   const saveButton = element("terminal-tab-name-save");
   const closeButton = element("terminal-tab-name-close");
   const error = element("terminal-tab-name-error");
+  const previous = element("terminal-tab-name-previous");
   const active = () => terminalNameTarget === item && terminalNameDialog.open;
   let composingName = false;
   const setSaving = saving => {
@@ -428,6 +429,8 @@ function openNameEditor(item, { title, value, placeholder, apply }) {
   bindMessage(element("terminal-tab-name-title"), title);
   input.value = value ?? "";
   bindText(input, placeholder, "placeholder");
+  previous.hidden = !previousName;
+  bindMessage(previous, previousName ? "agent_menu.previous_burim_name" : null, { name: previousName });
   error.hidden = true;
   setSaving(false);
   input.oncompositionstart = () => { composingName = true; };
@@ -450,6 +453,9 @@ function openNameEditor(item, { title, value, placeholder, apply }) {
 
 function editTerminalName(workspace, item) {
   if (!canOpenFolder() || workspace !== selected || !workspace.items.includes(item)) return;
+  if (item.agentObserved && item.agent?.conversation?.agent === "codex") {
+    return editAgentConversationName(workspace, item);
+  }
   openNameEditor(item, {
     title: "terminal.tab_name", value: item.customName, placeholder: item.defaultName,
     apply(value) {
@@ -472,7 +478,8 @@ function editAgentConversationName(workspace, item) {
   const conversation = item.agent.conversation;
   if (!conversation) return;
   openNameEditor(item, {
-    title: "agent_menu.history_name_label", value: conversation.name,
+    title: "agent_menu.history_name_label", value: conversation.name ?? conversation.legacyName,
+    previousName: conversation.legacyName,
     placeholder: () => t("agent_menu.history_name_label"),
     async apply(value) {
       await saveConversationName(workspace, conversation, value.trim() || null);
@@ -699,7 +706,8 @@ async function openRecentConversations(workspace) {
       const input = document.createElement("input");
       input.type = "text";
       input.value = entry.name ?? "";
-      bindMessage(input, "agent_menu.history_name_label", undefined, "placeholder");
+      bindText(input, () => entry.name || !entry.legacyName ? t("agent_menu.history_name_label")
+        : t("agent_menu.previous_burim_name", { name: entry.legacyName }), "placeholder");
       bindText(input, () => t("agent_menu.history_name_for", { conversation: description() }), "aria-label");
       input.oninput = updateControls;
       input.onkeydown = event => {

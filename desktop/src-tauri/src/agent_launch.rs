@@ -15,6 +15,7 @@ use tempfile::{NamedTempFile, TempDir};
 use crate::{
     Text,
     codex_resume::{Candidate, Owner, Resume, session_id},
+    codex_title,
     i18n::Message,
     skills::Repository,
 };
@@ -187,15 +188,36 @@ pub(super) struct RecentConversation {
     pub(super) id: String,
     confirmed_at: Option<i64>,
     name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    legacy_name: Option<String>,
     pinned: bool,
     pub(super) open: bool,
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct ConversationLabel {
     agent: Agent,
     id: String,
     name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    legacy_name: Option<String>,
+}
+
+fn conversation_names(
+    agent: Agent,
+    id: &str,
+    local_name: Option<String>,
+    titles: &codex_title::Titles,
+) -> (Option<String>, Option<String>) {
+    match agent {
+        Agent::Codex => {
+            let title = titles.get(id).cloned();
+            let legacy_name = local_name.filter(|name| Some(name) != title.as_ref());
+            (title, legacy_name)
+        }
+        Agent::Claude => (local_name, None),
+    }
 }
 
 impl Conversation {
@@ -219,16 +241,22 @@ impl Conversation {
             .verify()
     }
 
-    pub(super) fn recent(root: &Path) -> Result<Vec<RecentConversation>, Text> {
+    pub(super) fn recent(
+        root: &Path,
+        titles: &codex_title::Titles,
+    ) -> Result<Vec<RecentConversation>, Text> {
         let mut recent = Vec::new();
         for agent in [Agent::Codex, Agent::Claude] {
             for entry in Self::records(root, agent)? {
                 if let Some(id) = entry.record.valid_id(root) {
+                    let (name, legacy_name) =
+                        conversation_names(agent, id, entry.details.name, titles);
                     recent.push(RecentConversation {
                         agent,
                         id: id.to_owned(),
                         confirmed_at: entry.confirmed_at,
-                        name: entry.details.name,
+                        name,
+                        legacy_name,
                         pinned: entry.details.pinned,
                         open: false,
                     });
@@ -239,15 +267,24 @@ impl Conversation {
         Ok(recent)
     }
 
-    pub(super) fn label(root: &Path, agent: Agent, id: &str) -> Option<ConversationLabel> {
+    pub(super) fn label(
+        root: &Path,
+        agent: Agent,
+        id: &str,
+        titles: &codex_title::Titles,
+    ) -> Option<ConversationLabel> {
         Self::records(root, agent)
             .ok()?
             .into_iter()
             .find(|entry| entry.record.valid_id(root) == Some(id))
-            .map(|entry| ConversationLabel {
-                agent,
-                id: id.to_owned(),
-                name: entry.details.name,
+            .map(|entry| {
+                let (name, legacy_name) = conversation_names(agent, id, entry.details.name, titles);
+                ConversationLabel {
+                    agent,
+                    id: id.to_owned(),
+                    name,
+                    legacy_name,
+                }
             })
     }
 
@@ -256,10 +293,21 @@ impl Conversation {
         agent: Agent,
         id: &str,
         name: Option<&str>,
+        projects: &[PathBuf],
     ) -> Result<Option<String>, Text> {
         let name = name.map(str::trim);
         if name == Some("") {
             return Err(Message::new("agent_menu.history_name_required").into());
+        }
+        if agent == Agent::Codex {
+            let name = name.ok_or_else(|| Message::new("agent_menu.codex_name_required"))?;
+            Self::selected(root, agent, id)?;
+            let codex = Candidate::find(projects).ok_or_else(|| {
+                Message::new("agent_menu.executable_missing").with("agent", agent.label())
+            })?;
+            return codex_title::rename(codex.executable(), root, id, name)
+                .map(Some)
+                .map_err(|_| Message::new("agent_menu.codex_name_save_failed").into());
         }
         Self::change_details(
             root,
@@ -826,6 +874,24 @@ pub(super) fn handle_args() -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_titles_supersede_legacy_names_for_display() {
+        let titles = codex_title::Titles::from([("thread".into(), "Codex title".into())]);
+        let names = |agent, id| conversation_names(agent, id, Some("Burim name".into()), &titles);
+        assert_eq!(
+            names(Agent::Codex, "thread"),
+            (Some("Codex title".into()), Some("Burim name".into()))
+        );
+        assert_eq!(
+            names(Agent::Codex, "other"),
+            (None, Some("Burim name".into()))
+        );
+        assert_eq!(
+            names(Agent::Claude, "thread"),
+            (Some("Burim name".into()), None)
+        );
+    }
 
     #[derive(Debug, Deserialize, Serialize)]
     struct TestRecord {

@@ -16,6 +16,7 @@ mod about;
 mod agent_launch;
 mod codex;
 mod codex_resume;
+mod codex_title;
 mod editor;
 mod editor_font;
 mod editor_quick_open;
@@ -285,6 +286,7 @@ impl Workspace {
 
 #[tauri::command]
 fn external_activity(desktop: State<'_, Desktop>) -> Result<external_cli::Activity, Text> {
+    let titles = codex_title::titles();
     let workspaces = desktop.workspaces.lock().map_err(message)?;
     let mut activity = workspaces.external_cli.folders(
         workspaces
@@ -296,7 +298,7 @@ fn external_activity(desktop: State<'_, Desktop>) -> Result<external_cli::Activi
         for (&id, shell) in &folder.shells {
             if let Some(agent) = &shell.agent {
                 let conversation = agent.conversation.as_ref().and_then(|(kind, id)| {
-                    agent_launch::Conversation::label(&folder.path, *kind, id)
+                    agent_launch::Conversation::label(&folder.path, *kind, id, &titles)
                 });
                 activity.terminals.insert(
                     id,
@@ -312,7 +314,11 @@ fn external_activity(desktop: State<'_, Desktop>) -> Result<external_cli::Activi
 }
 
 fn observe_external(app: AppHandle) -> Sender<()> {
+    let mut titles = codex_title::titles();
     watch::observe(move || {
+        let current_titles = codex_title::titles();
+        let names_changed = !std::sync::Arc::ptr_eq(&titles, &current_titles);
+        titles = current_titles;
         let desktop = app.state::<Desktop>();
         let Ok(mut workspaces) = desktop.workspaces.lock() else {
             return false;
@@ -335,7 +341,7 @@ fn observe_external(app: AppHandle) -> Sender<()> {
         );
         drop(runtime);
         drop(workspaces);
-        if changed {
+        if changed || names_changed {
             let _ = app.emit("external-activity-changed", ());
         }
         true
@@ -844,10 +850,11 @@ fn recent_project_conversations(
     id: u32,
 ) -> Result<Vec<agent_launch::RecentConversation>, Text> {
     use agent_launch::{Agent, Conversation};
+    let titles = codex_title::titles();
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let runtime = desktop.agent_launch.lock().map_err(message)?;
     let folder = workspaces.folder_mut(id)?;
-    let mut recent = Conversation::recent(&folder.path)?;
+    let mut recent = Conversation::recent(&folder.path, &titles)?;
     for (&id, shell) in &mut folder.shells {
         if !matches!(shell.running(), Ok(true)) {
             continue;
@@ -868,16 +875,30 @@ fn recent_project_conversations(
 }
 
 #[tauri::command]
-fn set_recent_conversation_name(
+async fn set_recent_conversation_name(
     desktop: State<'_, Desktop>,
     id: u32,
     agent: agent_launch::Agent,
     conversation_id: String,
     name: Option<String>,
 ) -> Result<Option<String>, Text> {
-    let mut workspaces = desktop.workspaces.lock().map_err(message)?;
-    let folder = workspaces.folder_mut(id)?;
-    agent_launch::Conversation::set_name(&folder.path, agent, &conversation_id, name.as_deref())
+    let (project, projects) = {
+        let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+        let project = workspaces.folder_mut(id)?.path.clone();
+        let projects = workspaces
+            .folders
+            .values()
+            .map(|folder| folder.path.clone())
+            .collect::<Vec<_>>();
+        (project, projects)
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        agent_launch::Conversation::set_name(
+            &project, agent, &conversation_id, name.as_deref(), &projects,
+        )
+    })
+    .await
+    .map_err(message)?
 }
 
 #[tauri::command]
