@@ -18,6 +18,7 @@ import { findGithubSkill } from "./github-skill.js";
 import { createSkillDiagnostics } from "./skill-diagnostics.js";
 import { createSkillsPanel } from "./skills.js";
 import { createExplorer } from "./explorer.js";
+import { RecentFiles, routeFileEvent } from "./recent-files.js";
 import { createWorkspaceSearch } from "./workspace-search.js";
 import { createQuickOpen } from "./quick-open.js";
 import { createConversationQuickOpen } from "./conversation-quick-open.js";
@@ -338,7 +339,9 @@ function paintBoard() {
     item.tree.hidden = !current;
     item.button.setAttribute("aria-current", String(current));
     item.button.toggleAttribute("data-visible", visible.has(item));
+    const revealed = item.frame.hidden && visible.has(item);
     item.frame.hidden = !visible.has(item);
+    if (revealed) refreshOpenDocuments(item);
     item.frame.toggleAttribute("data-current", current);
     item.frame.firstChild.hidden = !slots.root?.axis;
     item.balance.disabled = Boolean(slots.zoomed);
@@ -361,7 +364,8 @@ function select(workspace, target = workspace?.active, focus = true) {
   selected = workspace;
   if (switched) {
     gitReview.refresh();
-    if (workspace && watched.has(workspace.id)) void workspace.explorer.changed([], true);
+    workspace?.explorer.renderRecent();
+    if (workspace && fileWatchTargets.includes(workspace)) void workspace.explorer.changed([], true);
   }
   if (workspace) show(slots, workspace);
   paintBoard();
@@ -1704,7 +1708,13 @@ function createWorkspace(folder) {
       else activate(workspace, pane.active, focus);
     },
   });
-  workspace.explorer = createExplorer(tree, folder.id, path => openFile(workspace, path));
+  workspace.recent = new RecentFiles();
+  workspace.explorer = createExplorer(tree, folder.id, path => {
+    const active = () => selected === workspace && canOpenFolder() && !workspace.tree.hidden;
+    if (active()) void openFile(workspace, path, undefined, active);
+  }, workspace.recent, (path, row) => {
+    if (canOpenFolder()) gitReview.compare(workspace, path, row);
+  });
   setupAgents(workspace, externalBadge);
   terminal.onclick = () => {
     if (!canOpenFolder() || workspaces.get(workspace.id) !== workspace) return;
@@ -2219,29 +2229,35 @@ function refreshOpenDocuments(workspace, paths) {
   for (const item of workspace.items) item.refreshDisk?.(paths);
 }
 function updateFileWatch(retry = false) {
-  const needsTree = gitReview.visible() || element("trees").getClientRects().length;
-  const targets = document.hidden ? [] : leaves(displayRoot(slots)).map(slot => slot.workspace).filter(w =>
-    (w === selected && needsTree) || w.items.some(item => item.refreshDisk));
-  if (!retry && targets.length === fileWatchTargets.length && targets.every(w => fileWatchTargets.includes(w))) return;
+  const targets = [...workspaces.values()];
+  if (!retry && targets.length === fileWatchTargets.length && targets.every((w, i) => w === fileWatchTargets[i])) return;
   fileWatchTargets = targets;
-  watched.clear();
   const revision = ++fileWatchRevision;
-  const ids = targets.map(w => w.id);
-  void invoke("watch_workspace_files", { ids, revision }).catch(() => []).then(started => {
+  const subscriptions = targets.map(w => [w.id, w.watchRevision ??= revision]);
+  void invoke("watch_workspace_files", { targets: subscriptions, revision }).catch(() => []).then(started => {
     if (revision !== fileWatchRevision) return;
     watched = new Set(started);
-    for (const w of targets) refreshOpenDocuments(w);
+    for (const w of targets) {
+      w.recent.unavailable = !watched.has(w.id);
+      if (w.recent.unavailable) w.recent.gap = true;
+      refreshOpenDocuments(w);
+    }
+    selected?.explorer.renderRecent();
     if (selected && watched.has(selected.id)) return selected.explorer.changed([], true);
   }).catch(() => {});
 }
 await listen("workspace-files-changed", ({ payload }) => {
-  const workspace = workspaces.get(payload.id);
-  if (!workspace || !fileWatchTargets.includes(workspace) || payload.revision !== fileWatchRevision) return;
+  const workspace = routeFileEvent(workspaces, payload);
+  if (!workspace) return;
   if (payload.reset) {
+    workspace.watchRevision = undefined;
     if (workspace === selected) gitReview.refresh();
     return updateFileWatch(true);
   }
-  if (workspace === selected) {
+  if (workspace === selected && !document.hidden) {
+    if (payload.rescan || Object.keys(payload.recent).length) {
+      workspace.explorer.renderRecent(payload.rescan ? undefined : payload.recent);
+    }
     if (gitToggle.hidden && (payload.rescan || payload.paths.includes(".git"))) gitReview.refresh();
     else gitReview.changed();
     if (payload.rescan || payload.folders.length) {
@@ -2250,9 +2266,12 @@ await listen("workspace-files-changed", ({ payload }) => {
   }
   refreshOpenDocuments(workspace, payload.rescan ? undefined : new Set(payload.paths));
 }).catch(report);
-new ResizeObserver(() => updateFileWatch()).observe(element("trees"));
 document.addEventListener("visibilitychange", () => {
-  updateFileWatch();
+  if (document.hidden) return;
+  if (watched.size < fileWatchTargets.length) updateFileWatch(true);
+  selected?.explorer.renderRecent();
+  if (selected) void selected.explorer.changed([], true);
+  for (const slot of leaves(slots.root)) refreshOpenDocuments(slot.workspace);
   gitReview.refresh();
 });
 window.addEventListener("focus", () => {

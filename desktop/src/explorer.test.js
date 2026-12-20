@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createDirectoryRequest, fileIcon, fileRevealAction } from "./explorer.js";
+import { createDirectoryRequest, fileIcon, fileRevealAction, markRecentFile } from "./explorer.js";
 
 test("Finder uses the context row and ignores a hidden or replaced row", async () => {
   const path = "자료/한글 샘플 #1.py";
@@ -42,4 +42,23 @@ test("only the current directory request applies a result or a failure", async (
   pending[0].reject(new Error("old request failed"));
   await outdated;
   assert.deepEqual(result, [["new.md"]]);
+});
+
+test("recent tree markers follow the visible file, including late expansion and eviction", () => {
+  const attrs = new Map();
+  const button = {
+    dataset: { path: "nested/README.md" },
+    setAttribute: (key, value) => attrs.set(key, value),
+    removeAttribute: key => attrs.delete(key),
+    toggleAttribute: (key, value) => value ? attrs.set(key, "") : attrs.delete(key),
+  };
+  markRecentFile(button, false);
+  assert.ok(attrs.has("data-recent"));
+  assert.match(attrs.get("aria-label"), /README.md/);
+  markRecentFile(button, true);
+  assert.ok(!attrs.has("data-recent"));
+  assert.ok(!attrs.has("aria-label"));
+  markRecentFile(button, false);
+  markRecentFile(button, undefined);
+  assert.ok(!attrs.has("data-recent"));
 });

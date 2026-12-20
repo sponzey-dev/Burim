@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { lineRange, sameChange, reviewQueue } from "./git-review.js";
+import { changesForPath, lineRange, sameChange, reviewQueue } from "./git-review.js";
 
 test("an index version and a saved version can share a path without sharing selection", () => {
   const key = { path: "src/config.ts", staged: true };
@@ -33,4 +33,13 @@ test("pending events collapse into one read, late results cannot overwrite anoth
   pending.shift()[1]("selected");
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(seen, [["B", "selected"]]);
+});
+
+test("recent changes select both versions, scoped paths and confirmed rename sources", () => {
+  const index = { path: "src/app.ts", previous: "old.ts", staged: true };
+  const disk = { path: "src/app.ts", staged: false };
+  const entries = [index, disk, { path: "other/app.ts", staged: true }];
+  assert.deepEqual(changesForPath(entries, "src/app.ts"), [index, disk]);
+  assert.deepEqual(changesForPath(entries, "old.ts"), [index]);
+  assert.deepEqual(changesForPath(entries, "app.ts"), []);
 });

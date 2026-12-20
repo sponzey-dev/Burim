@@ -4,6 +4,10 @@ export function sameChange(a, b) {
   return a?.path === b.path && a.staged === b.staged;
 }
 
+export function changesForPath(entries, path) {
+  return entries.filter(entry => entry.path === path || entry.previous === path);
+}
+
 export function lineRange(source, base, dirty, line) {
   if (!base || base !== line.base || dirty || !line.number) return null;
   let start = 0;
@@ -162,6 +166,7 @@ function paintDiff(tab, result, jump) {
 export function setupGitReview({ toggle, list, tree, invoke, current, showTab, openLine }) {
   let owner;
   let timer;
+  let recentNote;
   const tabFor = w => w?.items.find(item => item.kind === "git");
   const visible = () => !list.hidden || Boolean(tabFor(owner));
   function close() {
@@ -197,6 +202,8 @@ export function setupGitReview({ toggle, list, tree, invoke, current, showTab, o
     timer = undefined;
     const workspace = current();
     if (owner !== workspace) {
+      recentNote?.remove();
+      recentNote = undefined;
       close();
       toggle.hidden = true;
       owner = workspace;
@@ -216,6 +223,42 @@ export function setupGitReview({ toggle, list, tree, invoke, current, showTab, o
     showTab(owner, tab);
     refresh();
   }
+  const lookup = reviewQueue(
+    ({ workspace }) => invoke("git_review", { id: workspace.id, selected: null, probe: false }),
+    ({ workspace, path, note, tab }, result) => {
+      const active = () => owner === workspace && current() === workspace &&
+        recentNote === note && note.getClientRects().length && !document.hidden;
+      if (!active() || workspace.active !== tab) return note.remove();
+      const matches = changesForPath(result?.entries ?? [], path);
+      function openMatch(entry) {
+        if (!active()) return;
+        note.remove();
+        recentNote = undefined;
+        choose(entry);
+      }
+      if (!matches.length) {
+        const key = !result ? "recent_files.no_repo" : result.failed ? "git.failed" : "recent_files.no_diff";
+        bindMessage(note, key);
+      } else if (matches.length === 1) openMatch(matches[0]);
+      else {
+        note.replaceChildren(...matches.map(entry => {
+          const button = message(entry.staged ? "indexBase" : "diskBase", "button");
+          button.title = fileLabel(entry);
+          button.onclick = () => openMatch(entry);
+          return button;
+        }));
+      }
+    });
+  function compare(workspace, path, row) {
+    if (owner !== workspace || workspace !== current()) return;
+    recentNote?.remove();
+    const note = recentNote = node("div");
+    note.className = "recent-comparison";
+    note.setAttribute("role", "status");
+    note.append(message("loading", "span"));
+    row.append(note);
+    lookup({ workspace, path, note, tab: workspace.active });
+  }
   function open() {
     list.hidden = false;
     tree.hidden = true;
@@ -227,5 +270,5 @@ export function setupGitReview({ toggle, list, tree, invoke, current, showTab, o
     if (!visible() || timer) return;
     timer = setTimeout(() => { timer = undefined; refresh(); }, 180);
   }
-  return { open, close, refresh, changed, visible };
+  return { open, close, refresh, changed, compare };
 }

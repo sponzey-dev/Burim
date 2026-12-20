@@ -6,7 +6,7 @@ use super::{Desktop, Text, message};
 pub(super) struct FileEvents {
     revision: u32,
     #[cfg(target_os = "macos")]
-    subscriptions: Vec<macos::Subscription>,
+    subscriptions: std::collections::BTreeMap<u32, (u32, macos::Subscription)>,
 }
 
 impl FileEvents {
@@ -21,7 +21,7 @@ pub(super) fn watch_workspace_files(
     app: AppHandle,
     window: WebviewWindow,
     desktop: State<'_, Desktop>,
-    ids: Vec<u32>,
+    targets: Vec<(u32, u32)>,
     revision: u32,
 ) -> Result<Vec<u32>, Text> {
     if window.label() != "main" {
@@ -32,15 +32,19 @@ pub(super) fn watch_workspace_files(
         return Ok(vec![]);
     }
     watch.revision = revision;
-    watch.stop();
     if cfg!(debug_assertions) && std::env::var("BURIM_FILE_WATCH_PROBE").as_deref() == Ok("off") {
+        watch.stop();
         return Ok(vec![]);
     }
     #[cfg(target_os = "macos")]
     {
-        let mut started = Vec::new();
-        for id in ids {
-            if started.contains(&id) {
+        // Keep other streams alive when one workspace closes or moves.
+        let targets: std::collections::BTreeMap<_, _> = targets.into_iter().collect();
+        watch
+            .subscriptions
+            .retain(|id, (generation, _)| targets.get(id) == Some(&*generation));
+        for (id, generation) in targets {
+            if watch.subscriptions.contains_key(&id) {
                 continue;
             }
             let Ok(root) = desktop
@@ -52,16 +56,15 @@ pub(super) fn watch_workspace_files(
             else {
                 continue;
             };
-            if let Some(stream) = macos::Subscription::start(app.clone(), root, id, revision) {
-                watch.subscriptions.push(stream);
-                started.push(id);
+            if let Some(stream) = macos::Subscription::start(app.clone(), root, id, generation) {
+                watch.subscriptions.insert(id, (generation, stream));
             }
         }
-        Ok(started)
+        Ok(watch.subscriptions.keys().copied().collect())
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (app, ids);
+        let _ = (app, targets);
         Ok(vec![])
     }
 }
@@ -69,7 +72,7 @@ pub(super) fn watch_workspace_files(
 #[cfg(target_os = "macos")]
 mod macos {
     use std::{
-        collections::BTreeSet,
+        collections::{BTreeMap, BTreeSet},
         ffi::{CStr, CString, c_char, c_void},
         mem::MaybeUninit,
         os::unix::ffi::OsStrExt,
@@ -89,6 +92,51 @@ mod macos {
     // ItemInodeMetaMod, ItemModified, ItemChangeOwner, ItemXattrMod.
     const CONTENT_OR_METADATA: u32 = 0x400 | 0x1000 | 0x2000 | 0x8000;
     const CREATED_REMOVED_OR_RENAMED: u32 = 0x100 | 0x200 | 0x800;
+
+    // File events may combine create, rename and removal during an atomic save.
+    // Resolve only ambiguous paths. A transient file has no lasting entry.
+    fn recent_state(root: &Path, relative: &Path, flags: u32) -> Option<bool> {
+        const FILE: u32 = 0x10000;
+        const MODIFIED: u32 = 0x1000;
+        const CREATED: u32 = 0x100;
+        if flags & FILE == 0
+            || flags & (CREATED_REMOVED_OR_RENAMED | MODIFIED) == 0
+            || relative.as_os_str().is_empty()
+            || !relative
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(name) if name != ".git"))
+        {
+            return None;
+        }
+        if flags & CREATED_REMOVED_OR_RENAMED == 0 {
+            return Some(false);
+        }
+        match root.join(relative).symlink_metadata() {
+            Ok(meta) if meta.is_file() => Some(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && flags & CREATED == 0 => {
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn recent_file_events_ignore_noise_and_resolve_atomic_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let state = |name: &str, flags| recent_state(root, Path::new(name), flags);
+        let file = 0x10000;
+        std::fs::write(root.join("a"), "test").unwrap();
+        assert_eq!(state("a", file | 0x1000), Some(false));
+        assert_eq!(state("a", file | 0x800 | 0x200), Some(false));
+        assert_eq!(state("old", file | 0x800), Some(true));
+        assert_eq!(state("tmp", file | 0x100 | 0x800), None);
+        assert_eq!(state("gone", file | 0x200), Some(true));
+        assert_eq!(state("a", file | 0x8400), None);
+        assert_eq!(state("dir", 0x20000 | 0x100), None);
+        assert_eq!(state("repo/.git/index", file | 0x1000), None);
+        assert_eq!(state("../outside", file | 0x1000), None);
+    }
 
     unsafe extern "C" {
         fn burim_start_file_events(
@@ -124,6 +172,7 @@ mod macos {
         revision: u32,
         folders: BTreeSet<String>,
         paths: BTreeSet<String>,
+        recent: BTreeMap<String, bool>,
         rescan: bool,
         reset: bool,
     }
@@ -182,6 +231,7 @@ mod macos {
             revision: context.revision,
             folders: BTreeSet::new(),
             paths: BTreeSet::new(),
+            recent: BTreeMap::new(),
             rescan: false,
             reset: false,
         };
@@ -205,6 +255,9 @@ mod macos {
             };
             if let Some(name) = relative.to_str() {
                 batch.paths.insert(name.to_owned());
+                if let Some(deleted) = recent_state(&context.root, relative, flags) {
+                    batch.recent.insert(name.to_owned(), deleted);
+                }
             }
             if flags & CREATED_REMOVED_OR_RENAMED != 0
                 && let Some(parent) = relative.parent().and_then(Path::to_str)

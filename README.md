@@ -6,7 +6,7 @@ Sponzey Burim is a macOS workspace for developers who use AI coding agents acros
 
 ## Install on macOS
 
-**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.1.3_macos_arm64.dmg` and `SHA256SUMS` from the [v0.1.3 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.3).
+**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.1.4_macos_arm64.dmg` and `SHA256SUMS` from the [v0.1.4 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.4).
 
 This release uses an ad hoc signature and has no Apple notarization or verified Developer ID. macOS may block the first launch. Managed Macs can prohibit an exception.
 
@@ -47,6 +47,10 @@ The source editor highlights these formats without a language server or extra se
 
 When you open a script without a file extension, Burim checks its first line for a Python or shell interpreter such as `#!/usr/bin/env python3` or `#!/bin/zsh`. It treats `.h` as C and `.hpp` as C++. Unrecognized formats open as plain text.
 
+Expand **Workspace files → Recent changes** to see up to 100 paths in the current project, most recently detected first. A mint dot marks these files in the tree. Click a path to open its source or **Diff** to review its current Git changes. You can review a deleted file if Git still has a comparison for it.
+
+Burim watches open local workspaces even while hidden. Reverted files can stay in the list. File events cannot identify which agent made a change. Closing a workspace clears its list. Quitting Burim clears all lists.
+
 For a local Git project, click **Git** beside **Workspace files** to review changes. A file can appear under both **Staged** (last commit to index) and **Unstaged** (index to disk). Select a file to compare it. Click a current line to open its source when the versions match. Unsaved drafts stay in the editor. Changes refresh automatically on watched folders, or use **Refresh workspace files**. This view is read-only.
 
 Open the terminal tab’s **⋯** menu to name it. The name returns with the tab after a normal restart. A saved conversation name appears on its agent tab and in **Agents**. For a new built-in agent, use the pencil even before your first message. While **Name pending** is shown, the name appears on the tab and in Agents. Burim saves it once the CLI confirms the new conversation after your first message. Exiting the agent before confirmation discards the pending name. Rename external agents’ conversations in the terminals where they are running.
@@ -76,6 +80,15 @@ Run `codex` or `claude` without arguments in Burim’s built-in zsh to continue 
 **Profiles and plugins.** Personal and Work keep separate repositories, recent folders, and plugin settings. Use **Plugins** to register a trusted local package such as the [project tags example](plugins/project-tags/README.md).
 
 ## Release history
+
+### [v0.1.4](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.4)
+
+- View projects side by side and split terminals and files within each project. Double-click a tab to maximize its pane, move between panes with **⌘⌥ + arrow keys**, or distribute space evenly. Burim restores both levels of the layout after a normal restart.
+- Expand **Workspace files → Recent changes** to find up to 100 paths per open local project, including changes made while the project was hidden. Use **Diff** to compare staged and unstaged changes separately. Closing the project clears its list.
+- Open files refresh when they change on disk. Unsaved edits stay in the editor so you can compare versions when saving. Right-click a file to reveal it in Finder.
+- Navigate code with line numbers, **⌃G**, folding, and syntax highlighting for Python, shell scripts, and other languages. Burim also recognizes Python and shell scripts without extensions from their first line.
+- Find missing Codex and Claude Code conversations in local history. Check the link status in **Agents** and reconnect a resumed Codex conversation to its tab. Identifiable Codex questions and permission requests now have distinct labels.
+- Burim remembers sidebar sizing. Use **×** on a workspace row to close that project directly.
 
 ### [v0.1.3](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.3)
 

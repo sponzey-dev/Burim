@@ -287,6 +287,22 @@ button.git-line:focus-visible { outline-offset: -2px; }
 #trees .tree-row[aria-current=true] { background: #2d474b; box-shadow: inset 2px 0 #85e2ca; font-weight: 600; }
 #trees .tree-row:focus-visible { outline: 1px solid #9cbfd5; outline-offset: -1px; z-index: 1; }
 .tree-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tree-row[data-recent]::after {
+  content: ""; flex: none; margin-inline-start: auto; width: 6px; height: 6px;
+  border-radius: 50%; background: #8de9cc;
+}
+.recent-files { border-bottom: 1px solid #31424a; margin-bottom: 3px; }
+.recent-files summary { padding: 5px 7px; color: #a8dccc; font-size: 12px; font-weight: 600; }
+.recent-files > div { max-height: 24vh; overflow: auto; }
+.recent-files > div > div { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; }
+#trees .recent-files button { min-width: 0; overflow-wrap: anywhere; border-radius: 3px; }
+#trees .recent-files > div > div > button:first-child { flex: 1; }
+#trees .recent-diff, #trees .recent-comparison button {
+  font-size: 12px; width: auto; color: #9fe5d3; padding: 4px;
+}
+.recent-comparison { flex-basis: 100%; font-size: 12px; color: #afbec4; overflow-wrap: anywhere; padding: 0 4px 4px; }
+.recent-files small { color: #ffbda0; white-space: nowrap; }
+#trees .recent-warning { color: #ffcb9d; }
 .tree-group { position: relative; }
 .tree-group::before {
   content: ""; position: absolute; inset-block: 0;

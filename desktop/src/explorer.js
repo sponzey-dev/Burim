@@ -38,13 +38,104 @@ export function fileRevealAction(id, button, rows, send = invoke) {
   };
 }
 
-export function createExplorer(root, id, open) {
+export function markRecentFile(button, deleted) {
+  const active = deleted === false;
+  button.toggleAttribute("data-recent", active);
+  if (active) bindMessage(button, "recent_files.changed", { path: button.dataset.path }, "aria-label");
+  else {
+    bindText(button, "", "aria-label");
+    button.removeAttribute("aria-label");
+  }
+}
+
+function recentList(root, recent, open, compare) {
+  const section = document.createElement("details");
+  section.className = "recent-files";
+  const title = document.createElement("summary");
+  const warning = document.createElement("p");
+  warning.setAttribute("role", "status");
+  warning.className = "recent-warning";
+  const list = document.createElement("div");
+  const empty = document.createElement("p");
+  bindMessage(empty, "recent_files.empty");
+  section.append(title, empty, list);
+  root.append(section, warning);
+  const lines = new Map();
+  function render(changes) {
+    const count = String(recent.entries.size);
+    if (title.dataset.count !== count) {
+      title.dataset.count = count;
+      bindMessage(title, "recent_files.title", { count });
+    }
+    warning.hidden = !recent.unavailable && !recent.gap;
+    if (!warning.hidden) bindMessage(warning, recent.unavailable ? "recent_files.unavailable" : "recent_files.gap");
+    empty.hidden = recent.entries.size > 0 || !warning.hidden;
+    const note = list.querySelector(".recent-comparison");
+    if (note && (!section.open || !changes || Object.hasOwn(changes, note.parentElement.dataset.path))) {
+      note.remove();
+    }
+    if (!section.open) return;
+    for (const [path, line] of lines) {
+      if (recent.entries.has(path)) continue;
+      line.remove();
+      lines.delete(path);
+    }
+    const focus = list.contains(document.activeElement) && document.activeElement;
+    let position = list.firstChild;
+    for (const [path, deleted] of [...recent.entries].reverse()) {
+      let line = lines.get(path);
+      if (!line) {
+        line = document.createElement("div");
+        line.dataset.path = path;
+        const file = document.createElement("button");
+        file.textContent = file.title = path;
+        file.onclick = () => open(path);
+        const removed = document.createElement("small");
+        bindMessage(removed, "git.deleted");
+        const diff = document.createElement("button");
+        diff.className = "recent-diff";
+        bindMessage(diff, "recent_files.compare");
+        bindMessage(diff, "recent_files.compare_path", { path }, "aria-label");
+        diff.onclick = () => compare(path, line);
+        line.append(file, removed, diff);
+        lines.set(path, line);
+      }
+      line.firstChild.disabled = deleted;
+      line.children[1].hidden = !deleted;
+      if (line !== position) list.insertBefore(line, position);
+      position = line.nextSibling;
+    }
+    if (focus && focus.isConnected && document.activeElement !== focus) focus.focus({ preventScroll: true });
+  }
+  section.ontoggle = () => render();
+  render();
+  return render;
+}
+
+export function createExplorer(root, id, open, recent, compare) {
   let selected;
   let refreshing;
   let changing;
   let rescan = false;
   const changedFolders = new Set();
   const rows = new Map();
+  const renderList = recentList(root, recent, open, compare);
+  let marked = new Set();
+  function renderRecent(changes) {
+    renderList(changes);
+    const next = new Set();
+    for (const [path, deleted] of recent.entries) {
+      if (deleted) continue;
+      next.add(path);
+      const button = rows.get(path);
+      if (!marked.has(path) && button && !button.hasAttribute("aria-expanded")) markRecentFile(button, false);
+    }
+    for (const path of marked) {
+      const button = rows.get(path);
+      if (!next.has(path) && button?.hasAttribute("data-recent")) markRecentFile(button, true);
+    }
+    marked = next;
+  }
   let fileMenu;
   const status = document.createElement("p");
   status.setAttribute("role", "status");
@@ -163,6 +254,7 @@ export function createExplorer(root, id, open) {
     button.dataset.path = entry.path;
     rows.set(entry.path, button);
     if (!entry.directory) {
+      if (recent.entries.get(entry.path) === false) markRecentFile(button, false);
       button.onclick = () => open(entry.path);
       button.oncontextmenu = event => {
         event.preventDefault();
@@ -320,5 +412,5 @@ export function createExplorer(root, id, open) {
     next?.focus();
   };
   void load(top);
-  return { mark, refresh, changed, dispose: () => disposeBranch(top) };
+  return { mark, refresh, changed, renderRecent, dispose: () => disposeBranch(top) };
 }
