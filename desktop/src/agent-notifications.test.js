@@ -60,6 +60,27 @@ test("notification snapshots preserve event identity, scope, settings, and waiti
     assert.notEqual(writes.at(-1).events[0].id, first.id);
     assert.equal(writes.at(-1).events[1].id, second.id);
 
+    a.item.agentStatus = { ...blocked, reason: "question" };
+    notifications.sync([a, b], 1);
+    const panel = writes.at(-1).events[0];
+    a.item.agentStatus = { ...blocked, reason: "question", request: 1 };
+    notifications.sync([a, b], 1);
+    assert.equal(writes.at(-1).events[0].id, panel.id);
+    const question = writes.at(-1).events[0];
+    assert.equal(question.body, "An answer is needed.");
+    notifications.sync([a, b], 1, true);
+    assert.equal(writes.at(-1).events[0].id, question.id);
+    a.item.agentStatus = { ...blocked, reason: "question", request: 2 };
+    notifications.sync([a, b], 1);
+    assert.notEqual(writes.at(-1).events[0].id, question.id);
+    a.item.agentStatus = { ...blocked, reason: "approval", request: 3 };
+    notifications.sync([a, b], 1);
+    const approval = writes.at(-1).events[0];
+    assert.equal(approval.kind, "blocked");
+    assert.equal(approval.body, "Approval is needed.");
+    assert.equal(notifications.get(question.id), undefined);
+    assert.notEqual(approval.id, question.id);
+    assert.equal(writes.at(-1).waiting, 1);
     notifications.settings();
     const input = element("notify-done");
     assert.equal(input.checked, true);

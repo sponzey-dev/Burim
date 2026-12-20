@@ -17,20 +17,53 @@ This release uses an ad hoc signature and has no Apple notarization or verified 
 
 ## Workspaces, terminals, and files
 
-1. Press **⌘O** to open a folder and start its first terminal. Select projects under **Workspaces** on the left. The top row shows only the selected project’s open items. Use the top-row **+** to add a terminal, or open a project’s right-click or **⋯** menu and choose **New terminal**. Switch shells using their numbered tabs.
-2. Expand folders under **Workspace files** to open files. The visible tree for the selected local project updates when files are added, moved, renamed, or removed. Use **Refresh workspace files** to reread it on demand. Markdown files open in **Source** by default. Choose **Preview** to see your current edits. Press **⌘S** to save the active file. A dot marks unsaved edits. Switching projects preserves tabs and drafts. Use **Recent folders** in the sidebar to reopen a project.
+1. Press **⌘O** to open a folder and start its first terminal. Select projects under **Workspaces** on the left. Each project starts with a single tab row. Use the top-row **+** to add a terminal, or open a project’s right-click or **⋯** menu and choose **New terminal**. Switch shells using their numbered tabs.
+2. Expand folders under **Workspace files** to open files. The visible tree for the selected local project updates when files are added, moved, renamed, or removed. Open files also update when an agent or another editor changes them. Burim keeps unsaved edits and lets you compare both versions when you save. Use **Refresh workspace files** to check the tree and open files on demand. Switch between **Source** and **Preview** for Markdown. Press **⌘S** to save the active file. A dot marks unsaved edits. Switching projects preserves tabs and drafts. Use **Recent folders** in the sidebar to reopen a project.
 3. Install and sign in to Codex CLI or Claude Code separately. Run `codex` or `claude` in a workspace terminal and answer questions and approvals there. **Agents** groups sessions by project across open workspaces. Select an entry to jump to its terminal. Continue external CLI sessions in their original terminals.
-4. Right-click a project or choose **⋯ → Project skills…**. The separate window stays with that project. Use × to close a single item or **⋯ → Close workspace** to close the project.
+4. Right-click a project or choose **⋯ → Project skills…**. The separate window stays with that project. The × on a tab closes that item. To close the whole project, use the × next to **⋯** on its workspace row or choose **⋯ → Close workspace**.
+
+### Split workspaces and tabs
+
+- **Show projects side by side.** Open two folders. In the **⋯** menu of the project currently out of view, choose **Open workspace to the right** or another direction. Clicking a project already on screen focuses its pane. Clicking a hidden project replaces only the focused pane.
+- **Split within a project.** Choose a direction from **◫** in the tab bar or drag a tab to a pane edge. Splitting a lone tab creates an empty pane. Drag tabs between groups in the same project or choose **◫ → Merge this group**.
+- **Maximize and restore.** Double-click a tab label or choose **◫ → Maximize this pane** to fill just its workspace. Double-click again or use **❐** to return. Use **⛶** in the split header to maximize a whole workspace. You can restore the two levels independently.
+- **Move between panes.** Hold **⌘⌥** and press an arrow key to focus a neighboring pane. The file tree follows you across projects. Navigation skips panes hidden by a maximized view.
+- **Distribute evenly.** Use **⊞** in the split header for workspaces or **◫ → Distribute panes evenly** within one workspace. Restore the relevant level before distributing it. After a normal quit, Burim keeps the adjusted layout and clears temporary maximization.
+- **Resize and return.** Drag a divider or focus it and use the arrow keys. Scroll inside a split if the window gets too small. The **×** in the split header hides the workspace and keeps its tasks running. The sidebar **×** closes the workspace. After a normal quit, Burim restores both layouts and their selections.
+
+### Open files and search
 
 Press **⌘P** to open a file in the selected project by its name or relative path. Use **Search workspace files** next to **Workspace files** to search saved text and jump to a matching line. Use **⌘F** in an editor tab to find and replace text in the current file, including unsaved edits. In a terminal or agent tab, **⌘F** searches the current screen and scrollback. Move with **Enter** or **Shift+Enter**, then press **Esc** to return to the terminal.
 
-Open the terminal tab’s **⋯** menu to name it. The name returns with the tab after a normal restart. A saved conversation name appears on its agent tab and in **Agents**. Use the name editor beside the agent to change it.
+In the source editor, press **⌃G** or choose **Go to Line** and enter a line number. Press Enter to jump or Esc to cancel. Use the arrows beside line numbers to fold code. Searching or jumping to a hidden line reveals it. Tab and Shift+Tab change the indentation of the current or selected lines. Enter indents the new line. Press Esc in the editor to focus the toolbar and Esc again to return.
 
-Turn on **Needs input only** in **Agents** to find Codex or Claude Code sessions waiting for a reply or approval across open projects. Select an entry to open its terminal.
+Right-click or Control-click a file in **Workspace files** and choose **Show in Finder** to select it in its folder. With the keyboard, focus the file and press Shift+F10. Your current tab and unsaved edits stay in place.
+
+The source editor highlights these formats without a language server or extra setup.
+
+- Python, shell scripts (shared syntax for `.sh`, `.bash`, and `.zsh`), YAML, TOML, `.env` and `.env.*`
+- JavaScript and TypeScript (including JSX and TSX), HTML, CSS, JSON, Markdown, XML, SQL, INI, Dockerfile
+- Rust, Dart, Go, C, C++, C#, Java, Kotlin, Swift, PHP, Ruby
+
+When you open a script without a file extension, Burim checks its first line for a Python or shell interpreter such as `#!/usr/bin/env python3` or `#!/bin/zsh`. It treats `.h` as C and `.hpp` as C++. Unrecognized formats open as plain text.
+
+For a local Git project, click **Git** beside **Workspace files** to review changes. A file can appear under both **Staged** (last commit to index) and **Unstaged** (index to disk). Select a file to compare it. Click a current line to open its source when the versions match. Unsaved drafts stay in the editor. Changes refresh automatically on watched folders, or use **Refresh workspace files**. This view is read-only.
+
+Open the terminal tab’s **⋯** menu to name it. The name returns with the tab after a normal restart. A saved conversation name appears on its agent tab and in **Agents**. For a new built-in agent, use the pencil even before your first message. While **Name pending** is shown, the name appears on the tab and in Agents. Burim saves it once the CLI confirms the new conversation after your first message. Exiting the agent before confirmation discards the pending name. Rename external agents’ conversations in the terminals where they are running.
+
+**Agents** automatically shows whether Burim saved a link to each built-in conversation. **Pending** usually clears after the first message. If saving fails, check folder access and choose **Retry save** on that row. For an unverified conversation, choose **Find chat** to search that project. When you quit, Burim warns about unsaved links and names. An empty new conversation with no name is excluded. The CLI keeps the conversation itself.
+
+When you switch conversations with `/resume` in Codex, Burim checks the active ID against the local conversation and retries if the first entry is delayed. **Find chat** on the agent row can recreate a missing Burim record in the same tab. If the ID is missing, Burim checks the foreground Codex process’s local history reads against the project’s active conversations. It retries when you save a name. If that check is inconclusive, choose **Save for this tab** on the matching conversation. Burim checks the project directory and Codex profile and excludes empty conversations. If the pending name needs confirmation, compare the names and choose **Apply name** or **Cancel**. Cancelling keeps the link. Burim keeps pending names as drafts when you quit normally with the tab open.
+
+For an older saved tab with a pending name but no ID, Burim can restore the existing link if the workspace has one terminal, the name matches the latest saved Codex conversation and that conversation is the only unarchived one in the directory. The profile, executable and local source must also match. Recovery uses read-only metadata from supported Codex versions.
+
+Turn on **Needs input only** in **Agents** to find Codex or Claude Code sessions waiting for a reply or approval across open projects. Select an entry to open its terminal. When Burim can identify the request, the Codex row and its notification show **Answer needed** for questions or **Approval needed** for permissions. Both use the existing input notification setting. A question in ordinary chat text alone does not trigger an alert.
 
 Exiting a terminal’s main shell closes its tab. Exiting an agent or a nested shell returns you to the main shell in the same tab.
 
-A project’s **⋯** menu can continue its last recorded Codex or Claude Code conversation from the project root. If it’s already running in Burim, the menu selects that terminal. Choose **New Codex conversation** or **New Claude Code conversation** to start in a separate tab.
+A project’s **⋯** menu can continue its last recorded Codex or Claude Code conversation from the project root or a subfolder, in its original working directory. If it’s already running in Burim, the menu selects that terminal. Choose **New Codex conversation** or **New Claude Code conversation** to start in a separate tab.
+
+Conversations started elsewhere appear automatically once Burim confirms them in its terminal. For older missing entries, choose **⋯ → Recent conversations → Find missing conversations**. Compare the agent, folder, time and ID suffix of each **Local history** result. Searching or cancelling leaves your last conversation unchanged. Only local records that can be matched to this project are eligible. Deleted originals and other CLI profiles may be unavailable.
 
 Choose **⋯ → Recent conversations** to reopen a specific conversation Burim recorded for that project. The list starts with the last saved conversation for each agent and adds conversations as Burim confirms them. Enter a name directly in the list and click **Save**. Codex conversations share the name shown by `codex resume` when both use the same local Codex profile. Codex requires a name when renaming. For Claude Code, clear the field and click **Save** to remove the name in Burim. **Close** discards unsaved edits. Search by conversation or agent name, or pin a conversation to keep it at the top. Press **⌘⇧P** to search conversations across open projects.
 

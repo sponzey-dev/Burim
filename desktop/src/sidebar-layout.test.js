@@ -54,7 +54,8 @@ test("window shrink preserves the drag preference and pointer cancellation resto
     hasPointerCapture: () => true,
     releasePointerCapture() {},
   });
-  setupSidebarWidth(layout, handle);
+  const saves = [];
+  setupSidebarWidth(layout, handle, undefined, width => saves.push(width));
   const emit = (name, properties) => handle.dispatchEvent(Object.assign(new Event(name), properties));
   const pointer = { pointerId: 1, isPrimary: true, button: 0 };
 
@@ -62,6 +63,7 @@ test("window shrink preserves the drag preference and pointer cancellation resto
   emit("pointermove", { ...pointer, clientX: 410 });
   emit("pointerup", pointer);
   assert.equal(layout.style.get("--sidebar-width"), "410px");
+  assert.deepEqual(saves, [410]);
 
   layout.clientWidth = 620;
   resized();
@@ -76,4 +78,8 @@ test("window shrink preserves the drag preference and pointer cancellation resto
   emit("pointercancel", pointer);
   assert.equal(attributes.get("aria-valuenow"), 410);
   assert.equal(attributes.has("data-dragging"), false);
+  assert.deepEqual(saves, [410]);
+
+  setupSidebarWidth(layout, handle, saves.at(-1));
+  assert.equal(layout.style.get("--sidebar-width"), "410px");
 });

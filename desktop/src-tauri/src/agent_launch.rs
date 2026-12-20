@@ -93,6 +93,57 @@ impl Runtime {
         command
     }
 
+    pub(super) fn failure(
+        &self,
+        root: &Path,
+        agent: Agent,
+        terminal: u32,
+        owner: &Owner,
+        cwd: &Path,
+        id: &str,
+    ) -> PathBuf {
+        failure_path(self.directory.path(), root, agent, terminal, owner, cwd, id)
+    }
+
+    fn failures(&self, root: &Path, agent: Agent) -> impl Iterator<Item = i64> {
+        let prefix = format!("{}-", key(root, agent));
+        fs::read_dir(self.directory.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(move |entry| {
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                (name.starts_with(&prefix) && name.ends_with(".failed"))
+                    .then(|| failure_time(&entry.path()))
+                    .flatten()
+            })
+    }
+
+    pub(super) fn save_failed(&self, root: &Path, agent: Agent) -> bool {
+        self.failures(root, agent).next().is_some()
+    }
+
+    pub(super) fn latest_failed(&self, root: &Path, agent: Agent) -> bool {
+        let Some(last) = self.failures(root, agent).max() else {
+            return false;
+        };
+        let (saved, _) = Conversation::project_records(root, agent);
+        saved
+            .first()
+            .and_then(|entry| entry.confirmed_at)
+            .is_none_or(|time| time < last)
+    }
+
+    pub(super) fn lock_live(&self, terminal: u32, pty: &dyn MasterPty) -> Option<File> {
+        lock_history(&live_path(
+            self.directory.path(),
+            terminal,
+            pty.process_group_leader()?,
+        ))
+        .ok()
+    }
+
     pub(super) fn live_claude(&self, terminal: u32, pty: &dyn MasterPty) -> Option<ClaudeLive> {
         let group = pty.process_group_leader()?;
         let file = File::open(live_path(self.directory.path(), terminal, group)).ok()?;
@@ -101,7 +152,7 @@ impl Runtime {
     }
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Agent {
     Codex,
@@ -176,6 +227,12 @@ fn claude_executable(projects: &[PathBuf]) -> Option<PathBuf> {
         })
 }
 
+#[derive(Default, Serialize)]
+pub(super) struct ConversationList {
+    pub(super) entries: Vec<RecentConversation>,
+    pub(super) partial: bool,
+}
+
 pub(super) enum Conversation {
     Codex(Resume),
     Claude(ClaudeSession),
@@ -184,6 +241,7 @@ pub(super) enum Conversation {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct RecentConversation {
+    pub(super) cwd: PathBuf,
     pub(super) agent: Agent,
     pub(super) id: String,
     confirmed_at: Option<i64>,
@@ -221,62 +279,144 @@ fn conversation_names(
 }
 
 impl Conversation {
-    pub(super) fn latest(root: &Path, agent: Agent) -> Result<Self, Text> {
-        let saved = match agent {
-            Agent::Codex => read_record(root, agent, false).map(Self::Codex),
-            Agent::Claude => read_record(root, agent, false).map(Self::Claude),
-        };
-        saved
-            .filter(|saved| saved.valid_id(root).is_some())
-            .ok_or_else(|| Message::new("agent_menu.no_conversation").with("agent", agent.label()))?
-            .verify()
+    pub(super) fn cwd(&self) -> &Path {
+        match self {
+            Self::Codex(resume) => resume.cwd(),
+            Self::Claude(session) => &session.cwd,
+        }
     }
 
-    pub(super) fn selected(root: &Path, agent: Agent, id: &str) -> Result<Self, Text> {
-        Self::records(root, agent)?
+    pub(super) fn latest(root: &Path, agent: Agent) -> Result<Self, Text> {
+        let (records, partial) = Self::project_records(root, agent);
+        if partial {
+            return Err(Message::new("agent_menu.history_unavailable").into());
+        }
+        Self::first(records, agent)
+    }
+
+    fn first(records: Vec<Confirmation<Self>>, agent: Agent) -> Result<Self, Text> {
+        let saved = records
             .into_iter()
-            .find(|entry| entry.record.valid_id(root) == Some(id))
+            .next()
+            .ok_or_else(|| Message::new("agent_menu.no_conversation").with("agent", agent.label()))?
+            .record;
+        if saved.valid_id(saved.cwd()).is_none() || !saved.cwd().is_dir() {
+            return Err(Message::new("agent_menu.conversation_missing").into());
+        }
+        saved.verify()
+    }
+
+    // Only files keyed by this workspace are eligible. A legacy *.shell.json
+    // knows the working directory but not which parent opened the terminal.
+    fn project_records(root: &Path, agent: Agent) -> (Vec<Confirmation<Self>>, bool) {
+        let Some(path) = record_path(root, agent) else {
+            return (vec![], true);
+        };
+        let mut paths = vec![path.clone()];
+        let mut partial = false;
+        let prefix = format!("{}.{}-", key(root, agent), agent.name());
+        match fs::read_dir(path.parent().unwrap()) {
+            Ok(dir) => {
+                for file in dir {
+                    let Ok(file) = file else {
+                        partial = true;
+                        continue;
+                    };
+                    let name = file.file_name();
+                    let name = name.to_string_lossy();
+                    if name.starts_with(&prefix) && name.ends_with(".shell.json") {
+                        paths.push(file.path());
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(_) => partial = true,
+        }
+        paths.sort();
+        let mut records = Vec::new();
+        for file in paths {
+            let Ok(entries) = Self::records_at(&file, agent) else {
+                partial = true;
+                continue;
+            };
+            for entry in entries {
+                let cwd = entry.record.cwd();
+                if history_path(root, cwd, agent).as_ref() != Some(&file)
+                    || (cwd != root
+                        && cwd.exists()
+                        && cwd.canonicalize().as_deref().ok() != Some(cwd))
+                {
+                    partial = true;
+                    continue;
+                }
+                records.push(entry);
+            }
+        }
+        records.sort_by_key(|entry| std::cmp::Reverse(entry.confirmed_at));
+        (records, partial)
+    }
+
+    pub(super) fn selected(root: &Path, cwd: &Path, agent: Agent, id: &str) -> Result<Self, Text> {
+        if !cwd.starts_with(root) || cwd.canonicalize().as_deref().ok() != Some(cwd) {
+            return Err(Message::new("agent_menu.conversation_missing").into());
+        }
+        Self::records(root, cwd, agent)?
+            .into_iter()
+            .find(|entry| entry.record.valid_id(cwd) == Some(id))
             .ok_or_else(|| Message::new("agent_menu.conversation_missing"))?
             .record
             .verify()
     }
 
-    pub(super) fn recent(
-        root: &Path,
-        titles: &codex_title::Titles,
-    ) -> Result<Vec<RecentConversation>, Text> {
-        let mut recent = Vec::new();
+    pub(super) fn recent(root: &Path, titles: &codex_title::Titles) -> ConversationList {
+        let mut result = ConversationList::default();
         for agent in [Agent::Codex, Agent::Claude] {
-            for entry in Self::records(root, agent)? {
-                if let Some(id) = entry.record.valid_id(root) {
-                    let (name, legacy_name) =
-                        conversation_names(agent, id, entry.details.name, titles);
-                    recent.push(RecentConversation {
-                        agent,
-                        id: id.to_owned(),
-                        confirmed_at: entry.confirmed_at,
-                        name,
-                        legacy_name,
-                        pinned: entry.details.pinned,
-                        open: false,
-                    });
+            let (entries, partial) = Self::project_records(root, agent);
+            result.partial |= partial;
+            let mut seen = std::collections::HashSet::new();
+            for entry in entries {
+                let cwd = entry.record.cwd();
+                let Some(id) = entry.record.valid_id(cwd) else {
+                    result.partial = true;
+                    continue;
+                };
+                if !seen.insert(id.to_owned()) {
+                    continue;
                 }
+                let (name, legacy_name) = conversation_names(agent, id, entry.details.name, titles);
+                result.entries.push(RecentConversation {
+                    agent,
+                    id: id.to_owned(),
+                    cwd: cwd.to_owned(),
+                    confirmed_at: entry.confirmed_at,
+                    name,
+                    legacy_name,
+                    pinned: entry.details.pinned,
+                    open: false,
+                });
             }
         }
-        recent.sort_by_key(|entry| std::cmp::Reverse(entry.confirmed_at));
-        Ok(recent)
+        result
+            .entries
+            .sort_by_key(|entry| std::cmp::Reverse(entry.confirmed_at));
+        result
     }
 
     pub(super) fn label(
-        root: &Path,
+        workspace: &Path,
+        cwd: &Path,
         agent: Agent,
         id: &str,
         titles: &codex_title::Titles,
     ) -> Option<ConversationLabel> {
-        Self::records(root, agent)
+        Self::records(workspace, cwd, agent)
             .ok()?
             .into_iter()
-            .find(|entry| entry.record.valid_id(root) == Some(id))
+            .find(|entry| entry.record.valid_id(cwd) == Some(id))
+            .filter(|entry| match &entry.record {
+                Self::Claude(session) => claude_transcript(session).is_some(),
+                Self::Codex(_) => true,
+            })
             .map(|entry| {
                 let (name, legacy_name) = conversation_names(agent, id, entry.details.name, titles);
                 ConversationLabel {
@@ -289,11 +429,14 @@ impl Conversation {
     }
 
     pub(super) fn set_name(
-        root: &Path,
+        workspace: &Path,
+        cwd: &Path,
         agent: Agent,
         id: &str,
         name: Option<&str>,
         projects: &[PathBuf],
+        started: Option<u64>,
+        before_write: impl FnOnce(&Path, Option<&str>) -> bool,
     ) -> Result<Option<String>, Text> {
         let name = name.map(str::trim);
         if name == Some("") {
@@ -301,16 +444,44 @@ impl Conversation {
         }
         if agent == Agent::Codex {
             let name = name.ok_or_else(|| Message::new("agent_menu.codex_name_required"))?;
-            Self::selected(root, agent, id)?;
+            if !Self::records(workspace, cwd, agent)?
+                .iter()
+                .any(|entry| entry.record.valid_id(cwd) == Some(id))
+            {
+                return Err(Message::new("agent_menu.conversation_missing").into());
+            }
             let codex = Candidate::find(projects).ok_or_else(|| {
                 Message::new("agent_menu.executable_missing").with("agent", agent.label())
             })?;
-            return codex_title::rename(codex.executable(), root, id, name)
+            return codex_title::rename(codex.executable(), cwd, id, name, started, before_write)
                 .map(Some)
-                .map_err(|_| Message::new("agent_menu.codex_name_save_failed").into());
+                .map_err(|error| {
+                    Message::new(match error.kind() {
+                        io::ErrorKind::AlreadyExists => "agent_menu.name_confirm",
+                        io::ErrorKind::Interrupted => "agent_menu.conversation_changed",
+                        _ => "agent_menu.codex_name_save_failed",
+                    })
+                    .into()
+                });
+        }
+        if let Some(started) = started {
+            let Self::Claude(session) = Self::selected(workspace, cwd, agent, id)? else {
+                return Err(Message::new("agent_menu.conversation_changed").into());
+            };
+            if !session
+                .transcript_path
+                .metadata()
+                .and_then(|f| f.created())
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .is_some_and(|age| age.as_secs() >= started)
+            {
+                return Err(Message::new("agent_menu.conversation_changed").into());
+            }
         }
         Self::change_details(
-            root,
+            workspace,
+            cwd,
             agent,
             id,
             "agent_menu.history_name_save_failed",
@@ -323,12 +494,14 @@ impl Conversation {
 
     pub(super) fn set_pinned(
         root: &Path,
+        cwd: &Path,
         agent: Agent,
         id: &str,
         pinned: bool,
     ) -> Result<(), Text> {
         Self::change_details(
             root,
+            cwd,
             agent,
             id,
             "agent_menu.history_pin_save_failed",
@@ -339,7 +512,8 @@ impl Conversation {
     }
 
     fn change_details(
-        root: &Path,
+        workspace: &Path,
+        cwd: &Path,
         agent: Agent,
         id: &str,
         failed: &'static str,
@@ -348,16 +522,16 @@ impl Conversation {
         if !session_id(id) {
             return Err(Message::new("agent_menu.conversation_missing").into());
         }
-        let path = record_path(root, agent).ok_or_else(|| Message::new(failed))?;
+        let path = history_path(workspace, cwd, agent).ok_or_else(|| Message::new(failed))?;
         let result = match agent {
             Agent::Codex => update_details(
                 &path,
-                |entry: &Resume| entry.cwd() == root && entry.id.as_deref() == Some(id),
+                |entry: &Resume| entry.cwd() == cwd && entry.id.as_deref() == Some(id),
                 update,
             ),
             Agent::Claude => update_details(
                 &path,
-                |entry: &ClaudeSession| entry.cwd == root && entry.session_id == id,
+                |entry: &ClaudeSession| entry.cwd == cwd && entry.session_id == id,
                 update,
             ),
         };
@@ -371,12 +545,20 @@ impl Conversation {
         })
     }
 
-    fn records(root: &Path, agent: Agent) -> Result<Vec<Confirmation<Self>>, Text> {
-        let path = record_path(root, agent)
+    fn records(
+        workspace: &Path,
+        cwd: &Path,
+        agent: Agent,
+    ) -> Result<Vec<Confirmation<Self>>, Text> {
+        let path = history_path(workspace, cwd, agent)
             .ok_or_else(|| Message::new("agent_menu.history_unavailable"))?;
+        Self::records_at(&path, agent)
+    }
+
+    fn records_at(path: &Path, agent: Agent) -> Result<Vec<Confirmation<Self>>, Text> {
         let records = match agent {
-            Agent::Codex => History::read(&path).map(|history| history.into_entries(Self::Codex)),
-            Agent::Claude => History::read(&path).map(|history| history.into_entries(Self::Claude)),
+            Agent::Codex => History::read(path).map(|history| history.into_entries(Self::Codex)),
+            Agent::Claude => History::read(path).map(|history| history.into_entries(Self::Claude)),
         };
         records.or_else(|error| {
             if error.kind() == io::ErrorKind::NotFound {
@@ -389,6 +571,7 @@ impl Conversation {
 
     fn valid_id(&self, root: &Path) -> Option<&str> {
         let (cwd, id) = match self {
+            Self::Codex(resume) if !resume.same_profile() => return None,
             Self::Codex(resume) => (resume.cwd(), resume.id.as_deref()?),
             Self::Claude(session) => (session.cwd.as_path(), session.session_id.as_str()),
         };
@@ -417,7 +600,7 @@ fn key(path: &Path, agent: Agent) -> String {
     format!("{}-{digest:x}", agent.name())
 }
 
-fn record_path(path: &Path, agent: Agent) -> Option<PathBuf> {
+pub(super) fn record_path(path: &Path, agent: Agent) -> Option<PathBuf> {
     Some(
         Repository::skills_home()
             .ok()?
@@ -437,7 +620,11 @@ fn write_record(path: &Path, value: &impl Serialize) -> io::Result<()> {
     Ok(())
 }
 
-fn read_record<T: DeserializeOwned>(path: &Path, agent: Agent, nested: bool) -> Option<T> {
+fn read_record<T: DeserializeOwned>(root: &Path, path: &Path, agent: Agent) -> Option<T> {
+    let nested = root != path;
+    if nested && let Ok(record) = History::<T>::read(&history_path(root, path, agent)?) {
+        return Some(record.latest);
+    }
     let path = record_path(path, agent)?;
     if nested && let Ok(record) = History::<T>::read(&nested_record_path(&path)) {
         return Some(record.latest);
@@ -446,9 +633,31 @@ fn read_record<T: DeserializeOwned>(path: &Path, agent: Agent, nested: bool) -> 
     Some(history.latest)
 }
 
+fn legacy_path(root: &Path, cwd: &Path, agent: Agent) -> Option<PathBuf> {
+    (cwd != root)
+        .then(|| record_path(cwd, agent).map(|p| nested_record_path(&p)))
+        .flatten()
+}
+
 fn nested_record_path(path: &Path) -> PathBuf {
     // A subfolder can also be registered as a workspace in its own right.
     path.with_extension("shell.json")
+}
+
+pub(super) fn history_path(workspace: &Path, cwd: &Path, agent: Agent) -> Option<PathBuf> {
+    if !cwd.starts_with(workspace) {
+        return None;
+    }
+    let path = record_path(cwd, agent)?;
+    Some(if cwd == workspace {
+        path
+    } else {
+        path.with_file_name(format!(
+            "{}.{}.shell.json",
+            key(workspace, agent),
+            key(cwd, agent)
+        ))
+    })
 }
 
 fn update_details<T: Serialize + DeserializeOwned>(
@@ -535,48 +744,132 @@ fn lock_history(path: &Path) -> io::Result<File> {
     Ok(guard)
 }
 
+#[cfg(test)]
 fn remember<T: Serialize + DeserializeOwned>(
     path: &Path,
     latest: T,
     id: impl Fn(&T) -> Option<&str>,
+) -> io::Result<()> {
+    remember_with_legacy(path, latest, id, None)
+}
+
+#[cfg(test)]
+fn remember_with_legacy<T: Serialize + DeserializeOwned>(
+    path: &Path,
+    latest: T,
+    id: impl Fn(&T) -> Option<&str>,
+    legacy: Option<PathBuf>,
+) -> io::Result<()> {
+    remember_at(path, latest, id, legacy, SaveTime::now())
+}
+
+#[derive(Copy, Clone)]
+pub(super) struct SaveTime {
+    pub(super) at: i64,
+    retry: bool,
+}
+impl SaveTime {
+    pub(super) fn now() -> Self {
+        Self {
+            at: chrono::Utc::now().timestamp_millis(),
+            retry: false,
+        }
+    }
+    pub(super) fn retry(at: i64) -> Self {
+        Self { at, retry: true }
+    }
+}
+
+fn remember_at<T: Serialize + DeserializeOwned>(
+    path: &Path,
+    latest: T,
+    id: impl Fn(&T) -> Option<&str>,
+    legacy: Option<PathBuf>,
+    time: SaveTime,
 ) -> io::Result<()> {
     fs::create_dir_all(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
     let _guard = lock_history(path)?;
     let (previous, details) = match History::read(path) {
         Ok(history) => {
             let mut entries = history.into_entries(std::convert::identity);
+            if entries.iter().any(|e| {
+                id(&e.record) == id(&latest)
+                    && e.confirmed_at
+                        .is_some_and(|t| t > time.at || (time.retry && t == time.at))
+            }) {
+                return Ok(());
+            }
             let details = entries
                 .iter_mut()
                 .find(|entry| id(&entry.record) == id(&latest))
-                .map(|entry| std::mem::take(&mut entry.details))
-                .unwrap_or_default();
+                .map(|entry| std::mem::take(&mut entry.details));
             entries.retain(|entry| id(&entry.record) != id(&latest));
             (entries, details)
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            (Vec::new(), ConversationDetails::default())
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), None),
         Err(error) => return Err(error),
     };
+    // Only recover legacy details for an ID now confirmed in this workspace.
+    let details = details
+        .or_else(|| {
+            History::<T>::read(&legacy?)
+                .ok()?
+                .into_entries(std::convert::identity)
+                .into_iter()
+                .find(|entry| id(&entry.record) == id(&latest))
+                .map(|entry| entry.details)
+        })
+        .unwrap_or_default();
+    let mut entries = previous;
+    let entry = Confirmation {
+        record: latest,
+        confirmed_at: Some(time.at),
+        details,
+    };
+    if time.retry {
+        entries.push(entry);
+    } else {
+        entries.insert(0, entry);
+    }
+    // A retry keeps its original position. Equal timestamps favor a record
+    // already saved rather than promoting an older retry.
+    entries.sort_by_key(|e| std::cmp::Reverse(e.confirmed_at));
+    let mut entries = entries.into_iter();
+    let first = entries.next().unwrap();
     write_record(
         path,
         &History {
-            latest,
-            confirmed_at: Some(chrono::Utc::now().timestamp_millis()),
-            details,
-            previous,
+            latest: first.record,
+            confirmed_at: first.confirmed_at,
+            details: first.details,
+            previous: entries.collect(),
         },
     )
 }
 
-pub(super) fn remember_codex(root: &Path, resume: Resume) {
-    if let Some(path) = record_path(resume.cwd(), Agent::Codex) {
-        if resume.cwd() == root {
-            let _ = remember(&path, resume, |entry| entry.id.as_deref());
-        } else {
-            let _ = write_record(&nested_record_path(&path), &resume);
-        }
-    }
+pub(super) fn remember_codex(root: &Path, resume: Resume, time: SaveTime) -> Result<(), Text> {
+    let path = history_path(root, resume.cwd(), Agent::Codex)
+        .ok_or_else(|| Message::new("agent_menu.history_save_failed"))?;
+    let legacy = legacy_path(root, resume.cwd(), Agent::Codex);
+    remember_at(&path, resume, |entry| entry.id.as_deref(), legacy, time)
+        .map_err(|_| Message::new("agent_menu.history_save_failed").into())
+}
+
+pub(super) fn remember_claude(
+    root: &Path,
+    session: ClaudeSession,
+    time: SaveTime,
+) -> io::Result<()> {
+    let path =
+        history_path(root, &session.cwd, Agent::Claude).ok_or(io::ErrorKind::InvalidInput)?;
+    let legacy = legacy_path(root, &session.cwd, Agent::Claude);
+    remember_at(
+        &path,
+        session,
+        |entry| Some(entry.session_id.as_str()),
+        legacy,
+        time,
+    )
 }
 
 struct Lease {
@@ -626,20 +919,23 @@ impl Lease {
 #[derive(Deserialize, Serialize)]
 pub(super) struct ClaudeSession {
     pub(super) session_id: String,
-    transcript_path: PathBuf,
-    cwd: PathBuf,
+    pub(super) transcript_path: PathBuf,
+    pub(super) cwd: PathBuf,
 }
 
 #[derive(Deserialize)]
 struct ClaudeHook {
     hook_event_name: String,
+    source: Option<String>,
     #[serde(flatten)]
     session: ClaudeSession,
 }
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct ClaudeLive {
-    owner: Owner,
+    pub(super) owner: Owner,
+    pub(super) fresh: bool,
+    pub(super) transcript_path: PathBuf,
     pub(super) session_id: String,
     pub(super) cwd: PathBuf,
 }
@@ -648,7 +944,7 @@ fn live_path(runtime: &Path, terminal: u32, group: i32) -> PathBuf {
     runtime.join(format!("claude-{terminal}-{group}.json"))
 }
 
-fn claude_transcript(session: &ClaudeSession) -> Option<PathBuf> {
+pub(super) fn claude_transcript(session: &ClaudeSession) -> Option<PathBuf> {
     if !crate::codex_resume::session_id(&session.session_id) {
         return None;
     }
@@ -665,11 +961,42 @@ fn claude_transcript(session: &ClaudeSession) -> Option<PathBuf> {
     .then_some(transcript)
 }
 
+// The hook runs in a separate process. Share only the time of a failed
+// confirmation, scoped to this runtime, foreground owner and exact target.
+fn failure_path(
+    runtime: &Path,
+    root: &Path,
+    agent: Agent,
+    terminal: u32,
+    owner: &Owner,
+    cwd: &Path,
+    id: &str,
+) -> PathBuf {
+    let digest = Sha256::new_with_prefix(serde_json::to_vec(owner).unwrap())
+        .chain_update(cwd.as_os_str().as_encoded_bytes())
+        .chain_update(id)
+        .finalize();
+    runtime.join(format!("{}-{terminal}-{digest:x}.failed", key(root, agent)))
+}
+
+pub(super) fn failure_time(path: &Path) -> Option<i64> {
+    serde_json::from_reader(File::open(path).ok()?.take(64)).ok()
+}
+
+pub(super) fn mark_save_result(path: &Path, failed: bool, time: i64) {
+    if failed {
+        let _ = write_record(path, &time);
+    } else {
+        let _ = fs::remove_file(path);
+    }
+}
+
 fn claude_hook() {
     let event = serde_json::from_reader::<_, ClaudeHook>(io::stdin().lock().take(256 * 1024));
     let (
         Ok(ClaudeHook {
             hook_event_name,
+            source,
             mut session,
         }),
         Some(root),
@@ -684,27 +1011,64 @@ fn claude_hook() {
     if !cwd.starts_with(&root) || !session_id(&session.session_id) {
         return;
     }
-    if hook_event_name == "SessionStart" {
-        let _ = record_live_claude(&session.session_id, cwd);
+    if !matches!(
+        hook_event_name.as_str(),
+        "SessionStart" | "UserPromptSubmit" | "Stop" | "SessionEnd"
+    ) {
         return;
+    }
+    // Serialize switches in one terminal. A late Stop/SessionEnd must not
+    // promote the conversation that was active before a /resume.
+    let target = live_hook_target();
+    let _guard = target
+        .as_ref()
+        .and_then(|(path, _)| lock_history(path).ok());
+    if hook_event_name != "SessionStart"
+        && let Some((path, owner)) = target.as_ref()
+        && let Some(active) = File::open(path)
+            .ok()
+            .and_then(|f| serde_json::from_reader::<_, ClaudeLive>(f).ok())
+        && (active.owner != *owner || active.session_id != session.session_id)
+    {
+        return;
+    }
+    if let Some((path, owner)) = &target
+        && hook_event_name != "SessionEnd"
+    {
+        let _ = write_record(
+            path,
+            &ClaudeLive {
+                owner: owner.clone(),
+                cwd: cwd.clone(),
+                session_id: session.session_id.clone(),
+                transcript_path: session.transcript_path.clone(),
+                fresh: hook_event_name == "SessionStart" && source.as_deref() == Some("startup"),
+            },
+        );
     }
     if hook_event_name == "SessionEnd" {
         let _ = clear_live_claude(&session.session_id);
-    }
-    if !matches!(hook_event_name.as_str(), "Stop" | "SessionEnd") {
-        return;
     }
     let Some(transcript) = claude_transcript(&session) else {
         return;
     };
     session.cwd = cwd;
     session.transcript_path = transcript;
-    if let Some(path) = record_path(&session.cwd, Agent::Claude) {
-        if session.cwd == root {
-            let _ = remember(&path, session, |entry| Some(entry.session_id.as_str()));
-        } else {
-            let _ = write_record(&nested_record_path(&path), &session);
-        }
+    let marker = target.and_then(|(path, owner)| {
+        Some(failure_path(
+            path.parent()?,
+            &root,
+            Agent::Claude,
+            env::var(TERMINAL).ok()?.parse().ok()?,
+            &owner,
+            &session.cwd,
+            &session.session_id,
+        ))
+    });
+    let time = SaveTime::now();
+    let result = remember_claude(&root, session, time);
+    if let Some(path) = marker {
+        mark_save_result(&path, result.is_err(), time.at);
     }
 }
 
@@ -714,19 +1078,6 @@ fn live_hook_target() -> Option<(PathBuf, Owner)> {
     let group = env::var(CLAUDE_OWNER).ok()?.parse().ok()?;
     let owner = Owner::in_group(group, group)?;
     Some((live_path(&runtime, terminal, group), owner))
-}
-
-fn record_live_claude(session_id: &str, cwd: PathBuf) -> Option<()> {
-    let (path, owner) = live_hook_target()?;
-    let mut file = NamedTempFile::new_in(path.parent()?).ok()?;
-    let live = ClaudeLive {
-        owner,
-        session_id: session_id.to_owned(),
-        cwd,
-    };
-    serde_json::to_writer(&mut file, &live).ok()?;
-    file.persist(path).ok()?;
-    Some(())
 }
 
 fn clear_live_claude(session_id: &str) -> Option<()> {
@@ -742,7 +1093,7 @@ fn claude_settings() -> String {
     let update = serde_json::json!([{
         "hooks":[{"type":"command","command":"\"$BURIM_AGENT_HELPER\" --burim-claude-session","timeout":3}]
     }]);
-    serde_json::json!({"hooks":{"SessionStart":update,"Stop":update,"SessionEnd":update}})
+    serde_json::json!({"hooks":{"SessionStart":update,"UserPromptSubmit":update,"Stop":update,"SessionEnd":update}})
         .to_string()
 }
 
@@ -756,7 +1107,7 @@ fn configure_resume(command: &mut Command, agent: Agent, cwd: &Path, root: &Path
     }
     match agent {
         Agent::Codex if solo => {
-            let Some(resume) = read_record::<Resume>(cwd, agent, cwd != root) else {
+            let Some(resume) = read_record::<Resume>(root, cwd, agent) else {
                 return;
             };
             let Ok(saved) = resume.command(root) else {
@@ -768,7 +1119,7 @@ fn configure_resume(command: &mut Command, agent: Agent, cwd: &Path, root: &Path
         }
         Agent::Claude => {
             if solo
-                && let Some(session) = read_record::<ClaudeSession>(cwd, agent, cwd != root)
+                && let Some(session) = read_record::<ClaudeSession>(root, cwd, agent)
                 && session.cwd == cwd
                 && claude_transcript(&session).is_some()
             {
@@ -777,6 +1128,24 @@ fn configure_resume(command: &mut Command, agent: Agent, cwd: &Path, root: &Path
         }
         Agent::Codex => {}
     }
+}
+
+fn track_claude_args(args: &[OsString]) -> bool {
+    // Never override user-provided settings or change non-session subcommands.
+    let mut resume = args.is_empty();
+    for value in args {
+        match value.to_str().unwrap_or("") {
+            "--" => break,
+            "--settings" | "--help" | "-h" | "--version" | "--no-session-persistence" => {
+                return false;
+            }
+            s if s.starts_with("--settings=") => return false,
+            "--resume" | "-r" | "-c" | "--continue" => resume = true,
+            s if s.starts_with("--resume=") => resume = true,
+            _ => (),
+        }
+    }
+    resume
 }
 
 fn run_agent(
@@ -803,7 +1172,7 @@ fn run_agent(
             configure_resume(&mut command, agent, &cwd, &root, lease.solo);
         }
         if agent == Agent::Claude
-            && (!resume || args.is_empty())
+            && (!resume || track_claude_args(&args))
             && Path::new(command.get_program()).is_absolute()
             && Path::new(command.get_program())
                 .canonicalize()
@@ -876,6 +1245,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_resume_keeps_tracking_without_overriding_settings() {
+        for args in [
+            vec!["--resume", "id"],
+            vec!["-r"],
+            vec!["--continue"],
+            vec!["-c"],
+            vec!["--resume=id"],
+        ] {
+            assert!(track_claude_args(
+                &args.into_iter().map(OsString::from).collect::<Vec<_>>()
+            ));
+        }
+        for args in [
+            vec!["--resume", "id", "--settings", "local.json"],
+            vec!["--settings={}", "-c"],
+            vec!["--help"],
+        ] {
+            assert!(!track_claude_args(
+                &args.into_iter().map(OsString::from).collect::<Vec<_>>()
+            ));
+        }
+    }
+
+    #[test]
     fn codex_titles_supersede_legacy_names_for_display() {
         let titles = codex_title::Titles::from([("thread".into(), "Codex title".into())]);
         let names = |agent, id| conversation_names(agent, id, Some("Burim name".into()), &titles);
@@ -902,6 +1295,95 @@ mod tests {
         TestRecord { id: id.to_owned() }
     }
 
+    #[test]
+    fn latest_distinguishes_missing_history_corrupt_history_and_an_invalid_session() {
+        let storage = tempfile::tempdir().unwrap();
+        let root = storage.path();
+        let path = root.join("history.json");
+        let latest = || {
+            Conversation::records_at(&path, Agent::Codex)
+                .and_then(|records| Conversation::first(records, Agent::Codex))
+        };
+        let error = || {
+            latest()
+                .err()
+                .expect("latest conversation should be unavailable")
+        };
+        assert_eq!(
+            error(),
+            Message::new("agent_menu.no_conversation")
+                .with("agent", "Codex")
+                .into()
+        );
+        fs::write(&path, b"{").unwrap();
+        assert_eq!(
+            error(),
+            Message::new("agent_menu.history_unavailable").into()
+        );
+
+        let id = "019b1c60-8fb6-7520-8f49-5a970cebce51";
+        let mut saved = serde_json::json!({
+            "id": id, "cwd": root, "executable": "/fixture/codex", "no_daemon": false,
+            "installation": { "device": 0, "inode": 0, "size": 0, "modified": [0, 0], "changed": [0, 0] },
+        });
+        write_record(&path, &saved).unwrap();
+        assert_eq!(latest().ok().unwrap().id(), id);
+        saved["id"] = serde_json::Value::Null;
+        write_record(&path, &saved).unwrap();
+        assert_eq!(
+            error(),
+            Message::new("agent_menu.conversation_missing").into()
+        );
+    }
+
+    #[test]
+    fn concurrent_save_keeps_failure_and_retry_order() {
+        let runtime = Runtime::new().unwrap();
+        let root = runtime.directory.path();
+        for agent in [Agent::Codex, Agent::Claude] {
+            let history = root.join(agent.name());
+            fs::write(&history, b"unreadable").unwrap();
+            assert!(confirm(&history, "x").is_err());
+            let owner: Owner = serde_json::from_str(r#"{"pid":77,"started":[5,1]}"#).unwrap();
+            let x = runtime.failure(root, agent, 1, &owner, root, "x");
+            let y = runtime.failure(root, agent, 2, &owner, root, "y");
+            mark_save_result(&x, true, 12);
+            fs::remove_file(&history).unwrap();
+            confirm(&history, "y").unwrap();
+            mark_save_result(&y, false, 23);
+            assert_eq!(failure_time(&x), Some(12));
+            assert_eq!(failure_time(&y), None);
+            assert_ne!(x, runtime.failure(root, agent, 1, &owner, root, "z"));
+            assert_ne!(
+                x,
+                runtime.failure(root, agent, 1, &owner, &root.join("sub"), "x")
+            );
+            assert!(runtime.save_failed(root, agent), "Y cleared X");
+            let retry = || {
+                remember_at(
+                    &history,
+                    record("x"),
+                    |entry| Some(entry.id.as_str()),
+                    None,
+                    SaveTime::retry(12),
+                )
+            };
+            retry().unwrap();
+            mark_save_result(&x, false, 12);
+            assert!(!runtime.save_failed(root, agent));
+            pin(&history, "x", true).unwrap();
+            retry().unwrap();
+            let saved = History::<TestRecord>::read(&history).unwrap();
+            assert_eq!(saved.previous.len(), 1);
+            assert!(saved.previous[0].details.pinned);
+            assert_eq!(saved.previous[0].confirmed_at, Some(12));
+            assert_eq!(
+                History::<TestRecord>::read(&history).unwrap().latest.id,
+                "y"
+            );
+        }
+    }
+
     fn confirm(path: &Path, id: &str) -> io::Result<()> {
         remember(path, record(id), |entry| Some(entry.id.as_str()))
     }
@@ -924,6 +1406,80 @@ mod tests {
                 details.pinned = pinned;
             },
         )
+    }
+
+    #[test]
+    fn legacy_details_are_adopted_only_after_exact_reconfirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("old.shell.json");
+        let scoped = dir.path().join("workspace.shell.json");
+        confirm(&legacy, "first").unwrap();
+        name(&legacy, "first", Some("이전 이름")).unwrap();
+        pin(&legacy, "first", true).unwrap();
+        let before = fs::read(&legacy).unwrap();
+        let adopt = |id| {
+            remember_with_legacy(
+                &scoped,
+                record(id),
+                |row| Some(&row.id),
+                Some(legacy.clone()),
+            )
+            .unwrap()
+        };
+        adopt("other");
+        assert!(!History::<TestRecord>::read(&scoped).unwrap().details.pinned);
+        adopt("first");
+        let saved = History::<TestRecord>::read(&scoped).unwrap();
+        assert_eq!(saved.details.name.as_deref(), Some("이전 이름"));
+        assert!(saved.details.pinned);
+        name(&scoped, "first", None).unwrap();
+        adopt("first");
+        assert!(
+            History::<TestRecord>::read(&scoped)
+                .unwrap()
+                .details
+                .name
+                .is_none()
+        );
+        assert_eq!(fs::read(legacy).unwrap(), before);
+    }
+
+    #[test]
+    fn nested_conversation_names_use_distinct_history_and_survive_reconfirmation() {
+        let workspace = Path::new("/projects/workspace");
+        let cwd = workspace.join("tools");
+        let nested = history_path(workspace, &cwd, Agent::Claude).unwrap();
+        let standalone = history_path(&cwd, &cwd, Agent::Claude).unwrap();
+        assert_ne!(nested, nested_record_path(&standalone));
+        assert_ne!(
+            nested,
+            history_path(Path::new("/projects"), &cwd, Agent::Claude).unwrap()
+        );
+        assert!(
+            history_path(
+                workspace,
+                Path::new("/projects/workspace-other"),
+                Agent::Claude
+            )
+            .is_none()
+        );
+
+        let storage = tempfile::tempdir().unwrap();
+        let history = storage.path().join(nested.file_name().unwrap());
+        write_record(&history, &record("old")).unwrap();
+        name(&history, "old", Some("하위 작업")).unwrap();
+        confirm(&history, "new").unwrap();
+        confirm(&history, "old").unwrap();
+        let saved = History::<TestRecord>::read(&history).unwrap();
+        assert_eq!(saved.latest.id, "old");
+        assert_eq!(saved.details.name.as_deref(), Some("하위 작업"));
+        assert_eq!(saved.previous[0].record.id, "new");
+        assert!(
+            !storage
+                .path()
+                .join(standalone.file_name().unwrap())
+                .exists()
+        );
     }
 
     #[test]

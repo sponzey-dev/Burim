@@ -99,6 +99,7 @@ export function bindTerminalIme(terminal, preview, selectAll = () => {}) {
     input: onInput,
     keydown: onKeydown,
     "burim-select-all": onSelectAll,
+    "burim-pane-leave": preserveComposition,
     keypress(event) { if (isHangulKey(event)) event.stopPropagation(); },
     compositionstart() { commit(); composing = true; compositionText = ""; },
     compositionupdate(event) { compositionText = event.data ?? ""; },
@@ -131,7 +132,8 @@ export function bindTerminalIme(terminal, preview, selectAll = () => {}) {
   // Pointer focus changes precede click. Flush to the outgoing PTY before
   // WebKit clears the marked text and the next tab becomes active.
   function beforeSwitch(event) {
-    if (event.target.closest?.("#work-tabs, #new-terminal, .sidebar button")) preserveComposition();
+    if (!element.contains?.(event.target) &&
+        event.target.closest?.(".work-pane, .workspace-heading, .split-handle, #work-tabs, #new-terminal, .sidebar button")) preserveComposition();
   }
   document?.addEventListener("pointerdown", beforeSwitch, true);
   document?.addEventListener("burim-language-changed", preserveComposition);

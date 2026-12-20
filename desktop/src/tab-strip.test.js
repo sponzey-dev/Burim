@@ -22,3 +22,16 @@ test("opens once for a primary double-click on either blank part of the tab stri
   clickTwice({ target: gap, button: 0 });
   assert.deepEqual(opened, [project, project]);
 });
+
+test("only a primary double click on the tab label toggles its pane", async () => {
+  const { bindPaneZoom } = await import("./tab-strip.js");
+  const tab = new EventTarget();
+  let toggles = 0;
+  bindPaneZoom(tab, () => toggles++);
+  for (const [type,button] of [["click",0],["dblclick",1],["dblclick",0]]) {
+    const event = new Event(type);
+    Object.assign(event, {button});
+    tab.dispatchEvent(event);
+  }
+  assert.equal(toggles,1);
+});

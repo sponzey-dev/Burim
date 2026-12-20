@@ -1,6 +1,110 @@
-export function captureWorkspaces(workspaces, selected, kept = new Set(), recovered = []) {
+import { leaves, show } from "./split-layout.js";
+
+// Shells can exit between capture and the native write. Indices would then
+// refer to unrelated tabs. These keys are local to one workspace.
+function tabKey(item) {
+  return item.kind === "terminal" ? "terminal:" + item.number : "editor:" + item.path;
+}
+
+function encode(node, leaf) {
+  if (!node.axis) return leaf(node);
+  const { axis, ratio, first, second } = node;
+  return { axis, ratio, first: encode(first, leaf), second: encode(second, leaf) };
+}
+
+function captureGroups(tree, items) {
+  return encode(tree.root, pane => ({
+    items: pane.items.filter(item => items.includes(item)).map(tabKey),
+    active: items.includes(pane.active) ? tabKey(pane.active) : null,
+    focused: pane === tree.focus,
+  }));
+}
+
+// Only resolve references to objects that have already opened. A lost item
+// prunes its branch. Corrupt geometry never replaces the working flat view.
+function decode(saved, leaf, depth = 0) {
+  if (!saved || typeof saved !== "object" || depth > 96) throw Error("Invalid split");
+  if (!("axis" in saved)) return leaf(saved);
+  const { axis, ratio } = saved;
+  if (!["x","y"].includes(axis) || !Number.isFinite(ratio) || ratio <= 0 || ratio >= 1) {
+    throw Error("Invalid divider");
+  }
+  const first = decode(saved.first, leaf, depth+1);
+  const second = decode(saved.second, leaf, depth+1);
+  return first && second ? {axis,ratio,first,second} : first ?? second;
+}
+
+function restoreGroups(tree, saved, opened) {
+  const items = opened.filter(Boolean);
+  const remaining = new Map(items.map(item => [tabKey(item),item]));
+  if (remaining.size !== items.length) return false;
+  let focus;
+  const seen = new Set();
+  try {
+    const root = decode(saved, entry => {
+      if (!Array.isArray(entry.items)) throw Error("Invalid group");
+      const members = [];
+      for (const key of entry.items) {
+        if (typeof key !== "string" || seen.has(key)) throw Error("Invalid tab");
+        seen.add(key);
+        if (remaining.has(key)) members.push(remaining.get(key));
+        remaining.delete(key);
+      }
+      if (entry.items.length && !members.length) return;
+      const active = members.find(item => tabKey(item) === entry.active) ?? members[0];
+      const pane = {items:members,active};
+      if (entry.focused) {
+        if (focus) throw Error("Multiple focused groups");
+        focus = pane;
+      }
+      return pane;
+    });
+    if (!root || remaining.size) return false;
+    tree.root = root;
+    tree.focus = focus ?? leaves(root)[0];
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function restoreBoard(board, saved, restored, selected) {
+  const seen = new Set();
+  if (saved) {
+    try {
+      const root = decode(saved, ({path}) => {
+        if (typeof path !== "string" || seen.has(path)) throw Error("Invalid slot");
+        seen.add(path);
+        const workspace = restored.get(path);
+        if (workspace) return {workspace};
+      });
+      const slots = leaves(root);
+      const focus = selected ? slots.find(s => s.workspace === selected) : slots[0];
+      if (focus) {
+        Object.assign(board,{root,focus});
+        return focus.workspace;
+      }
+    } catch {
+      // Display the selected workspace alone, retaining all other workspaces.
+    }
+  }
+  const fallback = selected ?? restored.values().next().value;
+  if (fallback) show(board,fallback);
+  return fallback;
+}
+
+function codexDraft(item) {
+  const agent = item.agent;
+  const value = agent?.name === "Codex"
+    ? agent.pendingName ?? agent.confirmName?.value ?? agent.failedName?.value
+    : item.codexDraft;
+  return value ? { codexDraft: value } : {};
+}
+
+export function captureWorkspaces(workspaces, selected, kept = new Set(), recovered = [], board) {
   return {
     version: 1,
+    ...(board?.root?.axis && {layout: encode(board.root, slot => ({path: slot.workspace.path}))}),
     selected: selected?.path ?? null,
     recovered,
     workspaces: Array.from(workspaces, workspace => {
@@ -8,12 +112,14 @@ export function captureWorkspaces(workspaces, selected, kept = new Set(), recove
       const index = items.indexOf(workspace.active);
       return {
         path: workspace.path,
+        ...(workspace.layout && {layout: captureGroups(workspace.layout, items)}),
         active: index < 0 ? null : index,
         tabs: items.map(item => item.kind === "terminal"
           ? {
               kind: "terminal", number: item.number,
               ...(item.terminalId && { terminal: item.terminalId() }),
               ...(item.customName && { name: item.customName }),
+              ...codexDraft(item),
             }
           : { kind: "editor", path: item.path, ...(kept.has(item) && { draft: item.draft() }) }),
       };
@@ -21,7 +127,7 @@ export function captureWorkspaces(workspaces, selected, kept = new Set(), recove
   };
 }
 
-export async function restoreWorkspaces(session, openFolder, openTab, activate, failed) {
+export async function restoreWorkspaces(session, openFolder, openTab, activate, failed, board) {
   const seen = new Set();
   const restored = new Map();
   for (const entry of session.workspaces) {
@@ -47,7 +153,10 @@ export async function restoreWorkspaces(session, openFolder, openTab, activate, 
         items.push(undefined);
       }
     }
-    activate(workspace, items[entry.active] ?? items.find(Boolean));
+    const split = workspace.layout && entry.layout && restoreGroups(workspace.layout, entry.layout, items);
+    activate(workspace, split ? workspace.layout.focus.active : items[entry.active] ?? items.find(Boolean));
   }
-  return restored.get(session.selected) ?? restored.values().next().value;
+  const selected = restored.get(session.selected);
+  return board ? restoreBoard(board, session.layout, restored, selected)
+    : selected ?? restored.values().next().value;
 }

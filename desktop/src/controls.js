@@ -1,8 +1,9 @@
 import { bindText } from "./i18n.js";
 
 const icons = {
+  split: "◫", zoom: "⛶", restore: "❐", balance: "⊞",
   add: "+", close: "×", refresh: "↻", more: "⋯", terminal: "›_", codex: "",
-  editor: "✎", skills: "◇", plugins: "", recent: "◷", folder: "", update: "↑", search: "",
+  git: "±", editor: "✎", skills: "◇", plugins: "", recent: "◷", folder: "", update: "↑", search: "",
 };
 
 export function decorateButton(button, icon, label, shortcut = "") {
@@ -79,22 +80,25 @@ export function closeActionMenu() {
   active?.hidePopover();
 }
 
-export function createActionMenu(label, { icon, name, dismissOnOutsidePointerDown = false } = {}) {
+export function createActionMenu(label, { icon, name, contextTarget, dismissOnOutsidePointerDown = false } = {}) {
   const container = document.createElement("div");
   container.className = "action-control";
-  const trigger = document.createElement("button");
-  trigger.type = "button";
-  trigger.className = "action-trigger";
-  if (icon) decorateButton(trigger, icon, name || label);
-  else bindText(trigger, label);
-  trigger.setAttribute("aria-expanded", "false");
+  const trigger = contextTarget ?? document.createElement("button");
+  if (!contextTarget) {
+    trigger.type = "button";
+    trigger.className = "action-trigger";
+    if (icon) decorateButton(trigger, icon, name || label);
+    else bindText(trigger, label);
+    trigger.setAttribute("aria-expanded", "false");
+    container.append(trigger);
+  }
 
   const popover = document.createElement("div");
   popover.className = "action-popover";
   popover.setAttribute("popover", dismissOnOutsidePointerDown ? "manual" : "auto");
   popover.setAttribute("role", "group");
   bindText(popover, name || label, "aria-label");
-  container.append(trigger, popover);
+  container.append(popover);
   const escapeTarget = dismissOnOutsidePointerDown ? document : popover;
 
   function position() {
@@ -132,7 +136,7 @@ export function createActionMenu(label, { icon, name, dismissOnOutsidePointerDow
 
   popover.addEventListener("beforetoggle", (event) => {
     const open = event.newState === "open";
-    trigger.setAttribute("aria-expanded", String(open));
+    if (!contextTarget) trigger.setAttribute("aria-expanded", String(open));
     if (open) {
       active = popover;
       window.addEventListener("resize", position);
@@ -148,7 +152,7 @@ export function createActionMenu(label, { icon, name, dismissOnOutsidePointerDow
       if (active === popover) active = undefined;
     }
   });
-  trigger.addEventListener("click", () => {
+  if (!contextTarget) trigger.addEventListener("click", () => {
     if (trigger.disabled) return;
     if (popover.matches(":popover-open")) {
       popover.hidePopover();

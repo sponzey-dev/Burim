@@ -25,6 +25,7 @@ test("external activity shows checking, last known rows on failure, and a confir
   details.open = false;
   renderExternalActivity(panel, "ready", { running: 1, rows: [{ ...row, state: "running" }] }, element);
   assert.equal(details.open, false);
+  assert.equal(list.rows[0].title, "Rename this conversation in the terminal where it is running.");
 
   renderExternalActivity(panel, "ready", { running: 0, rows: [] }, element);
   assert.equal(badge.hidden, true);

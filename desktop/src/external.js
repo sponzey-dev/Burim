@@ -34,6 +34,7 @@ export function renderExternalActivity(panel, scan, folder, createRow = () => do
     const entry = createRow();
     const key = { running: "external.state_running", ended: "external.state_ended", "last seen": "external.state_last_seen" }[state];
     entry.textContent = t("external.process", { agent, pid, terminal, state: key ? t(key) : state });
+    if (state === "running") entry.title = t("agent_menu.name_external");
     return entry;
   }));
 }

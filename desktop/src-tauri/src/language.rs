@@ -12,6 +12,8 @@ const MODES: [(&str, Mode); 3] = [
     ("language-ko", Mode::Ko),
     ("language-en", Mode::En),
 ];
+pub(super) const UNDO_ID: &str = "undo-input";
+pub(super) const REDO_ID: &str = "redo-input";
 pub(super) const SELECT_ALL_ID: &str = "select-all-input";
 pub(super) const CONVERSATION_QUICK_OPEN_ID: &str = "quick-open-conversation";
 
@@ -35,6 +37,8 @@ struct LanguageMenu {
     check_for_updates: MenuItem<Wry>,
     notifications: MenuItem<Wry>,
     quit: MenuItem<Wry>,
+    undo: MenuItem<Wry>,
+    redo: MenuItem<Wry>,
     select_all: MenuItem<Wry>,
     quick_open: MenuItem<Wry>,
     conversation_quick_open: MenuItem<Wry>,
@@ -103,6 +107,8 @@ impl LanguageMenu {
             option.set_checked(state.mode == mode)?;
         }
         self.quit.set_text(state.locale.text("app.quit"))?;
+        self.undo.set_text(state.locale.text("ui.undo"))?;
+        self.redo.set_text(state.locale.text("ui.redo"))?;
         self.select_all.set_text(state.locale.text("ui.select_all"))?;
         self.quick_open.set_text(state.locale.text("quick_open.title"))?;
         self.conversation_quick_open
@@ -144,6 +150,25 @@ pub(super) fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     file.insert(&conversation_quick_open, 1)?;
     // The default macOS Edit command sends selectAll: to WebKit's whole page.
     let edit = items[2].as_submenu_unchecked();
+    // WebKit's undo manager doesn't see transactions made by CodeMirror.
+    let undo = MenuItem::with_id(
+        app,
+        UNDO_ID,
+        state.locale.text("ui.undo"),
+        true,
+        Some("Cmd+Z"),
+    )?;
+    let redo = MenuItem::with_id(
+        app,
+        REDO_ID,
+        state.locale.text("ui.redo"),
+        true,
+        Some("Cmd+Shift+Z"),
+    )?;
+    edit.remove_at(1)?;
+    edit.remove_at(0)?;
+    edit.insert(&undo, 0)?;
+    edit.insert(&redo, 1)?;
     let select_all = MenuItem::with_id(
         app,
         SELECT_ALL_ID,
@@ -222,6 +247,8 @@ pub(super) fn menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         check_for_updates,
         notifications,
         quit,
+        undo,
+        redo,
         select_all,
         quick_open,
         conversation_quick_open,

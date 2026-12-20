@@ -25,4 +25,6 @@ test("finds saved names, agents, and project names and paths", () => {
   assert.deepEqual(ids("/client-b/api"), ["b-1", "b-2"]);
   assert.deepEqual(ids("api"), ["b-1", "a-2", "b-2", "a-1"]);
   assert.deepEqual(ids("missing"), []);
+  const nested = {workspace: a, entry: {...results[0].entry, cwd: "/client-a/api/src/sub"}};
+  assert.deepEqual(matchConversations([...results,nested], "src/sub"), [nested]);
 });

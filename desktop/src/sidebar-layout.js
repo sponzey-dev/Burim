@@ -2,6 +2,27 @@ import { bindMessage } from "./i18n.js";
 
 const minimumListHeight = 48;
 const keyboardStep = 16;
+const settingsKey = "burim.sidebar.layout.v1";
+
+export function setupSidebar(container, layout, widthHandle) {
+  let saved = {};
+  try {
+    const value = JSON.parse(localStorage.getItem(settingsKey));
+    if (value && typeof value === "object" && !Array.isArray(value)) saved = value;
+  } catch {
+    // The splitters still work when preferences are unavailable.
+  }
+  function save(change) {
+    Object.assign(saved, change);
+    try {
+      localStorage.setItem(settingsKey, JSON.stringify(saved));
+    } catch {
+      // Keep the live layout even if storage is unavailable.
+    }
+  }
+  setupSidebarLayout(container, saved.weights, weights => save({ weights }));
+  setupSidebarWidth(layout, widthHandle, saved.width, width => save({ width }));
+}
 
 export function sidebarWidth(windowWidth, preferred = Math.min(226, windowWidth * 0.22)) {
   const min = 164;
@@ -9,8 +30,8 @@ export function sidebarWidth(windowWidth, preferred = Math.min(226, windowWidth 
   return { min, max, current: Math.round(Math.max(min, Math.min(max, preferred))) };
 }
 
-export function setupSidebarWidth(layout, handle) {
-  let preferred;
+export function setupSidebarWidth(layout, handle, initialWidth, save = () => {}) {
+  let preferred = Number.isFinite(initialWidth) && initialWidth > 0 ? initialWidth : undefined;
   let drag;
   const width = () => sidebarWidth(layout.clientWidth, preferred);
 
@@ -24,9 +45,10 @@ export function setupSidebarWidth(layout, handle) {
 
   function adjust(target) {
     const next = sidebarWidth(layout.clientWidth, target).current;
-    if (next === width().current) return;
+    if (next === width().current) return false;
     preferred = next;
     render();
+    return true;
   }
 
   function finish(cancel) {
@@ -38,7 +60,7 @@ export function setupSidebarWidth(layout, handle) {
     if (cancel) {
       preferred = original;
       render();
-    }
+    } else if (preferred !== original) save(preferred);
   }
 
   handle.addEventListener("pointerdown", event => {
@@ -63,7 +85,7 @@ export function setupSidebarWidth(layout, handle) {
     if (event.isComposing || event.metaKey || event.ctrlKey || event.altKey || drag) return;
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
     event.preventDefault();
-    adjust(width().current + (event.key === "ArrowLeft" ? -keyboardStep : keyboardStep));
+    if (adjust(width().current + (event.key === "ArrowLeft" ? -keyboardStep : keyboardStep))) save(preferred);
   });
 
   new ResizeObserver(render).observe(layout);
@@ -98,19 +120,24 @@ export function moveBoundary(heights, minimums, upper, delta) {
   return next;
 }
 
-export function setupSidebarLayout(container) {
-  const panes = Array.from(container.querySelectorAll("[data-sidebar-pane]"), element => ({
-    element,
-    header: element.querySelector(":scope > [aria-expanded]"),
-    handle: element.previousElementSibling,
-    weight: Number(element.dataset.sidebarPane),
-  }));
+export function setupSidebarLayout(container, weights, save = () => {}) {
+  const panes = Array.from(container.querySelectorAll("[data-sidebar-pane]"), element => {
+    const toggle = element.querySelector(":scope > [aria-expanded], :scope > .side-section-header > [aria-expanded]");
+    const weight = weights?.[element.id];
+    return {
+      element, toggle,
+      header: toggle?.parentElement === element ? toggle : toggle?.parentElement,
+      handle: element.previousElementSibling,
+      weight: Number.isFinite(weight) && weight >= 0 ? weight : Number(element.dataset.sidebarPane),
+    };
+  });
   let layout;
   let drag;
+  const saveWeights = () => save(Object.fromEntries(panes.map(pane => [pane.element.id, pane.weight])));
 
   function render() {
     const visible = panes.filter(({ element }) => element.getClientRects().length);
-    const open = visible.filter(({ header }) => header?.getAttribute("aria-expanded") !== "false");
+    const open = visible.filter(({ toggle }) => toggle?.getAttribute("aria-expanded") !== "false");
     const boundaries = new Set(open.slice(1).map(({ handle }) => handle));
     for (const pane of panes) {
       if (pane.handle) pane.handle.hidden = !boundaries.has(pane.handle);
@@ -119,17 +146,19 @@ export function setupSidebarLayout(container) {
     const fixedHeight = visible.filter(pane => !open.includes(pane))
       .reduce((sum, pane) => sum + pane.element.offsetHeight, 0);
     const dividerHeight = [...boundaries].reduce((sum, handle) => sum + handle.offsetHeight, 0);
-    const available = Math.max(0, container.clientHeight - fixedHeight - dividerHeight);
     const headers = open.map(({ header }) => (header ? header.offsetHeight + 1 : 0));
     const minimums = headers.map(height => height + minimumListHeight);
-    const heights = paneHeights(available, open.map(({ weight }) => weight), minimums, headers);
-    // At the minimum window height, prioritize the headings when room is tight.
-    const limits = minimums.map((minimum, index) => Math.min(minimum, heights[index]));
+    // If the panes cannot fit, scroll the sidebar rather than clipping a section.
+    const room = container.clientHeight - fixedHeight - dividerHeight;
+    const available = Math.max(room, minimums.reduce((sum, minimum) => sum + minimum, 0));
+    container.toggleAttribute("data-overflow", available > room);
     if (drag && (drag.available !== available || drag.open.length !== open.length ||
         drag.open.some((pane, index) => pane !== open[index]))) {
-      finishDrag();
+      finishDrag(true);
+      return;
     }
-    layout = { open, available, minimums: limits, heights };
+    const heights = paneHeights(available, open.map(({ weight }) => weight), minimums);
+    layout = { open, available, minimums, heights };
 
     open.forEach((pane, index) => {
       pane.element.style.setProperty("--pane-height", `${heights[index]}px`);
@@ -142,35 +171,36 @@ export function setupSidebarLayout(container) {
         handle.dataset.label = label;
       }
       handle.setAttribute("aria-controls", preceding.id);
-      handle.setAttribute("aria-valuemin", limits[index - 1]);
-      handle.setAttribute("aria-valuemax", heights[index - 1] + heights[index] - limits[index]);
+      handle.setAttribute("aria-valuemin", minimums[index - 1]);
+      handle.setAttribute("aria-valuemax", heights[index - 1] + heights[index] - minimums[index]);
       handle.setAttribute("aria-valuenow", heights[index - 1]);
     });
   }
 
   function adjust(start, upper, delta) {
-    if (upper < 0 || start.open.length < 2) return;
+    if (upper < 0 || start.open.length < 2) return false;
     const next = moveBoundary(start.heights, start.minimums, upper, delta);
-    if (next[upper] === start.heights[upper] && (!drag || !drag.moved)) return;
-    if (drag) drag.moved = true;
+    if (next[upper] === start.heights[upper] && (!drag || !drag.moved)) return false;
     const totalExtra = next.reduce((sum, height, index) => sum + height - start.minimums[index], 0);
-    if (totalExtra <= 0) return;
+    if (totalExtra <= 0) return false;
+    if (drag) drag.moved = true;
     const totalWeight = start.open.reduce((sum, pane) => sum + pane.weight, 0) || start.open.length;
     start.open.forEach((pane, index) => {
       pane.weight = totalWeight * (next[index] - start.minimums[index]) / totalExtra;
     });
     render();
+    return true;
   }
 
   function finishDrag(cancel = false) {
     if (!drag) return;
-    const { handle, pointerId, open, weights } = drag;
+    const { handle, pointerId, open, weights, moved } = drag;
     drag = undefined;
     if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
     if (cancel) {
       open.forEach((pane, index) => { pane.weight = weights[index]; });
       render();
-    }
+    } else if (moved) saveWeights();
   }
 
   for (const pane of panes) {
@@ -204,20 +234,26 @@ export function setupSidebarLayout(container) {
       if (drag?.pointerId === event.pointerId) finishDrag(true);
     });
     handle.addEventListener("keydown", event => {
+      if (event.isComposing || event.metaKey || event.ctrlKey || event.altKey || drag) return;
       if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
       event.preventDefault();
       render();
-      adjust(layout, layout.open.indexOf(pane) - 1, event.key === "ArrowUp" ? -keyboardStep : keyboardStep);
+      if (adjust(layout, layout.open.indexOf(pane) - 1, event.key === "ArrowUp" ? -keyboardStep : keyboardStep)) {
+        saveWeights();
+      }
     });
   }
 
-  new ResizeObserver(render).observe(container);
+  const resize = new ResizeObserver(render);
+  resize.observe(container);
   const visibility = new MutationObserver(render);
-  for (const { element, header } of panes) {
+  for (const { element, header, toggle } of panes) {
+    resize.observe(element);
     visibility.observe(element, {
       attributes: true, attributeFilter: ["hidden"], childList: !header,
     });
-    if (header) visibility.observe(header, { attributes: true, attributeFilter: ["aria-expanded"] });
+    if (header) resize.observe(header);
+    if (toggle) visibility.observe(toggle, { attributes: true, attributeFilter: ["aria-expanded"] });
   }
   render();
 }

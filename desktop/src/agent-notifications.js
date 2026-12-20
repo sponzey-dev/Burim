@@ -93,12 +93,16 @@ export function createAgentNotifications(invoke, element, report) {
       for (const { workspace, item } of agents) {
         for (const kind of agentEvents(item.agentStatus)) {
           const old = oldByItem.get(item);
-          if (old?.agent === item.agent && old.kind === kind) {
+          const { request, reason } = item.agentStatus;
+          if (old?.agent === item.agent && old.kind === kind &&
+              old.reason === reason && (old.request == null || old.request === request)) {
+            // A visible prompt may precede the matching OSC packet.
+            old.request ??= request;
             next.set(old.id, old);
             continue;
           }
           const id = `${prefix}-${++sequence}`;
-          const event = { id, kind, workspace, item, agent: item.agent };
+          const event = { id, kind, request, reason, workspace, item, agent: item.agent };
           if (settings[kind]) {
             const parent = workspace.agentPath?.textContent;
             const name = parent?.startsWith("#") ? `${workspace.name} · ${parent}`
@@ -106,7 +110,7 @@ export function createAgentNotifications(invoke, element, report) {
             event.notification = {
               id, kind,
               title: `${name} · ${item.agent.name} · ${item.name()}`,
-              body: t(`notifications.${kind}`),
+              body: t(`notifications.${reason ?? kind}`),
             };
           }
           next.set(id, event);

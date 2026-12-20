@@ -1,31 +1,52 @@
 use crate::i18n::{Message, Text};
 
-#[tauri::command]
-pub(super) async fn editor_undo_boundary(window: tauri::WebviewWindow) -> Result<bool, Text> {
-    #[cfg(target_os = "macos")]
-    {
-        unsafe extern "C" {
-            fn burim_editor_undo_boundary(webview: *mut std::ffi::c_void) -> bool;
-        }
-        let (sender, mut receiver) = tauri::async_runtime::channel(1);
-        window
-            .with_webview(move |webview| {
-                // The view and its undo manager belong to the GUI thread.
-                let separated = unsafe { burim_editor_undo_boundary(webview.inner()) };
-                let _ = sender.try_send(separated);
-            })
-            .map_err(crate::message)?;
-        Ok(receiver.recv().await.unwrap_or(false))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = window;
-        Ok(true)
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finder_target_is_a_current_regular_file_in_the_requested_workspace() {
+        use std::{fs, os::unix::fs::symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let mut spaces = crate::Workspaces::default();
+        let relative = Path::new("자료/한글 샘플 #1.py");
+        let mut ids = Vec::new();
+        for dir in ["a/api", "b/api"] {
+            let project = root.join(dir);
+            let target = project.join(relative);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(&target, [0xff]).unwrap();
+            let id = spaces.register_path(project).unwrap().id;
+            ids.push(id);
+            assert_eq!(reveal_target(&mut spaces, id, relative).unwrap(), target);
+        }
+        let id = ids[0];
+        let a = root.join("a/api");
+        let b = root.join("b/api");
+        symlink(b.join(relative), a.join("outside")).unwrap();
+        symlink(a.join(relative), a.join("alias")).unwrap();
+        symlink(a.join("자료"), a.join("redirect")).unwrap();
+        for path in [
+            "",
+            "자료",
+            "자료/../자료/한글 샘플 #1.py",
+            "../../b/api/자료/한글 샘플 #1.py",
+            "outside",
+            "alias",
+            "redirect/한글 샘플 #1.py",
+        ] {
+            assert!(
+                reveal_target(&mut spaces, id, Path::new(path)).is_err(),
+                "{path}"
+            );
+        }
+        assert!(reveal_target(&mut spaces, id, &a.join(relative)).is_err());
+        fs::remove_file(a.join(relative)).unwrap();
+        assert!(reveal_target(&mut spaces, id, relative).is_err());
+        spaces.folders.remove(&ids[1]);
+        assert!(reveal_target(&mut spaces, ids[1], relative).is_err());
+    }
 
     #[test]
     fn restored_draft_uses_original_disk_baseline_and_rejects_retargeted_paths() {
@@ -114,6 +135,47 @@ mod tests {
     }
 
     #[test]
+    fn refresh_and_late_results_preserve_the_displayed_disk_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let name = Path::new("README.md");
+        let file = root.join(name);
+        std::fs::write(&file, "before\n").unwrap();
+        let mut editor = Editor::default();
+        let opened = editor.open(&root, name).unwrap();
+        std::fs::write(&file, "updated\r\n").unwrap();
+        let base = digest("updated\r\n");
+        assert!(
+            matches!(disk_version(&root,name,&file,&opened.base),Disk::Changed { text,base: b } if text=="updated\n" && b==base)
+        );
+        assert!(matches!(
+            disk_version(&root, name, &file, &base),
+            Disk::Unchanged
+        ));
+        // The response might arrive after the user starts typing.
+        assert!(matches!(
+            editor
+                .save_visible(opened.id, "draft", &opened.base, None, false)
+                .unwrap(),
+            Change::Conflict { .. }
+        ));
+        assert!(matches!(
+            editor
+                .save_visible(opened.id, "updated\nnext\n", &base, None, false)
+                .unwrap(),
+            Change::Saved { .. }
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "updated\r\nnext\r\n"
+        );
+        std::fs::write(&file, "newer").unwrap();
+        assert!(
+            matches!(editor.save_visible(opened.id,"late",&base,None,false).unwrap(), Change::Conflict { disk } if disk=="newer")
+        );
+    }
+
+    #[test]
     fn reviews_the_latest_disk_version_and_can_retry_a_failed_save() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -169,6 +231,7 @@ pub(super) struct Editor {
     next_id: u32,
     current: Option<Document>,
     restored_base: Option<String>,
+    original_base: String,
 }
 
 #[derive(Serialize)]
@@ -221,6 +284,7 @@ impl Editor {
         }
         self.next_id = id;
         self.restored_base = draft_base.map(|(_, base)| base.to_owned());
+        self.original_base = digest(&document.text);
         let result = Opened {
             id: self.next_id,
             path: document.relative.clone(),
@@ -229,10 +293,39 @@ impl Editor {
             base: self
                 .restored_base
                 .clone()
-                .unwrap_or_else(|| digest(&document.text)),
+                .unwrap_or_else(|| self.original_base.clone()),
         };
         self.current = Some(document);
         Ok(result)
+    }
+
+    fn save_visible(
+        &mut self,
+        id: u32,
+        text: &str,
+        base: &str,
+        reviewed: Option<&str>,
+        load_disk: bool,
+    ) -> Result<Change, Text> {
+        // Only adopt a refreshed baseline that the user actually saw. If
+        // the disk changed again, retain the ordinary conflict workflow.
+        if reviewed.is_none() && !load_disk && base != self.original_base {
+            let doc = self
+                .current
+                .as_mut()
+                .filter(|_| self.next_id == id)
+                .ok_or(Message::new("error.file_closed"))?;
+            let disk = doc.current().map_err(message)?;
+            if digest(&disk) != base {
+                return Ok(Change::Conflict { disk });
+            }
+            if let SaveResult::Conflict(disk) = doc.use_disk(&disk).map_err(message)? {
+                return Ok(Change::Conflict { disk });
+            }
+            self.original_base = base.to_owned();
+            self.restored_base = None;
+        }
+        self.save(id, text, reviewed, load_disk)
     }
 
     pub(super) fn save(
@@ -267,14 +360,62 @@ impl Editor {
         Ok(match result.map_err(message)? {
             SaveResult::Saved => {
                 self.restored_base = None;
+                self.original_base = digest(&current.text);
                 Change::Saved {
                     text: current.text.replace("\r\n", "\n"),
-                    base: digest(&current.text),
+                    base: self.original_base.clone(),
                 }
             }
             SaveResult::Conflict(disk) => Change::Conflict { disk },
         })
     }
+}
+
+fn reveal_target(spaces: &mut super::Workspaces, id: u32, path: &Path) -> Result<PathBuf, Text> {
+    let root = &spaces.folder_mut(id)?.path;
+    if path.as_os_str().is_empty()
+        || !path
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(Message::new("editor.reveal_failed").into());
+    }
+    // The tree never lists links. Reject a file or parent replaced with one since listing.
+    let target = document::resolve(root, path).map_err(message)?;
+    if target != root.join(path) || !target.symlink_metadata().map_err(message)?.is_file() {
+        return Err(Message::new("editor.reveal_failed").into());
+    }
+    Ok(target)
+}
+
+#[tauri::command]
+pub(super) async fn editor_reveal_file(
+    window: tauri::Window,
+    desktop: State<'_, Desktop>,
+    id: u32,
+    path: PathBuf,
+) -> Result<(), Text> {
+    let failed = || Message::new("editor.reveal_failed");
+    if window.label() != "main" {
+        return Err(failed().into());
+    }
+    let target = {
+        let mut spaces = desktop.workspaces.lock().map_err(message)?;
+        reveal_target(&mut spaces, id, &path)?
+    };
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        std::process::Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(target)
+            .status()
+    })
+    .await
+    .map_err(|_| failed())?
+    .map_err(|_| failed())?;
+    if !status.success() {
+        return Err(failed().into());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -428,12 +569,77 @@ pub(super) fn editor_open(
     Ok(opened)
 }
 
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "camelCase")]
+pub(super) enum Disk {
+    Unchanged,
+    Changed { text: String, base: String },
+    Missing,
+    Retargeted,
+    Unavailable,
+}
+
+// This probe must not advance the document baseline. Input can change
+// while the file is being read or while the webview receives the result.
+fn disk_version(root: &Path, relative: &Path, target: &Path, base: &str) -> Disk {
+    let read = || -> std::io::Result<Disk> {
+        let resolved = root.join(relative).canonicalize()?;
+        if resolved != target || !resolved.starts_with(root) {
+            return Ok(Disk::Retargeted);
+        }
+        let mut file = open_project_file(&resolved)?;
+        if !file.metadata()?.is_file() {
+            return Ok(Disk::Unavailable);
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        document::validate_text(&text)?;
+        let hash = digest(&text);
+        Ok(if hash == base {
+            Disk::Unchanged
+        } else {
+            Disk::Changed {
+                text: text.replace("\r\n", "\n"),
+                base: hash,
+            }
+        })
+    };
+    match read() {
+        Ok(result) => result,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Disk::Missing,
+        Err(_) => Disk::Unavailable,
+    }
+}
+
+#[tauri::command]
+pub(super) async fn editor_disk(
+    desktop: State<'_, Desktop>,
+    id: u32,
+    document_id: u32,
+    base: String,
+) -> Result<Disk, Text> {
+    let (root, relative, target) = {
+        let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+        let doc = workspaces
+            .folder_mut(id)?
+            .editor
+            .get(&document_id)
+            .and_then(|editor| editor.current.as_ref())
+            .ok_or(Message::new("error.file_closed"))?;
+        (doc.folder.clone(), doc.relative.clone(), doc.path.clone())
+    };
+    tauri::async_runtime::spawn_blocking(move || disk_version(&root, &relative, &target, &base))
+        .await
+        .map_err(message)
+}
+
 #[tauri::command]
 pub(super) fn editor_save(
     desktop: State<'_, Desktop>,
     id: u32,
     document_id: u32,
     text: String,
+    base: String,
     reviewed: Option<String>,
     load_disk: bool,
 ) -> Result<Change, Text> {
@@ -445,7 +651,7 @@ pub(super) fn editor_save(
         .editor
         .get_mut(&document_id)
         .ok_or(Message::new("error.file_closed"))?
-        .save(document_id, &text, reviewed.as_deref(), load_disk)
+        .save_visible(document_id, &text, &base, reviewed.as_deref(), load_disk)
 }
 
 #[tauri::command]

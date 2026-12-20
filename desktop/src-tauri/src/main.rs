@@ -17,12 +17,14 @@ mod agent_launch;
 mod codex;
 mod codex_resume;
 mod codex_title;
+mod conversation_recovery;
 mod editor;
 mod editor_font;
 mod editor_quick_open;
 mod editor_search;
 mod external_cli;
 mod file_events;
+mod git_review;
 #[path = "../../../src/i18n.rs"]
 mod i18n;
 mod language;
@@ -88,15 +90,52 @@ struct Workspace {
 }
 
 #[derive(Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct SaveObservation {
+    revision: u64,
+    manual: bool,
+    recovered: bool,
+    can_assign: bool,
+    #[serde(skip)]
+    assignment_owner: Option<codex_resume::Owner>,
+    state: &'static str,
+    empty: bool,
+    id: Option<String>,
+    failed_at: Option<i64>,
+    retry: Option<String>,
+}
+
+impl Default for SaveObservation {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            manual: false,
+            recovered: false,
+            can_assign: false,
+            assignment_owner: None,
+            state: "unknown",
+            empty: false,
+            id: None,
+            failed_at: None,
+            retry: None,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, PartialEq)]
 struct TerminalAgent {
+    save: SaveObservation,
     name: &'static str,
     pid: i32,
     started: String,
     #[serde(skip)]
-    conversation: Option<(agent_launch::Agent, String)>,
+    conversation: Option<(agent_launch::Agent, PathBuf, String)>,
+    #[serde(skip)]
+    history_modified: Option<std::time::SystemTime>,
 }
 
 struct Shell {
+    submitted: Option<codex_resume::Owner>,
     agent: Option<TerminalAgent>,
     resume: codex_resume::Reports,
     pending_codex: Option<codex_resume::Resume>,
@@ -131,6 +170,7 @@ struct RecentFolders {
 #[serde(tag = "event", content = "data", rename_all = "camelCase")]
 enum TerminalEvent {
     Output(Vec<u8>),
+    CodexLinked,
     Ended(Option<String>),
     ShellExited,
 }
@@ -190,10 +230,20 @@ impl Workspaces {
                             watch::Agent::Codex => agent_launch::Agent::Codex,
                             watch::Agent::Claude => agent_launch::Agent::Claude,
                         };
-                        let conversation = shell
-                            .current_conversation(id, kind, runtime)
-                            .and_then(|(cwd, id)| (cwd == folder.path).then_some((kind, id)));
+                        let (conversation, save) =
+                            shell.save_observation(id, key.pid, kind, runtime, &folder.path);
+                        // SessionStart can identify Claude before the transcript
+                        // exists. Its first successful save must refresh the pencil.
+                        let history_modified = conversation.as_ref().and_then(|(agent, cwd, _)| {
+                            agent_launch::history_path(&folder.path, cwd, *agent)?
+                                .metadata()
+                                .ok()?
+                                .modified()
+                                .ok()
+                        });
                         Some(TerminalAgent {
+                            save,
+                            history_modified,
                             name: key.agent.label(),
                             pid: key.pid,
                             started: key.started.clone(),
@@ -235,6 +285,7 @@ impl Workspace {
         &mut self,
         agent: agent_launch::Agent,
         conversation: &str,
+        target: &Path,
         runtime: Option<&agent_launch::Runtime>,
         snapshot: &watch::Snapshot,
     ) -> Result<Option<u32>, Text> {
@@ -255,7 +306,7 @@ impl Workspace {
             }
             if live
                 .as_ref()
-                .is_some_and(|(cwd, id)| cwd == &self.path && id == conversation)
+                .is_some_and(|(cwd, id)| cwd == target && id == conversation)
             {
                 return Ok(Some(id));
             }
@@ -285,7 +336,25 @@ impl Workspace {
 }
 
 #[tauri::command]
-fn external_activity(desktop: State<'_, Desktop>) -> Result<external_cli::Activity, Text> {
+fn external_activity(
+    desktop: State<'_, Desktop>,
+    refresh: Option<bool>,
+) -> Result<external_cli::Activity, Text> {
+    if refresh == Some(true) {
+        let internal = desktop
+            .workspaces
+            .lock()
+            .map_err(message)?
+            .internal_terminals();
+        let snapshot = watch::snapshot();
+        let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+        let runtime = desktop.agent_launch.lock().map_err(message)?;
+        workspaces.update_agents(snapshot, internal, runtime.as_ref());
+    }
+    activity_for_display(&desktop)
+}
+
+fn activity_for_display(desktop: &Desktop) -> Result<external_cli::Activity, Text> {
     let titles = codex_title::titles();
     let workspaces = desktop.workspaces.lock().map_err(message)?;
     let mut activity = workspaces.external_cli.folders(
@@ -297,13 +366,17 @@ fn external_activity(desktop: State<'_, Desktop>) -> Result<external_cli::Activi
     for folder in workspaces.folders.values() {
         for (&id, shell) in &folder.shells {
             if let Some(agent) = &shell.agent {
-                let conversation = agent.conversation.as_ref().and_then(|(kind, id)| {
-                    agent_launch::Conversation::label(&folder.path, *kind, id, &titles)
+                let conversation = agent.conversation.as_ref().and_then(|(kind, cwd, id)| {
+                    agent_launch::Conversation::label(&folder.path, cwd, *kind, id, &titles)
                 });
+                let mut agent = agent.clone();
+                if conversation.is_some() && agent.save.failed_at.is_none() {
+                    agent.save.state = "saved";
+                }
                 activity.terminals.insert(
                     id,
                     external_cli::TerminalActivity {
-                        agent: agent.clone(),
+                        agent,
                         conversation,
                     },
                 );
@@ -686,6 +759,9 @@ fn pty_size(cols: u16, rows: u16) -> Result<PtySize, Text> {
 }
 
 fn spawn_terminal(
+    app: AppHandle,
+    id: u32,
+    terminal: u32,
     mut command: CommandBuilder,
     size: PtySize,
     output: Channel<TerminalEvent>,
@@ -714,11 +790,15 @@ fn spawn_terminal(
         }
     });
     std::thread::spawn(move || {
+        let mut reports = codex_resume::ReportStream::default();
         let mut bytes = [0; 8192];
         loop {
             match reader.read(&mut bytes) {
                 Ok(0) => break,
                 Ok(n) => {
+                    reports.feed(&bytes[..n], |report| {
+                        record_codex_resume(&app, id, terminal, report, &output)
+                    });
                     if output
                         .send(TerminalEvent::Output(bytes[..n].to_vec()))
                         .is_err()
@@ -738,6 +818,7 @@ fn spawn_terminal(
         let _ = output.send(TerminalEvent::Ended(None));
     });
     Ok(Shell {
+        submitted: None,
         agent: None,
         resume,
         pending_codex: None,
@@ -750,6 +831,93 @@ fn spawn_terminal(
 }
 
 impl Shell {
+    fn save_observation(
+        &self,
+        terminal: u32,
+        pid: i32,
+        kind: agent_launch::Agent,
+        runtime: Option<&agent_launch::Runtime>,
+        root: &Path,
+    ) -> (
+        Option<(agent_launch::Agent, PathBuf, String)>,
+        SaveObservation,
+    ) {
+        use agent_launch::Agent;
+        let mut save = SaveObservation::default();
+        let Some(runtime) = runtime else {
+            return (None, save);
+        };
+        let (owner, cwd, id) = match kind {
+            Agent::Codex => {
+                save.revision = self.resume.generation();
+                save.manual = self.resume.manual();
+                save.recovered = self.resume.recovered();
+                let Some(resume) = self.resume.reported(self.pty.as_ref()) else {
+                    // An authenticated ID can bind a draft without claiming
+                    // that the original or the history write is confirmed.
+                    if let Some(candidate) = self.resume.candidate(self.pty.as_ref(), root) {
+                        save.id = candidate.id.clone();
+                        return (None, save);
+                    }
+                    if let Some(invocation) = self.resume.unreported(pid, self.pty.as_ref(), root) {
+                        let group_owner = self
+                            .pty
+                            .process_group_leader()
+                            .and_then(|g| codex_resume::Owner::foreground(g, self.pty.as_ref()));
+                        save.empty = invocation.id.is_none()
+                            && group_owner.is_some()
+                            && group_owner != self.submitted;
+                        if save.empty {
+                            save.state = "pending";
+                        } else if group_owner.is_some() {
+                            save.assignment_owner =
+                                codex_resume::Owner::foreground(pid, self.pty.as_ref());
+                            save.can_assign = save.assignment_owner.is_some();
+                        }
+                    }
+                    return (None, save);
+                };
+                let (Some(owner), Some(id)) = (self.resume.owner(), resume.id.as_ref()) else {
+                    return (None, save);
+                };
+                if !resume.same_profile() {
+                    return (None, save);
+                }
+                (owner.clone(), resume.cwd().to_path_buf(), id.clone())
+            }
+            Agent::Claude => {
+                let Some(live) = runtime.live_claude(terminal, self.pty.as_ref()) else {
+                    return (None, save);
+                };
+                if !live.cwd.starts_with(root) {
+                    return (None, save);
+                }
+                if !live.transcript_path.is_file() {
+                    save.empty = live.fresh
+                        && self.submitted.as_ref() != Some(&live.owner)
+                        && matches!(live.transcript_path.try_exists(), Ok(false));
+                    if save.empty {
+                        save.state = "pending";
+                    }
+                    save.id = Some(live.session_id);
+                    return (None, save);
+                }
+                (live.owner, live.cwd, live.session_id)
+            }
+        };
+        if !cwd.starts_with(root) {
+            return (None, save);
+        }
+        let path = runtime.failure(root, kind, terminal, &owner, &cwd, &id);
+        save.failed_at = agent_launch::failure_time(&path);
+        save.id = Some(id.clone());
+        if save.failed_at.is_some() {
+            save.state = "failed";
+            save.retry = path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+        }
+        (Some((kind, cwd, id)), save)
+    }
+
     fn current_conversation(
         &self,
         terminal: u32,
@@ -814,10 +982,13 @@ struct ProjectAgentRequest {
     resume: Option<String>,
     #[serde(default)]
     from_recent: bool,
+    cwd: Option<PathBuf>,
+    source: Option<PathBuf>,
 }
 
 #[derive(Serialize)]
 struct ProjectConversation {
+    cwd: PathBuf,
     terminal: Option<u32>,
     id: String,
 }
@@ -828,33 +999,77 @@ fn project_conversation(
     id: u32,
     agent: agent_launch::Agent,
     conversation_id: Option<String>,
+    cwd: Option<PathBuf>,
+    source: Option<PathBuf>,
 ) -> Result<ProjectConversation, Text> {
     let snapshot = watch::snapshot().map_err(|_| {
         Message::new("agent_menu.conversation_unverified").with("agent", agent.label())
     })?;
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let runtime = desktop.agent_launch.lock().map_err(message)?;
+    let paths: Vec<_> = workspaces
+        .folders
+        .values()
+        .map(|f| f.path.clone())
+        .collect();
     let folder = workspaces.folder_mut(id)?;
-    let conversation = match conversation_id {
-        Some(id) => agent_launch::Conversation::selected(&folder.path, agent, &id)?,
-        None => agent_launch::Conversation::latest(&folder.path, agent)?,
+    let target = cwd.as_deref().unwrap_or(&folder.path);
+    let conversation = match (conversation_id, source) {
+        (Some(id), Some(source)) => {
+            conversation_recovery::selected(&folder.path, &paths, agent, target, &id, &source)?
+        }
+        (Some(id), None) => agent_launch::Conversation::selected(&folder.path, target, agent, &id)?,
+        (None, _) => {
+            if runtime
+                .as_ref()
+                .is_some_and(|r| r.latest_failed(&folder.path, agent))
+            {
+                return Err(Message::new("agent_menu.history_save_failed").into());
+            }
+            agent_launch::Conversation::latest(&folder.path, agent)?
+        }
     };
     let id = conversation.id().to_owned();
-    let terminal = folder.conversation_tab(agent, &id, runtime.as_ref(), &snapshot)?;
-    Ok(ProjectConversation { terminal, id })
+    let cwd = conversation.cwd().to_owned();
+    let terminal = folder.conversation_tab(agent, &id, &cwd, runtime.as_ref(), &snapshot)?;
+    Ok(ProjectConversation { terminal, id, cwd })
+}
+
+#[tauri::command]
+async fn find_missing_conversations(
+    desktop: State<'_, Desktop>,
+    id: u32,
+) -> Result<conversation_recovery::Results, Text> {
+    let (root, paths) = {
+        let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+        (
+            workspaces.folder_mut(id)?.path.clone(),
+            workspaces
+                .folders
+                .values()
+                .map(|f| f.path.clone())
+                .collect::<Vec<_>>(),
+        )
+    };
+    tauri::async_runtime::spawn_blocking(move || conversation_recovery::find(&root, &paths))
+        .await
+        .map_err(message)
 }
 
 #[tauri::command]
 fn recent_project_conversations(
     desktop: State<'_, Desktop>,
     id: u32,
-) -> Result<Vec<agent_launch::RecentConversation>, Text> {
+) -> Result<agent_launch::ConversationList, Text> {
     use agent_launch::{Agent, Conversation};
     let titles = codex_title::titles();
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let runtime = desktop.agent_launch.lock().map_err(message)?;
     let folder = workspaces.folder_mut(id)?;
-    let mut recent = Conversation::recent(&folder.path, &titles)?;
+    let mut recent = Conversation::recent(&folder.path, &titles);
+    recent.partial |= runtime.as_ref().is_some_and(|r| {
+        r.save_failed(&folder.path, Agent::Claude) || r.save_failed(&folder.path, Agent::Codex)
+    });
     for (&id, shell) in &mut folder.shells {
         if !matches!(shell.running(), Ok(true)) {
             continue;
@@ -862,10 +1077,9 @@ fn recent_project_conversations(
         for agent in [Agent::Codex, Agent::Claude] {
             if let Some((cwd, conversation)) =
                 shell.current_conversation(id, agent, runtime.as_ref())
-                && cwd == folder.path
-                && let Some(entry) = recent
-                    .iter_mut()
-                    .find(|entry| entry.agent == agent && entry.id == conversation)
+                && let Some(entry) = recent.entries.iter_mut().find(|entry| {
+                    entry.cwd == cwd && entry.agent == agent && entry.id == conversation
+                })
             {
                 entry.open = true;
             }
@@ -875,26 +1089,211 @@ fn recent_project_conversations(
 }
 
 #[tauri::command]
+async fn retry_conversation_save(
+    desktop: State<'_, Desktop>,
+    id: u32,
+    terminal: u32,
+    agent: agent_launch::Agent,
+    conversation_id: String,
+    retry: String,
+    revision: Option<u64>,
+    failed_at: i64,
+) -> Result<(), Text> {
+    use agent_launch::{Agent, SaveTime};
+    let changed = || Message::new("agent_menu.conversation_changed");
+    let missing = || Message::new("agent_menu.conversation_missing");
+    let failed = || Message::new("agent_menu.history_save_failed");
+    // Recheck the foreground owner after looking up the original outside
+    // the workspace lock. No source path is accepted from the webview.
+    let target = |shell: &Shell, runtime: &agent_launch::Runtime, root: &Path| {
+        let (cwd, current) = shell.current_conversation(terminal, agent, Some(runtime))?;
+        if (agent == Agent::Codex && revision != Some(shell.resume.generation()))
+            || current != conversation_id
+            || !cwd.starts_with(root)
+            || cwd.canonicalize().as_deref().ok() != Some(&cwd)
+        {
+            return None;
+        }
+        let owner = match agent {
+            Agent::Codex => shell.resume.owner()?.clone(),
+            Agent::Claude => runtime.live_claude(terminal, shell.pty.as_ref())?.owner,
+        };
+        let path = runtime.failure(root, agent, terminal, &owner, &cwd, &current);
+        (path.file_name()?.to_str()? == retry
+            && agent_launch::failure_time(&path) == Some(failed_at))
+        .then_some((cwd, path))
+    };
+    let source = if agent == Agent::Codex {
+        let cwd = {
+            let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+            let folder = workspaces.folder_mut(id)?;
+            let runtime = desktop.agent_launch.lock().map_err(message)?;
+            target(
+                folder.shells.get(&terminal).ok_or_else(changed)?,
+                runtime.as_ref().ok_or_else(changed)?,
+                &folder.path,
+            )
+            .ok_or_else(changed)?
+            .0
+        };
+        let key = conversation_id.clone();
+        Some(
+            tauri::async_runtime::spawn_blocking(move || {
+                let path = conversation_recovery::codex_source(&cwd, &key)?;
+                let stamp = conversation_recovery::file_key(&path).ok()?;
+                Some((path, stamp))
+            })
+            .await
+            .map_err(message)?
+            .ok_or_else(missing)?,
+        )
+    } else {
+        None
+    };
+    let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+    let folder = workspaces.folder_mut(id)?;
+    let runtime = desktop.agent_launch.lock().map_err(message)?;
+    let runtime = runtime.as_ref().ok_or_else(changed)?;
+    let shell = folder.shells.get(&terminal).ok_or_else(changed)?;
+    let _guard = if agent == Agent::Claude {
+        Some(
+            runtime
+                .lock_live(terminal, shell.pty.as_ref())
+                .ok_or_else(changed)?,
+        )
+    } else {
+        None
+    };
+    let (cwd, marker) = target(shell, runtime, &folder.path).ok_or_else(changed)?;
+    let time = SaveTime::retry(failed_at);
+    if let Some((source, stamp)) = source {
+        let resume = shell
+            .resume
+            .candidate(shell.pty.as_ref(), &folder.path)
+            .ok_or_else(changed)?;
+        if conversation_recovery::file_key(&source).ok().as_ref() != Some(&stamp) {
+            return Err(missing().into());
+        }
+        agent_launch::remember_codex(&folder.path, resume.clone(), time)?;
+    } else {
+        let live = runtime
+            .live_claude(terminal, shell.pty.as_ref())
+            .ok_or_else(changed)?;
+        let session = agent_launch::ClaudeSession {
+            cwd,
+            session_id: conversation_id,
+            transcript_path: live.transcript_path,
+        };
+        let path = agent_launch::claude_transcript(&session).ok_or_else(missing)?;
+        if !conversation_recovery::matches_source(&path, agent, &session.cwd, &session.session_id) {
+            return Err(missing().into());
+        }
+        agent_launch::remember_claude(&folder.path, session, time).map_err(|_| failed())?;
+    }
+    agent_launch::mark_save_result(&marker, false, failed_at);
+    Ok(())
+}
+
+#[tauri::command]
 async fn set_recent_conversation_name(
+    app: AppHandle,
+    revision: Option<u64>,
+    expected_name: Option<String>,
     desktop: State<'_, Desktop>,
     id: u32,
     agent: agent_launch::Agent,
     conversation_id: String,
     name: Option<String>,
+    terminal: Option<u32>,
+    cwd: Option<PathBuf>,
+    deferred: Option<bool>,
 ) -> Result<Option<String>, Text> {
-    let (project, projects) = {
+    let (project, cwd, projects, started) = {
         let mut workspaces = desktop.workspaces.lock().map_err(message)?;
-        let project = workspaces.folder_mut(id)?.path.clone();
+        let folder = workspaces.folder_mut(id)?;
+        let project = folder.path.clone();
+        let started = if deferred == Some(true) {
+            let shell = terminal
+                .and_then(|t| folder.shells.get(&t))
+                .ok_or_else(|| Message::new("agent_menu.conversation_changed"))?;
+            let current = shell
+                .agent
+                .as_ref()
+                .ok_or_else(|| Message::new("agent_menu.conversation_changed"))?;
+            Some(
+                codex_resume::Owner::foreground(current.pid, shell.pty.as_ref())
+                    .ok_or_else(|| Message::new("agent_menu.conversation_changed"))?
+                    .started_at(),
+            )
+        } else {
+            None
+        };
+        let cwd = if let Some(terminal) = terminal {
+            let runtime = desktop.agent_launch.lock().map_err(message)?;
+            folder
+                .shells
+                .get(&terminal)
+                .and_then(|shell| shell.current_conversation(terminal, agent, runtime.as_ref()))
+                .filter(|(cwd, id)| cwd.starts_with(&project) && id == &conversation_id)
+                .map(|(cwd, _)| cwd)
+                .ok_or_else(|| {
+                    Message::new("agent_menu.conversation_unverified").with("agent", agent.label())
+                })?
+        } else {
+            let target = cwd.unwrap_or_else(|| project.clone());
+            agent_launch::Conversation::selected(&project, &target, agent, &conversation_id)?;
+            target
+        };
         let projects = workspaces
             .folders
             .values()
             .map(|folder| folder.path.clone())
             .collect::<Vec<_>>();
-        (project, projects)
+        (project, cwd, projects, started)
     };
     tauri::async_runtime::spawn_blocking(move || {
         agent_launch::Conversation::set_name(
-            &project, agent, &conversation_id, name.as_deref(), &projects,
+            &project,
+            &cwd,
+            agent,
+            &conversation_id,
+            name.as_deref(),
+            &projects,
+            started,
+            |exe, current| {
+                let Some(terminal) = terminal else {
+                    return true;
+                };
+                if !conversation_recovery::belongs(&project, &cwd, &projects)
+                    || conversation_recovery::codex_source(&cwd, &conversation_id).is_none()
+                {
+                    return false;
+                }
+                let desktop = app.state::<Desktop>();
+                let Ok(workspaces) = desktop.workspaces.lock() else {
+                    return false;
+                };
+                let Some(folder) = workspaces.folders.get(&id) else {
+                    return false;
+                };
+                let Some(shell) = folder.shells.get(&terminal) else {
+                    return false;
+                };
+                folder.path == project
+                    && Some(shell.resume.generation()) == revision
+                    && expected_name
+                        .as_ref()
+                        .is_none_or(|expected| current.unwrap_or("") == expected)
+                    && shell.resume.reported(shell.pty.as_ref()).is_some()
+                    && shell
+                        .resume
+                        .candidate(shell.pty.as_ref(), &project)
+                        .is_some_and(|r| {
+                            r.cwd() == cwd
+                                && r.id.as_ref() == Some(&conversation_id)
+                                && r.executable() == exe
+                        })
+            },
         )
     })
     .await
@@ -908,10 +1307,12 @@ fn set_recent_conversation_pinned(
     agent: agent_launch::Agent,
     conversation_id: String,
     pinned: bool,
+    cwd: PathBuf,
 ) -> Result<(), Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let folder = workspaces.folder_mut(id)?;
-    agent_launch::Conversation::set_pinned(&folder.path, agent, &conversation_id, pinned)
+    agent_launch::Conversation::selected(&folder.path, &cwd, agent, &conversation_id)?;
+    agent_launch::Conversation::set_pinned(&folder.path, &cwd, agent, &conversation_id, pinned)
 }
 
 fn shell_command(path: &Path) -> CommandBuilder {
@@ -943,6 +1344,7 @@ fn codex_retry_candidate(
 
 #[tauri::command]
 fn start_terminal(
+    app: AppHandle,
     desktop: State<'_, Desktop>,
     id: u32,
     cols: u16,
@@ -972,12 +1374,28 @@ fn start_terminal(
             return Err(Message::new("agent_menu.start_unavailable").into());
         }
         if let Some(expected) = request.resume {
-            let conversation = if request.from_recent {
-                Conversation::selected(&path, request.kind, &expected)?
+            let target = request.cwd.as_deref().unwrap_or(&path);
+            let conversation = if let Some(source) = request.source {
+                conversation_recovery::selected(
+                    &path,
+                    &paths,
+                    request.kind,
+                    target,
+                    &expected,
+                    &source,
+                )?
+            } else if request.from_recent {
+                Conversation::selected(&path, target, request.kind, &expected)?
             } else {
+                if runtime
+                    .as_ref()
+                    .is_some_and(|r| r.latest_failed(&path, request.kind))
+                {
+                    return Err(Message::new("agent_menu.history_save_failed").into());
+                }
                 Conversation::latest(&path, request.kind)?
             };
-            if conversation.id() != expected {
+            if conversation.id() != expected || conversation.cwd() != target {
                 return Err(Message::new("agent_menu.conversation_changed").into());
             }
             let snapshot = watch::snapshot().map_err(|_| {
@@ -985,7 +1403,7 @@ fn start_terminal(
                     .with("agent", request.kind.label())
             })?;
             if folder
-                .conversation_tab(request.kind, &expected, runtime.as_ref(), &snapshot)?
+                .conversation_tab(request.kind, &expected, target, runtime.as_ref(), &snapshot)?
                 .is_some()
             {
                 return Err(Message::new("agent_menu.conversation_opened").into());
@@ -999,7 +1417,7 @@ fn start_terminal(
                 }
                 Conversation::Codex(codex) => (codex.command(&path)?, Some(Agent::Codex)),
                 Conversation::Claude(session) => {
-                    let mut command = request.kind.command(&path, &paths)?;
+                    let mut command = request.kind.command(&session.cwd, &paths)?;
                     command.args(["--resume", &session.session_id]);
                     (command, Some(Agent::Claude))
                 }
@@ -1039,7 +1457,15 @@ fn start_terminal(
             runtime.configure_shell(&mut command, &path, terminal);
         }
     }
-    let mut shell = spawn_terminal(command, pty_size(cols, rows)?, output, running_agent)?;
+    let mut shell = spawn_terminal(
+        app,
+        id,
+        terminal,
+        command,
+        pty_size(cols, rows)?,
+        output,
+        running_agent,
+    )?;
     let retry = pending_codex.is_some();
     shell.pending_codex = pending_codex;
     folder.shells.insert(terminal, shell);
@@ -1054,30 +1480,621 @@ fn start_terminal(
     })
 }
 
-#[tauri::command]
 fn record_codex_resume(
-    desktop: State<'_, Desktop>,
+    app: &AppHandle,
     id: u32,
     terminal: u32,
     report: &str,
+    output: &Channel<TerminalEvent>,
+) {
+    let desktop = app.state::<Desktop>();
+    let revision = {
+        let Ok(mut workspaces) = desktop.workspaces.lock() else {
+            return;
+        };
+        let Ok(folder) = workspaces.folder_mut(id) else {
+            return;
+        };
+        let Some(shell) = folder.shells.get_mut(&terminal) else {
+            return;
+        };
+        let Some(revision) = shell
+            .resume
+            .record(report, &folder.path, shell.pty.as_ref())
+        else {
+            return;
+        };
+        revision
+    };
+    // A fresh rollout may not have flushed its first entry yet. Check only
+    // after a new report, never during the periodic process observation.
+    let app = app.clone();
+    let output = output.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let desktop = app.state::<Desktop>();
+        for delay in [0, 350, 1200, 3500, 10000] {
+            if delay != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            match check_codex(&desktop, id, terminal, revision, None) {
+                Ok(Some(_)) => {
+                    let _ = output.send(TerminalEvent::CodexLinked);
+                    break;
+                }
+                Ok(None) => continue,
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexSelection {
+    pid: i32,
+    started: String,
+    #[serde(default)]
+    assign: bool,
+    #[serde(skip)]
+    recovered: bool,
+    cwd: PathBuf,
+    conversation_id: String,
+    source: Option<PathBuf>,
+    file_key: Option<String>,
+}
+
+#[tauri::command]
+async fn recheck_codex(
+    app: AppHandle,
+    id: u32,
+    terminal: u32,
+    revision: u64,
+    selection: Option<CodexSelection>,
+) -> Result<u32, Text> {
+    tauri::async_runtime::spawn_blocking(move || {
+        check_codex(&app.state::<Desktop>(), id, terminal, revision, selection)?
+            .ok_or_else(|| Message::new("agent_menu.conversation_missing").into())
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
+async fn recover_codex(
+    app: AppHandle,
+    id: u32,
+    terminal: u32,
+    revision: u64,
+    pid: i32,
+    started: String,
 ) -> Result<bool, Text> {
-    let mut workspaces = desktop.workspaces.lock().map_err(message)?;
-    let folder = workspaces.folder_mut(id)?;
-    let Some(shell) = folder.shells.get_mut(&terminal) else {
+    tauri::async_runtime::spawn_blocking(move || {
+        recover_from_process(
+            &app.state::<Desktop>(),
+            id,
+            terminal,
+            revision,
+            pid,
+            started,
+        )
+    })
+    .await
+    .map_err(message)?
+}
+
+fn recover_from_process(
+    desktop: &Desktop,
+    id: u32,
+    terminal: u32,
+    revision: u64,
+    pid: i32,
+    started: String,
+) -> Result<bool, Text> {
+    let owner = {
+        let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+        let shell = workspaces.shell_mut(id, terminal)?;
+        let Some(owner) = shell
+            .agent
+            .as_ref()
+            .filter(|a| {
+                a.pid == pid && a.started == started && shell.resume.generation() == revision
+            })
+            .and_then(|a| a.save.assignment_owner.clone())
+        else {
+            return Ok(false);
+        };
+        if codex_resume::Owner::foreground(pid, shell.pty.as_ref()).as_ref() != Some(&owner) {
+            return Ok(false);
+        }
+        owner
+    };
+    // Never wait for the local metadata stores while holding the workspace lock.
+    let Some(cwd) = watch::working_directory(pid).and_then(|p| p.canonicalize().ok()) else {
         return Ok(false);
     };
-    if let Some((updated, recent)) = shell
-        .resume
-        .record(report, &folder.path, shell.pty.as_ref())
+    let Some(conversation_id) = owner.resumed_thread(&cwd) else {
+        return Ok(false);
+    };
+    let selection = CodexSelection {
+        pid,
+        started,
+        cwd,
+        conversation_id,
+        source: None,
+        file_key: None,
+        assign: true,
+        recovered: true,
+    };
+    Ok(check_codex(desktop, id, terminal, revision, Some(selection))? == Some(terminal))
+}
+
+// Reports, verified process recovery and explicit assignments all pass the
+// same local source, project and foreground owner checks before persistence.
+fn check_codex(
+    desktop: &Desktop,
+    id: u32,
+    terminal: u32,
+    revision: u64,
+    selection: Option<CodexSelection>,
+) -> Result<Option<u32>, Text> {
+    use agent_launch::{Agent, SaveTime};
+    let changed = || Message::new("agent_menu.conversation_changed");
+    let unknown = || Message::new("agent_menu.codex_not_current");
+    let matches_tab = |shell: &Shell| {
+        shell.resume.generation() == revision
+            && selection.as_ref().is_none_or(|s| {
+                shell.agent.as_ref().is_some_and(|a| {
+                    a.pid == s.pid
+                        && a.started == s.started
+                        && codex_resume::Owner::foreground(s.pid, shell.pty.as_ref()).is_some()
+                })
+            })
+    };
+    let (root, projects, cwd, key) = {
+        let workspaces = desktop.workspaces.lock().map_err(message)?;
+        let folder = workspaces.folders.get(&id).ok_or_else(changed)?;
+        let shell = folder
+            .shells
+            .get(&terminal)
+            .filter(|s| matches_tab(s))
+            .ok_or_else(changed)?;
+        let (cwd, key) = if let Some(s) = &selection {
+            if !codex_resume::session_id(&s.conversation_id) {
+                return Err(unknown().into());
+            }
+            (s.cwd.clone(), s.conversation_id.clone())
+        } else {
+            let r = shell
+                .resume
+                .candidate(shell.pty.as_ref(), &folder.path)
+                .ok_or_else(unknown)?;
+            (r.cwd().to_owned(), r.id.clone().ok_or_else(unknown)?)
+        };
+        (
+            folder.path.clone(),
+            workspaces
+                .folders
+                .values()
+                .map(|f| f.path.clone())
+                .collect::<Vec<_>>(),
+            cwd,
+            key,
+        )
+    };
+    if !conversation_recovery::belongs(&root, &cwd, &projects) {
+        return Err(unknown().into());
+    }
+    let Some(source) = conversation_recovery::codex_source(&cwd, &key) else {
+        return Ok(None);
+    };
+    let source_key = conversation_recovery::file_key(&source).map_err(message)?;
+    if let Some(s) = &selection
+        && let Some(path) = &s.source
+        && (path != &source || s.file_key.as_ref() != Some(&source_key))
     {
-        if updated {
-            shell.pending_codex = None;
+        return Err(changed().into());
+    }
+    let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+    let paths = workspaces
+        .folders
+        .values()
+        .map(|f| f.path.clone())
+        .collect::<Vec<_>>();
+    let folder = workspaces.folder_mut(id)?;
+    if folder.path != root
+        || projects != paths
+        || !folder.shells.get(&terminal).is_some_and(matches_tab)
+        || conversation_recovery::file_key(&source).ok().as_ref() != Some(&source_key)
+    {
+        return Err(changed().into());
+    }
+    for (&other, shell) in &folder.shells {
+        if other != terminal
+            && selection.as_ref().is_some_and(|s| s.recovered)
+            && shell.agent.as_ref().is_some_and(|a| a.name == "Codex")
+        {
+            return Ok(None);
         }
-        if let Some(resume) = recent {
-            agent_launch::remember_codex(&folder.path, resume);
+        if let Some(live) = shell.resume.reported(shell.pty.as_ref())
+            && live.cwd() == cwd
+            && live.id.as_ref() == Some(&key)
+            && live.same_profile()
+        {
+            if other == terminal {
+                // The history file may have disappeared since the tab was linked.
+                if agent_launch::Conversation::label(
+                    &root,
+                    &cwd,
+                    Agent::Codex,
+                    &key,
+                    &Default::default(),
+                )
+                .is_none()
+                {
+                    agent_launch::remember_codex(&root, live.clone(), SaveTime::now())?;
+                }
+                return Ok(Some(other));
+            }
+            if selection.is_some() {
+                return Ok(Some(other));
+            }
+            return Err(unknown().into());
         }
     }
-    Ok(shell.pending_codex.is_some())
+    let shell = folder.shells.get_mut(&terminal).ok_or_else(changed)?;
+    if let Some(s) = selection.as_ref().filter(|s| s.assign) {
+        let (owner, resume) = shell
+            .resume
+            .manual_candidate(s.pid, shell.pty.as_ref(), &root, &cwd, &key)
+            .ok_or_else(unknown)?;
+        if shell
+            .agent
+            .as_ref()
+            .and_then(|a| a.save.assignment_owner.as_ref())
+            != Some(&owner)
+            || !conversation_recovery::matches_source(&source, Agent::Codex, &cwd, &key)
+        {
+            return Err(changed().into());
+        }
+        agent_launch::remember_codex(&root, resume.clone(), SaveTime::now())?;
+        if !shell.resume.assign(owner, resume, revision, s.recovered) {
+            return Err(changed().into());
+        }
+        shell.pending_codex = None;
+        return Ok(Some(terminal));
+    }
+    let resume = shell
+        .resume
+        .candidate(shell.pty.as_ref(), &root)
+        .filter(|r| r.cwd() == cwd && r.id.as_ref() == Some(&key))
+        .ok_or_else(unknown)?
+        .clone();
+    let runtime = desktop.agent_launch.lock().map_err(message)?;
+    let marker = runtime.as_ref().and_then(|r| {
+        Some(r.failure(
+            &root,
+            Agent::Codex,
+            terminal,
+            shell.resume.owner()?,
+            &cwd,
+            &key,
+        ))
+    });
+    if !shell.resume.confirm(revision) {
+        return Err(changed().into());
+    }
+    shell.pending_codex = None;
+    let time = SaveTime::now();
+    let result = agent_launch::remember_codex(&root, resume, time);
+    if let Some(marker) = marker {
+        agent_launch::mark_save_result(&marker, result.is_err(), time.at);
+    }
+    result?;
+    Ok(Some(terminal))
+}
+
+#[cfg(test)]
+#[test]
+fn manual_codex_link_requires_the_same_tab_profile_and_local_source() {
+    use agent_launch::{Agent, Conversation};
+    // Isolate CLI profile and history paths without changing the environment of other tests.
+    if std::env::var_os("BURIM_TEST_LINK_CHILD").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "manual_codex_link_requires_the_same_tab_profile_and_local_source",
+            ])
+            .env("BURIM_TEST_LINK_CHILD", home.path())
+            .env("BURIM_SKILLS_HOME", home.path())
+            .env("CODEX_HOME", home.path().join(".codex"))
+            .env("HOME", home.path())
+            .status()
+            .unwrap();
+        assert!(result.success());
+        return;
+    }
+    let isolated = PathBuf::from(std::env::var_os("BURIM_TEST_LINK_CHILD").unwrap());
+    assert_eq!(
+        Some(isolated.as_os_str()),
+        std::env::var_os("HOME").as_deref()
+    );
+    assert_eq!(Repository::skills_home().unwrap(), isolated);
+    assert_eq!(
+        Some(isolated.join(".codex").as_os_str()),
+        std::env::var_os("CODEX_HOME").as_deref()
+    );
+    let home = isolated.canonicalize().unwrap();
+    let root = home.join("Example Project");
+    let dir = home.join(".codex/sessions/2026/04/21");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    let key = "019b1c60-8fb6-7520-8f49-5a970cebce51";
+    let source = dir.join(format!("rollout-sample-{key}.jsonl"));
+    let header = serde_json::json!({"type":"session_meta","payload":{"cwd":root,"id":key}});
+    std::fs::write(&source, format!("{header}\n")).unwrap();
+    let exe = home.join("codex");
+    let fixture = home.join("fixture.c");
+    std::fs::write(&fixture, "#include <unistd.h>\nint main(void){if(tcsetpgrp(0,getpgrp()))return 1;pause();return 0;}\n").unwrap();
+    assert!(
+        std::process::Command::new("/usr/bin/cc")
+            .arg(fixture)
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+    let mut command = CommandBuilder::new(&exe);
+    command.cwd(&root);
+    let mut child = pair.slave.spawn_command(command).unwrap();
+    let pid = child.process_id().unwrap() as i32;
+    drop(pair.slave);
+    let submitted = (0..100).find_map(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        codex_resume::Owner::foreground(pid, pair.master.as_ref())
+    });
+    assert_eq!(
+        pair.master.process_group_leader(),
+        Some(pid),
+        "child {:?}",
+        child.try_wait()
+    );
+    let desktop = Desktop::default();
+    let runtime = agent_launch::Runtime::new().unwrap();
+    let mut shell = Shell {
+        submitted,
+        agent: None,
+        resume: Default::default(),
+        pending_codex: None,
+        pty: pair.master,
+        child,
+        input: sync_channel(1).0,
+        exit: ShellExit::Agent,
+        launched_agent: Some(Agent::Codex),
+    };
+    let submitted = shell
+        .submitted
+        .take()
+        .expect("no foreground owner for test PTY");
+    let (_, blank) = shell.save_observation(1, pid, Agent::Codex, Some(&runtime), &root);
+    assert!(blank.empty && !blank.can_assign);
+    shell.submitted = Some(submitted);
+    let (_, save) = shell.save_observation(1, pid, Agent::Codex, Some(&runtime), &root);
+    assert_eq!(watch::working_directory(pid), Some(root.clone()));
+    assert_eq!(watch::process_argv(pid).map(|argv| argv.len()), Some(1));
+    assert_eq!(watch::codex_profile(pid), Some(home.join(".codex")));
+    assert!(save.can_assign, "state={} empty={}", save.state, save.empty);
+    shell.agent = Some(TerminalAgent {
+        pid,
+        started: "test".into(),
+        name: "Codex",
+        save,
+        conversation: None,
+        history_modified: None,
+    });
+    let id = {
+        let mut w = desktop.workspaces.lock().unwrap();
+        let id = w.register_path(root.clone()).unwrap().id;
+        w.folder_mut(id).unwrap().shells.insert(1, shell);
+        id
+    };
+    let choose = |assign, stamp| {
+        Some(CodexSelection {
+            pid,
+            started: "test".into(),
+            cwd: root.clone(),
+            conversation_id: key.into(),
+            source: Some(source.clone()),
+            file_key: Some(stamp),
+            assign,
+            recovered: false,
+        })
+    };
+    let stamp = conversation_recovery::file_key(&source).unwrap();
+    assert!(
+        check_codex(&desktop, id, 1, 0, choose(true, stamp.clone()))
+            .unwrap()
+            .is_none()
+    );
+    std::fs::write(&source, format!("{header}\n{{}}\n")).unwrap();
+    assert!(check_codex(&desktop, id, 1, 0, choose(false, stamp.clone())).is_err());
+    assert!(check_codex(&desktop, id, 1, 0, choose(true, "stale".into())).is_err());
+    assert!(Conversation::latest(&root, Agent::Codex).is_err());
+    assert_eq!(
+        check_codex(&desktop, id, 1, 0, choose(true, stamp.clone())).unwrap(),
+        Some(1)
+    );
+    assert_eq!(Conversation::latest(&root, Agent::Codex).unwrap().id(), key);
+    assert!(check_codex(&desktop, id, 1, 0, choose(true, stamp)).is_err());
+    let history = agent_launch::history_path(&root, &root, Agent::Codex).unwrap();
+    assert!(history.canonicalize().unwrap().starts_with(&home));
+    std::fs::rename(&history, home.join("old.json")).unwrap();
+    assert!(Conversation::latest(&root, Agent::Codex).is_err());
+    assert_eq!(check_codex(&desktop, id, 1, 1, None).unwrap(), Some(1));
+    assert_eq!(Conversation::latest(&root, Agent::Codex).unwrap().id(), key);
+    let mut w = desktop.workspaces.lock().unwrap();
+    let live = w.shell_mut(id, 1).unwrap();
+    let (conversation, save) = live.save_observation(1, pid, Agent::Codex, Some(&runtime), &root);
+    assert!(save.manual);
+    assert_eq!(conversation.unwrap().2, key);
+    assert_eq!(
+        live.resume
+            .current(live.pty.as_ref(), &root)
+            .unwrap()
+            .id
+            .as_deref(),
+        Some(key)
+    );
+    // Reproduce a restored bare terminal with an existing Burim history file,
+    // a matching Codex name, and no OSC report. Replaying the tab must work
+    // without choosing a row from the picker.
+    live.resume = Default::default();
+    drop(w);
+    let profile = home.join(".codex");
+    let db = |file: &str, sql: String| {
+        assert!(
+            std::process::Command::new("/usr/bin/sqlite3")
+                .args(["-batch", "-init", "/dev/null"])
+                .arg(profile.join(file))
+                .arg(sql)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let retry = || recover_from_process(&desktop, id, 1, 0, pid, "test".into()).unwrap();
+    assert!(!retry());
+    let now = chrono::Utc::now().timestamp_millis();
+    db(
+        "state_5.sqlite",
+        format!(
+            "CREATE TABLE threads(id TEXT,cwd TEXT,archived INT,updated_at_ms INT);
+         INSERT INTO threads VALUES('{key}','{}',0,{now});",
+            root.display()
+        ),
+    );
+    let event = |process: i32, sec: i64| {
+        format!(
+            "INSERT INTO logs VALUES({sec},999999999,'pid:{process}:{key}','codex_tui::app::history_pagination','{key}');"
+        )
+    };
+    db(
+        "logs_2.sqlite",
+        format!(
+            "CREATE TABLE logs(ts INT,ts_nanos INT,process_uuid TEXT,target TEXT,thread_id TEXT); {} {}",
+            event(pid + 1, now / 1000),
+            event(pid, now / 1000 - 60)
+        ),
+    );
+    assert!(!retry(), "another PID or prior process lifetime");
+    db("logs_2.sqlite", event(pid, now / 1000));
+    db(
+        "state_5.sqlite",
+        format!(
+            "INSERT INTO threads VALUES('other','{}',0,{now});",
+            root.display()
+        ),
+    );
+    assert!(!retry(), "ambiguous active conversations");
+    db(
+        "state_5.sqlite",
+        "UPDATE threads SET archived=1 WHERE id='other';".into(),
+    );
+    std::fs::write(
+        profile.join("session_index.jsonl"),
+        format!("{{\"id\":\"{key}\",\"thread_name\":\"Recovered chat\"}}\n"),
+    )
+    .unwrap();
+    assert!(!recover_from_process(&desktop, id, 1, 0, pid, "stale".into()).unwrap());
+    assert!(retry());
+    let mut w = desktop.workspaces.lock().unwrap();
+    let live = w.shell_mut(id, 1).unwrap();
+    let (conversation, save) = live.save_observation(1, pid, Agent::Codex, Some(&runtime), &root);
+    assert!(save.recovered && !save.manual);
+    let agent = live.agent.as_mut().unwrap();
+    agent.conversation = conversation;
+    agent.save = save;
+    let mut session: workspace_session::Session = serde_json::from_value(serde_json::json!({
+        "version":1, "selected":root, "workspaces":[{"path":root,"active":0,
+            "tabs":[{"kind":"terminal","number":1,"terminal":1}]}]
+    }))
+    .unwrap();
+    session.capture_codex(&w);
+    let saved = serde_json::to_value(session).unwrap();
+    assert_eq!(saved["workspaces"][0]["tabs"][0]["codex"]["id"], key);
+    let restore = |name: &str, extra: bool| {
+        let mut data = saved.clone();
+        let tabs = data["workspaces"][0]["tabs"].as_array_mut().unwrap();
+        tabs[0]["codex"]["id"] = serde_json::Value::Null;
+        tabs[0]["codexDraft"] = serde_json::json!(name);
+        if extra {
+            tabs.push(serde_json::json!({"kind":"terminal","number":2}));
+        }
+        let mut session: workspace_session::Session = serde_json::from_value(data).unwrap();
+        session.reconcile_named_tabs();
+        serde_json::to_value(session).unwrap()["workspaces"][0]["tabs"][0]["codex"]["id"].clone()
+    };
+    assert!(restore("Different", false).is_null());
+    assert!(restore("Recovered chat", true).is_null());
+    assert_eq!(restore("Recovered chat", false), key);
+    drop(w);
+    let activity = serde_json::to_value(activity_for_display(&desktop).unwrap()).unwrap();
+    let terminal = &activity["terminals"]["1"];
+    assert_eq!(terminal["save"]["state"], "saved");
+    assert_eq!(terminal["conversation"]["name"], "Recovered chat");
+    assert_eq!(terminal["conversation"]["id"], key);
+
+    // On restart the same tab now runs 'codex resume ID'. It may read its
+    // history without writing any new messages or changing updated_at_ms.
+    let resumed: codex_resume::Resume =
+        serde_json::from_value(saved["workspaces"][0]["tabs"][0]["codex"].clone()).unwrap();
+    let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+    let child = pair
+        .slave
+        .spawn_command(resumed.command(&root).unwrap())
+        .unwrap();
+    drop(pair.slave);
+    let pid = child.process_id().unwrap() as i32;
+    let mut next = Shell {
+        submitted: None,
+        agent: None,
+        resume: Default::default(),
+        pending_codex: None,
+        pty: pair.master,
+        child,
+        input: sync_channel(1).0,
+        exit: ShellExit::Agent,
+        launched_agent: Some(Agent::Codex),
+    };
+    let save = (0..100)
+        .find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let (_, save) = next.save_observation(1, pid, Agent::Codex, Some(&runtime), &root);
+            save.can_assign.then_some(save)
+        })
+        .expect("resume invocation recognized");
+    assert!(next.resume.current(next.pty.as_ref(), &root).is_none());
+    next.agent = Some(TerminalAgent {
+        pid,
+        started: "restart".into(),
+        name: "Codex",
+        save,
+        conversation: None,
+        history_modified: None,
+    });
+    desktop
+        .workspaces
+        .lock()
+        .unwrap()
+        .folder_mut(id)
+        .unwrap()
+        .shells
+        .insert(1, next);
+    assert!(!recover_from_process(&desktop, id, 1, 0, pid, "restart".into()).unwrap());
+    db("logs_2.sqlite", event(pid, chrono::Utc::now().timestamp()));
+    assert!(recover_from_process(&desktop, id, 1, 0, pid, "restart".into()).unwrap());
 }
 
 #[tauri::command]
@@ -1101,11 +2118,20 @@ fn write_terminal(
     data: String,
 ) -> Result<(), Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
-    workspaces
-        .shell_mut(id, terminal)?
-        .input
-        .try_send(data)
-        .map_err(message)
+    let shell = workspaces.shell_mut(id, terminal)?;
+    // Only remember the foreground execution that received a submit key.
+    let submitted = data
+        .contains(['\r', '\n'])
+        .then(|| {
+            let group = shell.pty.process_group_leader()?;
+            codex_resume::Owner::foreground(group, shell.pty.as_ref())
+        })
+        .flatten();
+    shell.input.try_send(data).map_err(message)?;
+    if submitted.is_some() {
+        shell.submitted = submitted;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1262,13 +2288,13 @@ fn main() {
                         let _ = app.emit_to("main", "open-editor-settings", ());
                     }
                 }
-                language::SELECT_ALL_ID => {
+                id @ (language::SELECT_ALL_ID | language::UNDO_ID | language::REDO_ID) => {
                     if let Some(window) = app
                         .webview_windows()
                         .into_values()
                         .find(|window| window.is_focused().unwrap_or(false))
                     {
-                        let _ = app.emit_to(window.label(), "select-all-input", ());
+                        let _ = app.emit_to(window.label(), id, ());
                     }
                 }
                 id => language::select(app, id),
@@ -1304,7 +2330,6 @@ fn main() {
             language::current_language,
             editor_font::load_editor_font,
             editor_font::save_editor_font,
-            editor::editor_undo_boundary,
             about::about_info,
             about::about_open_link,
             update::update_check,
@@ -1322,10 +2347,13 @@ fn main() {
             start_terminal,
             project_conversation,
             recent_project_conversations,
+            find_missing_conversations,
+            retry_conversation_save,
             set_recent_conversation_name,
             set_recent_conversation_pinned,
             codex_retry_candidate,
-            record_codex_resume,
+            recheck_codex,
+            recover_codex,
             close_terminal,
             write_terminal,
             resize_terminal,
@@ -1342,8 +2370,10 @@ fn main() {
             plugin_alerts::unregister_plugin,
             plugin_alerts::set_plugin_enabled,
             editor::editor_list,
+            editor::editor_reveal_file,
             editor_quick_open::editor_quick_open_paths,
             editor_quick_open::editor_quick_open_exists,
+            git_review::git_review,
             editor_search::editor_search,
             editor_search::editor_cancel_search,
             editor_search::editor_check_search_result,
@@ -1351,6 +2381,7 @@ fn main() {
             editor::editor_preview_image,
             editor::editor_preview_open_web,
             editor::editor_open,
+            editor::editor_disk,
             editor::editor_save,
             editor::editor_close,
             project_skills::skills_list,

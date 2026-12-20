@@ -143,9 +143,19 @@ test("switching tabs flushes replacement text to the outgoing shell exactly once
     element.dispatchEvent(event);
   }
   const pointer = new Event("pointerdown");
-  Object.defineProperty(pointer, "target", { value: { closest: selector => selector.includes("#work-tabs") } });
+  Object.defineProperty(pointer, "target", { value: { closest: selector => selector.includes(".work-pane") } });
   document.dispatchEvent(pointer);
   document.dispatchEvent(pointer);
   assert.deepEqual(sent, ["한"]);
   dispose();
+});
+
+test("pane navigation commits a pending Hangul replacement once before changing PTY", () => {
+  const { emit, sent, draft } = fixture();
+  emit("input", { inputType: "insertText", data: "ㅎ" });
+  emit("input", { inputType: "insertReplacementText", data: "한" });
+  emit("burim-pane-leave");
+  emit("burim-pane-leave");
+  assert.equal(draft(), "");
+  assert.deepEqual(sent, ["한"]);
 });

@@ -33,7 +33,7 @@ struct Index {
 
 static INDEX: LazyLock<Mutex<Index>> = LazyLock::new(|| Mutex::new(Index::default()));
 
-fn codex_home() -> io::Result<PathBuf> {
+pub(super) fn codex_home() -> io::Result<PathBuf> {
     let home = env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))
@@ -110,9 +110,11 @@ pub(super) fn rename(
     project: &Path,
     id: &str,
     name: &str,
+    started: Option<u64>,
+    before_write: impl FnOnce(&Path, Option<&str>) -> bool,
 ) -> io::Result<String> {
     let home = codex_home()?;
-    rename_in(executable, &home, project, id, name)
+    rename_in(executable, &home, project, id, name, started, before_write)
 }
 
 fn rename_in(
@@ -121,6 +123,8 @@ fn rename_in(
     project: &Path,
     id: &str,
     name: &str,
+    started: Option<u64>,
+    before_write: impl FnOnce(&Path, Option<&str>) -> bool,
 ) -> io::Result<String> {
     let mut client = Client::start(executable, home)?;
     client.request(
@@ -139,11 +143,27 @@ fn rename_in(
     if thread["thread"]["id"].as_str() != Some(id) || actual_project.as_deref() != Some(project) {
         return Err(io::ErrorKind::InvalidData.into());
     }
+    let current = thread["thread"]["name"].as_str();
+    if current == Some(name) {
+        return Ok(name.to_owned());
+    }
+    // Do not transfer a name typed before the first message onto an older
+    // conversation loaded in the same process with /resume.
+    if let Some(started) = started
+        && thread["thread"]["createdAt"]
+            .as_u64()
+            .is_none_or(|created| created < started)
+    {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    if !before_write(executable, current) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     client.request(3, "thread/name/set", json!({"threadId": id, "name": name}))?;
     let updated = client.request(4, "thread/read", params)?;
     updated["thread"]["name"]
         .as_str()
-        .filter(|name| !name.trim().is_empty())
+        .filter(|actual| *actual == name && updated["thread"]["id"].as_str() == Some(id))
         .map(str::to_owned)
         .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
@@ -275,12 +295,69 @@ echo '{{"id":4,"result":{{"thread":{{"id":"{ENTRY}","name":"결제 오류"}}}}}}
 "#)).unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
 
-        assert!(rename_in(&binary, &home, &home, ENTRY, "결제 오류").is_err());
+        assert!(rename_in(&binary, &home, &home, ENTRY, "결제 오류", None, |_, _| true).is_err());
+        assert_eq!(
+            rename_in(
+                &binary,
+                &home,
+                &project,
+                ENTRY,
+                "결제 오류",
+                Some(1),
+                |_, _| true
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            rename_in(&binary, &home, &project, ENTRY, "Old", None, |_, _| true).unwrap(),
+            "Old"
+        );
+        assert_eq!(
+            rename_in(
+                &binary,
+                &home,
+                &project,
+                ENTRY,
+                "결제 오류",
+                None,
+                |_, _| false
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::Interrupted
+        );
         assert!(!home.join("rename-requested").exists());
         assert_eq!(
-            rename_in(&binary, &home, &project, ENTRY, "결제 오류").unwrap(),
+            rename_in(
+                &binary,
+                &home,
+                &project,
+                ENTRY,
+                "결제 오류",
+                None,
+                |_, _| true
+            )
+            .unwrap(),
             "결제 오류"
         );
         assert!(home.join("rename-requested").is_file());
+        // A successful response to name/set alone is insufficient.
+        let script = fs::read_to_string(&binary).unwrap();
+        let (request, response) = script.rsplit_once("결제 오류").unwrap();
+        fs::write(&binary, format!("{request}Old{response}")).unwrap();
+        assert!(
+            rename_in(
+                &binary,
+                &home,
+                &project,
+                ENTRY,
+                "결제 오류",
+                None,
+                |_, _| true
+            )
+            .is_err()
+        );
     }
 }

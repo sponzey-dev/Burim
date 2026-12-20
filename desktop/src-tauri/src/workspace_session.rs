@@ -12,6 +12,8 @@ const VERSION: u32 = 1;
 pub(super) struct Session {
     version: u32,
     selected: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout: Option<serde_json::Value>,
     workspaces: Vec<Workspace>,
     #[serde(default)]
     recovered: Vec<RecoveredDraft>,
@@ -21,6 +23,8 @@ pub(super) struct Session {
 struct Workspace {
     path: PathBuf,
     active: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout: Option<serde_json::Value>,
     tabs: Vec<Tab>,
 }
 
@@ -35,6 +39,13 @@ enum Tab {
             deserialize_with = "read_tab_name"
         )]
         name: Option<String>,
+        #[serde(
+            default,
+            rename = "codexDraft",
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "read_tab_name"
+        )]
+        codex_draft: Option<String>,
         #[serde(default, skip_serializing)]
         terminal: Option<u32>,
         #[serde(
@@ -86,6 +97,40 @@ impl Workspace {
 }
 
 impl Session {
+    pub(super) fn reconcile_named_tabs(&mut self) {
+        let mut seen = std::collections::BTreeSet::new();
+        for workspace in &self.workspaces {
+            for tab in &workspace.tabs {
+                if let Tab::Terminal { codex: Some(r), .. } = tab
+                    && let Some(id) = &r.id
+                {
+                    seen.insert(id.clone());
+                }
+            }
+        }
+        for workspace in &mut self.workspaces {
+            let mut terminals = workspace
+                .tabs
+                .iter_mut()
+                .filter(|tab| matches!(tab, Tab::Terminal { .. }));
+            let Some(Tab::Terminal {
+                codex: Some(resume),
+                codex_draft: Some(name),
+                ..
+            }) = terminals.next()
+            else {
+                continue;
+            };
+            if terminals.next().is_none()
+                && let Some(saved) = resume.matching_saved_tab(&workspace.path, name)
+                && let Some(id) = &saved.id
+                && seen.insert(id.clone())
+            {
+                *resume = saved;
+            }
+        }
+    }
+
     pub(super) fn capture_codex(&mut self, workspaces: &Workspaces) {
         let mut seen = std::collections::BTreeSet::new();
         let mut pending = Vec::new();
@@ -175,11 +220,18 @@ fn write(path: &Path, session: &Session) -> io::Result<()> {
 
 #[tauri::command]
 pub(super) fn load_workspace_session() -> Result<Option<Session>, Text> {
-    read(&location()?).map_err(|error| {
-        Message::new("workspace_restore.read_failed")
-            .with_text("detail", message(error))
-            .into()
-    })
+    read(&location()?)
+        .map(|session| {
+            session.map(|mut session| {
+                session.reconcile_named_tabs();
+                session
+            })
+        })
+        .map_err(|error| {
+            Message::new("workspace_restore.read_failed")
+                .with_text("detail", message(error))
+                .into()
+        })
 }
 
 pub(super) fn save(session: &Session) -> Result<(), Text> {
@@ -195,9 +247,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unconfirmed_codex_draft_survives_without_inventing_a_thread_id() {
+        let tab: Tab = serde_json::from_value(serde_json::json!({
+            "kind": "terminal", "number": 2, "name": "shell", "codexDraft": "대화 이름"
+        }))
+        .unwrap();
+        let value = serde_json::to_value(tab).unwrap();
+        assert_eq!(value["codexDraft"], "대화 이름");
+        assert_eq!(value["name"], "shell");
+        assert!(value.get("codex").is_none());
+    }
+
+    #[test]
     fn omits_shells_that_exit_during_quit_and_keeps_the_active_draft() {
         let mut workspace: Workspace = serde_json::from_value(serde_json::json!({
-            "path": "/api", "active": 1, "tabs": [
+            "path": "/api", "active": 1,
+            "layout": {"items":["terminal:1","editor:notes.txt","terminal:2"]},
+            "tabs": [
                 {"kind": "terminal", "number": 1, "terminal": 10, "name": "closed tab"},
                 {"kind": "editor", "path": "notes.txt", "draft": {
                     "base": "base", "target": "/api/notes.txt", "text": "draft",
@@ -208,6 +274,10 @@ mod tests {
         }))
         .unwrap();
         workspace.remove_exited_shells(|id| id == 10);
+        assert_eq!(
+            workspace.layout.as_ref().unwrap()["items"][1],
+            "editor:notes.txt"
+        );
         assert_eq!(workspace.active, Some(0));
         assert!(matches!(
             &workspace.tabs[0], Tab::Editor { draft: Some(draft), .. } if draft.text == "draft"
@@ -232,7 +302,9 @@ mod tests {
         let fixture = tempfile::tempdir().unwrap();
         let path = fixture.path().join("workspace-session.json");
         let snapshot: Session = serde_json::from_value(serde_json::json!({
-            "version": 1, "selected": "/b/api", "workspaces": [
+            "version": 1, "selected": "/b/api",
+            "layout":{"axis":"x","ratio":0.42,"first":{"path":"/a/api"},"second":{"path":"/b/api"}},
+            "workspaces": [
                 {"path": "/a/api", "active": 0, "tabs": [
                     {"kind": "terminal", "number": 1, "name": "결제 오류"},
                     {"kind": "terminal", "number": 2}
@@ -246,6 +318,7 @@ mod tests {
         .unwrap();
         write(&path, &snapshot).unwrap();
         let restored = serde_json::to_value(read(&path).unwrap().unwrap()).unwrap();
+        assert_eq!(restored["layout"]["ratio"], 0.42);
         let first = &restored["workspaces"][0]["tabs"];
         let second = &restored["workspaces"][1]["tabs"];
         assert_eq!(first[0]["name"], "결제 오류");

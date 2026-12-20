@@ -1,6 +1,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { layout, put, show, move, leaves } from "./split-layout.js";
 import { captureWorkspaces, restoreWorkspaces } from "./workspace-session.js";
+
+test("unresolved Codex names survive normal quit separately from shell names", () => {
+  const item = { kind: "terminal", number: 1, customName: "shell",
+    agent: { name: "Codex", pendingName: "작업 초안" } };
+  const folder = {path: "/a", items: [item], active: item};
+  const capture = () => captureWorkspaces([folder], folder).workspaces[0].tabs[0];
+  assert.equal(capture().codexDraft, "작업 초안");
+  assert.equal(capture().name, "shell");
+  item.agent = {name: "Codex", confirmName: { value: "awaiting" }};
+  assert.equal(capture().codexDraft, "awaiting");
+  item.agent = {name: "Claude Code", pendingName: "other"};
+  assert.equal(capture().codexDraft, undefined);
+});
 
 test("records actual workspace order and only persisted tabs", () => {
   const terminal = { kind: "terminal", number: 3 };
@@ -71,4 +85,90 @@ test("keeps only explicitly retained drafts and surfaces a draft whose file cann
   await restoreWorkspaces(session, async path => ({ path }), async () => { throw Error("missing"); },
     () => {}, (_path, _error, drafts) => recovery.push(...drafts));
   assert.deepEqual(recovery, [{ path: "/a/api/README.md", draft }]);
+});
+
+function splitSession() {
+  const [a,b,c] = ["/a/api","/b/api","/c"].map(path => ({path, layout:layout(), items:[]}));
+  const board = {};
+  show(board,a);
+  show(board,b,"right");
+  show(board,a);
+  show(board,c);
+  show(board,b);
+  board.root.ratio = 0.46;
+  a.items.push({kind:"terminal",number:1},{kind:"editor",path:"a.md"},{kind:"terminal",number:2});
+  for (const item of a.items) put(a.layout,item);
+  move(a.layout,a.items[1],a.layout.focus,"top");
+  a.layout.root.ratio = .37;
+  a.active = a.layout.focus.active;
+  return captureWorkspaces([a,b,c],b,new Set(),[],board);
+}
+
+async function reopen(session, missing) {
+  const board = {}, all = [], errors = [];
+  const current = await restoreWorkspaces(session, path => {
+    if (path === missing) throw Error("missing");
+    const w = {path, layout:layout()};
+    all.push(w);
+    return w;
+  }, (w,item) => {
+    if (missing && item.path === missing) throw Error("missing");
+    put(w.layout,item);
+    return item;
+  }, (w,item) => { if (item) put(w.layout,item); }, path => errors.push(path),board);
+  return {board,all,current,errors};
+}
+
+test("split session retains hidden groups, focus and stable membership after shell exit",async () => {
+  const session = splitSession();
+  session.workspaces[0].tabs.shift();
+  const {board,all:[a,b,c],current} = await reopen(session);
+  assert.equal(board.root?.ratio,.46);
+  assert.deepEqual(leaves(board.root).map(s => s.workspace),[c,b]);
+  assert.equal(board.focus.workspace,current);
+  assert.equal(a.layout.root.ratio,.37);
+  assert.equal(a.layout.focus.active.path,"a.md");
+  assert.deepEqual(a.layout.root.second.items.map(i=>i.number),[2]);
+});
+
+test("missing references collapse locally and malformed trees keep the flat tabs",async () => {
+  const session = splitSession();
+  const partial = await reopen(session,"a.md");
+  assert.deepEqual(partial.errors,["/a/api/a.md"]);
+  assert.deepEqual(partial.all[0].layout.root.items.map(i=>i.number),[1,2]);
+  const result = await reopen(session,"/b/api");
+  assert.equal(result.current.path,"/c");
+  assert.equal(result.board.root.workspace,result.current);
+  for (const bad of [{ratio:2},{ratio:"0.5"},{axis:"z"},{second:{items:["editor:/other"]}},
+    {second:session.workspaces[0].layout.first}]) {
+    const invalid = structuredClone(session);
+    Object.assign(invalid.workspaces[0].layout,bad);
+    invalid.layout.second = invalid.layout.first;
+    const {all:[a],board,current} = await reopen(invalid);
+    assert.equal(a.layout.root.items.length,3);
+    assert.equal(board.root.workspace,current);
+  }
+});
+
+test("a deliberately empty focused split survives without spawning a terminal", async () => {
+  const shell = {kind:"terminal", number:4};
+  const a = {path:"/a/api", items:[shell], layout:layout()};
+  put(a.layout, shell);
+  move(a.layout, shell, a.layout.focus, "right");
+  const session = captureWorkspaces([a], a);
+  const {board, current} = await reopen(session);
+  assert.equal(board.root.workspace, current);
+  assert.equal(current.layout.focus, current.layout.root.second);
+  assert.deepEqual(current.layout.focus.items, []);
+  assert.equal(current.layout.root.first.active.number, 4);
+});
+
+test("legacy sessions keep one pane and the selected tab", async () => {
+  const tabs = [{kind:"terminal", number:2}, {kind:"editor", path:"notes"}];
+  const {current,board} = await reopen({selected:"/b",workspaces:[
+    {path:"/a",tabs:[]},{path:"/b",active:0,tabs},
+  ]});
+  assert.equal(board.root.workspace,current);
+  assert.equal(current.layout.focus.active, tabs[0]);
+  assert.deepEqual(current.layout.root.items,tabs);
 });

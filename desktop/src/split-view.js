@@ -1,0 +1,306 @@
+import { adjacent, bounds, displayRoot, dropSide, equalize, leaves, merge, minimum, move, owner, toggleZoom } from "./split-layout.js";
+import { addActionGroup, createActionMenu, decorateButton } from "./controls.js";
+import { bindMessage, t } from "./i18n.js";
+import { bindNewTerminalGesture, bindPaneZoom } from "./tab-strip.js";
+
+// Scroll only the owning surface. A visible tab label can still leave the
+// rest of the pane clipped, especially when returning from a wider window.
+export function revealPane(element) {
+  if (!element?.offsetParent) return;
+  const host = element.offsetParent;
+  const x = element.offsetLeft, y = element.offsetTop;
+  host.scrollLeft = Math.min(x, Math.max(host.scrollLeft, x + element.offsetWidth - host.clientWidth));
+  host.scrollTop = Math.min(y, Math.max(host.scrollTop, y + element.offsetHeight - host.clientHeight));
+}
+
+// Project each complete pane layout into its own frame. When the window
+// shrinks, scrolled panes remain reachable without overlapping a neighbor.
+export function adjacentPane(slots, key) {
+  const panes = [];
+  for (const {workspace} of leaves(displayRoot(slots))) {
+    const host = workspace.panel;
+    const rect = host.getBoundingClientRect();
+    if (!rect.width || !rect.height) continue;
+    const sx = rect.width / host.scrollWidth, sy = rect.height / host.scrollHeight;
+    for (const pane of leaves(displayRoot(workspace.layout))) {
+      const el = workspace.panes.element(pane);
+      const left = rect.left + el.offsetLeft * sx, top = rect.top + el.offsetTop * sy;
+      panes.push({workspace,pane,left,top,right:left + el.offsetWidth*sx,bottom:top + el.offsetHeight*sy});
+    }
+  }
+  const from = panes.find(p => p.pane === slots.focus?.workspace.layout.focus);
+  return from && adjacent(from,panes,key);
+}
+
+export function surface(host, tree, width, height, label) {
+  const nodes = new Map();
+  let boxes = new Map();
+  host.classList.add("split-surface");
+  const observer = new ResizeObserver(() => {
+    arrange();
+    revealPane(nodes.get(tree.focus));
+  });
+  observer.observe(host);
+
+  function arrange() {
+    if (!tree.root) {
+      boxes.clear();
+      return;
+    }
+    if (!host.clientWidth || !host.clientHeight) return;
+    const root = displayRoot(tree);
+    const min = minimum(root, width, height);
+    boxes = bounds(root, Math.max(host.clientWidth,min.width),
+      Math.max(host.clientHeight,min.height),width,height);
+    for (const [node, el] of nodes) {
+      const box = boxes.get(node);
+      if (!box) continue;
+      Object.assign(el.style, {left:box.x+"px", top:box.y+"px", width:box.width+"px", height:box.height+"px"});
+      if (node.axis) {
+        for (const [key, value] of [["min",box.low],["max",box.high],["now",box.offset]]) {
+          el.setAttribute("aria-value"+key, Math.round(value / box.space * 100));
+        }
+      }
+    }
+  }
+
+  function divider(node) {
+    const bar = document.createElement("div");
+    bar.className = "split-handle";
+    bar.tabIndex = 0;
+    bar.setAttribute("role","separator");
+    const x = node.axis === "x";
+    bar.setAttribute("aria-orientation", x ? "vertical" : "horizontal");
+    bindMessage(bar,label,undefined,"aria-label");
+    const adjust = offset => {
+      const box = boxes.get(node);
+      if (!box || box.high <= box.low) return;
+      node.ratio = Math.max(box.low,Math.min(offset,box.high)) / box.space;
+      arrange();
+    };
+    let drag;
+    const pos = e => x ? e.clientX : e.clientY;
+    bar.onpointerdown = e => {
+      if (e.button !== 0) return;
+      drag = {origin:pos(e), offset:boxes.get(node).offset};
+      bar.setPointerCapture(e.pointerId);
+      bar.classList.add("dragging");
+    };
+    bar.onpointermove = e => {
+      if (drag) adjust(drag.offset + pos(e) - drag.origin);
+    };
+    bar.onlostpointercapture = () => {
+      drag = null;
+      bar.classList.remove("dragging");
+    };
+    bar.onkeydown = e => {
+      const keys = x ? ["ArrowLeft","ArrowRight"] : ["ArrowUp","ArrowDown"];
+      if (!keys.includes(e.key)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      adjust(boxes.get(node).offset + (e.key === keys[0] ? -16 : 16));
+    };
+    return bar;
+  }
+
+  function render(leaf) {
+    const live = new Set();
+    function visit(node) {
+      if (!node) return;
+      live.add(node);
+      const previous = nodes.get(node);
+      const el = node.axis ? previous ?? divider(node) : leaf(node,previous);
+      // Keep the hidden terminals and editors mounted under their original panes.
+      el.hidden = Boolean(tree.zoomed && node !== tree.zoomed);
+      if (el !== previous) {
+        nodes.set(node,el);
+        if (el.parentNode !== host) host.append(el);
+      }
+      if (node.axis) {
+        visit(node.first);
+        visit(node.second);
+      }
+    }
+    visit(tree.root);
+    for (const [node, el] of nodes) {
+      if (live.has(node)) continue;
+      nodes.delete(node);
+      if (node.axis || !node.workspace) el.remove();
+    }
+    arrange();
+  }
+  return {render, arrange, dispose: () => observer.disconnect()};
+}
+
+export function directionButtons(prefix, action) {
+  return ["right","bottom","left","top"].map(side => {
+    const button = document.createElement("button");
+    button.dataset.side = side;
+    bindMessage(button, prefix+"_"+side);
+    button.onclick = () => action(side);
+    return button;
+  });
+}
+
+export function fits(element, side, width, height) {
+  return side === "left" || side === "right"
+    ? element.clientWidth >= width*2+6 : element.clientHeight >= height*2+6;
+}
+
+const paneWidth = 280;
+const paneHeight = 170;
+
+export function workspacePanes(workspace, {focus, create, selected, setTab, allowed}) {
+  const tree = workspace.layout;
+  const view = surface(workspace.panel,tree,paneWidth,paneHeight,"split.resize");
+  const elements = new WeakMap();
+  const panes = new WeakMap();
+
+  function splitTab(item, pane, side) {
+    if (!allowed() || !item || (side && !fits(elements.get(pane),side,paneWidth,paneHeight))) return;
+    if (move(tree,item,pane,side)) focus(tree.focus,true);
+  }
+
+  function zoom(pane) {
+    if (allowed() && toggleZoom(tree,pane)) focus(pane,true);
+  }
+
+  function createPane(pane) {
+    const box = document.createElement("section");
+    box.className = "work-pane";
+    elements.set(pane,box);
+    panes.set(box,pane);
+    box.innerHTML = '<div class="pane-bar"><div class="pane-tabs" role="tablist"></div><div class="pane-gap"></div></div><div class="pane-empty"><button></button></div>';
+    const [bar,empty] = box.children;
+    const [tabs,gap] = bar.children;
+    bindMessage(tabs,"ui.open_items",undefined,"aria-label");
+    bindMessage(empty.firstChild,"ui.new_terminal");
+    const add = decorateButton(document.createElement("button"),"add",() => t("ui.new_terminal"));
+    const menu = createActionMenu("", {icon:"split", name:() => t("split.menu")});
+    const directions = directionButtons("split.tab",side => splitTab(pane.active,pane,side));
+    const maximize = document.createElement("button");
+    maximize.dataset.action = "zoom";
+    const restore = decorateButton(document.createElement("button"), "restore", () => t("split.restore_pane"));
+    restore.classList.add("restore-pane");
+    restore.onclick = maximize.onclick = () => zoom(pane);
+    const balance = document.createElement("button");
+    balance.dataset.action = "balance";
+    bindMessage(balance, "split.balance_panes");
+    balance.onclick = () => {
+      if (allowed() && equalize(tree)) focus(tree.focus,true);
+    };
+    const join = document.createElement("button");
+    bindMessage(join,"split.merge");
+    join.onclick = () => {
+      if (allowed() && merge(tree,pane)) focus(tree.focus,true);
+    };
+    addActionGroup(menu.popover,"",maximize,balance,...directions,join);
+    menu.popover.addEventListener("beforetoggle", e => {
+      if (e.newState !== "open") return;
+      for (const button of directions) {
+        button.disabled = !pane.active || !fits(box,button.dataset.side,paneWidth,paneHeight);
+      }
+      maximize.disabled = !tree.root.axis;
+      balance.disabled = !tree.root.axis || Boolean(tree.zoomed);
+      bindMessage(maximize, tree.zoomed ? "split.restore_pane" : "split.zoom_pane");
+      join.hidden = tree.root === pane;
+    });
+    bar.append(restore,add,menu.container);
+    function choose() {
+      if (!selected(pane) && allowed()) focus(pane,false);
+    }
+    function start() {
+      if (!allowed()) return;
+      choose();
+      void create(workspace);
+    }
+    add.onclick = empty.firstChild.onclick = start;
+    bindNewTerminalGesture(bar,tabs,gap,() => workspace,start);
+    box.addEventListener("focusin", choose);
+    box.addEventListener("pointerdown",e => {
+      if (e.target.closest(".task-tab")) return;
+      choose();
+    },true);
+    tabs.onkeydown = e => {
+      const i = pane.items.findIndex(item => item.tab === e.target);
+      if (i < 0) return;
+      const count = pane.items.length;
+      const index = {ArrowLeft:(i+count-1)%count, ArrowRight:(i+1)%count, Home:0, End:count-1}[e.key];
+      if (index == null) return;
+      e.preventDefault();
+      pane.active = pane.items[index];
+      focus(pane,false);
+      pane.active.tab.focus();
+    };
+    return box;
+  }
+
+  function render() {
+    view.render((pane, box = createPane(pane)) => {
+      const [bar,empty] = box.children;
+      const tabs = bar.firstChild;
+      bar.querySelector(".restore-pane").hidden = tree.zoomed !== pane;
+      box.toggleAttribute("data-focused",selected(pane));
+      empty.hidden = Boolean(pane.active);
+      for (const [i,item] of pane.items.entries()) {
+        if (tabs.children[i] !== item.row) tabs.insertBefore(item.row,tabs.children[i] ?? null);
+        if (item.panel.parentNode !== box) box.append(item.panel);
+        setTab(item,item === pane.active);
+      }
+      return box;
+    });
+  }
+
+  function bindDrag(item) {
+    const tab = item.tab;
+    bindPaneZoom(tab, () => zoom(owner(tree,item)));
+    tab.onpointerdown = e => {
+      if (e.button !== 0 || !allowed()) return;
+      let preview, dragging = false;
+      const hit = ev => {
+        const el = document.elementFromPoint(ev.clientX,ev.clientY);
+        const box = el?.closest(".work-pane");
+        const pane = panes.get(box);
+        if (!pane || !leaves(tree.root).includes(pane)) return;
+        const rect = box.getBoundingClientRect();
+        const side = el.closest(".pane-bar") ? undefined :
+          dropSide((ev.clientX-rect.left)/rect.width,(ev.clientY-rect.top)/rect.height);
+        if (side ? !fits(box,side,paneWidth,paneHeight) : pane.items.includes(item)) return;
+        return {box,pane,side};
+      };
+      function track(ev) {
+        if (ev.pointerId !== e.pointerId) return;
+        if (!dragging && Math.hypot(ev.clientX-e.clientX,ev.clientY-e.clientY) < 6) return;
+        dragging = true;
+        if (preview) delete preview.dataset.drop;
+        const dest = hit(ev);
+        preview = dest?.box;
+        if (preview) preview.dataset.drop = dest.side ?? "center";
+      }
+      function finish(ev) {
+        if (ev.pointerId != null && ev.pointerId !== e.pointerId) return;
+        window.removeEventListener("pointermove",track);
+        window.removeEventListener("pointerup",finish);
+        window.removeEventListener("pointercancel",finish);
+        window.removeEventListener("blur",finish);
+        window.removeEventListener("keydown",cancel,true);
+        if (preview) delete preview.dataset.drop;
+        if (!dragging) return;
+        const suppress = ev => {ev.stopImmediatePropagation(); ev.preventDefault();};
+        tab.addEventListener("click",suppress,{capture:true,once:true});
+        setTimeout(() => tab.removeEventListener("click",suppress,true),0);
+        const dest = ev.type === "pointerup" && hit(ev);
+        if (dest) splitTab(item,dest.pane,dest.side);
+      }
+      function cancel(ev) {
+        if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); finish(ev); }
+      }
+      window.addEventListener("pointermove",track);
+      window.addEventListener("pointerup",finish);
+      window.addEventListener("pointercancel",finish);
+      window.addEventListener("blur",finish);
+      window.addEventListener("keydown",cancel,true);
+    };
+  }
+  return {render, bindDrag, dispose:view.dispose, element: pane => elements.get(pane)};
+}

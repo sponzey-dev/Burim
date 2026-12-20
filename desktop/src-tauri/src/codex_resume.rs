@@ -19,6 +19,8 @@ pub(super) struct Resume {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub(super) id: Option<String>,
     cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home: Option<PathBuf>,
     executable: PathBuf,
     installation: Installation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,6 +86,18 @@ impl Candidate {
         )
     }
 
+    pub(super) fn conversation(self, cwd: PathBuf, id: String) -> Resume {
+        Resume {
+            id: Some(id),
+            home: crate::codex_title::codex_home().ok(),
+            cwd,
+            executable: self.executable,
+            launcher: Some(self.launcher),
+            installation: self.installation,
+            no_daemon: false,
+        }
+    }
+
     pub(super) fn executable(&self) -> &Path {
         &self.executable
     }
@@ -111,11 +125,24 @@ pub(super) fn session_id(value: &str) -> bool {
 }
 
 impl Resume {
+    pub(super) fn executable(&self) -> &Path {
+        &self.executable
+    }
+
     pub(super) fn cwd(&self) -> &Path {
         &self.cwd
     }
 
+    pub(super) fn same_profile(&self) -> bool {
+        self.home
+            .as_ref()
+            .is_none_or(|home| crate::codex_title::codex_home().as_ref().ok() == Some(home))
+    }
+
     fn validate_scope(&self, workspace: &Path) -> Result<(), Text> {
+        if !self.same_profile() {
+            return Err(Message::new("agent_menu.conversation_missing").into());
+        }
         let valid_cwd = project_path::project_directory(&self.cwd)
             .is_ok_and(|path| path == self.cwd && path.starts_with(workspace));
         if !valid_cwd || self.id.as_deref().is_some_and(|id| !session_id(id)) {
@@ -187,21 +214,157 @@ impl Resume {
     }
 }
 
+// Recognize only OSC 7577 in PTY order. The WebView may be hidden, busy
+// rendering scrollback or disposed. Keep at most one bounded ASCII packet.
+#[derive(Default)]
+pub(super) struct ReportStream {
+    matched: usize,
+    body: String,
+    escape: bool,
+}
+
+impl ReportStream {
+    pub(super) fn feed(&mut self, bytes: &[u8], mut emit: impl FnMut(&str)) {
+        const PREFIX: &[u8] = b"\x1b]7577;";
+        for &byte in bytes {
+            if self.matched == PREFIX.len() {
+                if (self.escape && byte == b'\\') || (!self.escape && byte == 7) {
+                    emit(&self.body);
+                } else if !self.escape {
+                    if byte == 27 {
+                        self.escape = true;
+                        continue;
+                    }
+                    if self.body.len() < 2048 && byte.is_ascii_graphic() {
+                        self.body.push(byte as char);
+                        continue;
+                    }
+                }
+                self.matched = usize::from(self.escape);
+                self.body.clear();
+                self.escape = false;
+            }
+            if byte == PREFIX[self.matched] {
+                self.matched += 1;
+            } else {
+                self.matched = usize::from(byte == 27);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Reports {
     token: String,
     owner: Option<Owner>,
     last_time: i64,
+    generation: u64,
+    confirmed: bool,
+    manual: bool,
+    recovered: bool,
     resume: Option<Resume>,
 }
 
-#[derive(Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 pub(super) struct Owner {
     pid: i32,
     started: (u64, u64),
 }
 
+// Optional, read-only fallback for Codex versions exposing this metadata.
+// Unknown schemas, unavailable stores and ambiguous results fail closed.
+fn metadata_row(home: &Path, file: &str, sql: String) -> Option<String> {
+    let path = home.join(file);
+    if !path.is_file() || path.canonicalize().ok()? != path {
+        return None;
+    }
+    let out = std::process::Command::new("/usr/bin/sqlite3")
+        .args(["-batch", "-readonly", "-init", "/dev/null", "-safe"])
+        .arg(path)
+        .arg(sql)
+        .output()
+        .ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    (out.status.success() && text.lines().count() == 1).then(|| text.trim_end().to_owned())
+}
+
+fn only_thread(home: &Path, cwd: &Path) -> Option<(String, u64)> {
+    let dir = cwd.to_str()?.replace('\'', "''");
+    let state = metadata_row(
+        home,
+        "state_5.sqlite",
+        format!("SELECT id,updated_at_ms FROM threads WHERE archived=0 AND cwd='{dir}' LIMIT 2"),
+    )?;
+    let (id, updated) = state.split_once('|')?;
+    Some((id.to_owned(), updated.parse().ok()?))
+}
+
+impl Resume {
+    // A previously saved name and its link can survive in separate stores
+    // when an older version persisted the tab with a null ID.
+    pub(super) fn matching_saved_tab(&self, root: &Path, name: &str) -> Option<Self> {
+        use crate::agent_launch::{Agent, Conversation};
+        if self.id.is_some()
+            || self.cwd != root
+            || !self.same_profile()
+            || !self.installation_matches(root)
+        {
+            return None;
+        }
+        let Conversation::Codex(saved) = Conversation::latest(root, Agent::Codex).ok()? else {
+            return None;
+        };
+        let id = saved.id.as_ref()?;
+        if saved.cwd != root
+            || saved.executable != self.executable
+            || !saved.installation_matches(root)
+            || !saved.same_profile()
+            || crate::codex_title::titles().get(id)?.as_str() != name
+            || only_thread(saved.home.as_deref()?, root)?.0 != *id
+        {
+            return None;
+        }
+        crate::conversation_recovery::codex_source(root, id)?;
+        Some(saved)
+    }
+}
+
 impl Owner {
+    // A shared daemon can serve many terminals. Only this foreground TUI's
+    // own history reads count, and only for the lifetime of this exact PID.
+    pub(super) fn resumed_thread(&self, cwd: &Path) -> Option<String> {
+        let home = watch::codex_profile(self.pid)?;
+        if home != crate::codex_title::codex_home().ok()? {
+            return None;
+        }
+        let (sec, micros) = self.started;
+        let pid = self.pid;
+        let nanos = micros * 1000;
+        let row = metadata_row(
+            &home,
+            "logs_2.sqlite",
+            format!(
+                "SELECT DISTINCT thread_id,process_uuid FROM logs
+             WHERE ts >= {sec} AND (ts > {sec} OR ts_nanos >= {nanos})
+             AND process_uuid GLOB 'pid:{pid}:*'
+             AND target='codex_tui::app::history_pagination' AND thread_id IS NOT NULL LIMIT 2"
+            ),
+        )?;
+        let (id, process) = row.split_once('|')?;
+        if !session_id(id) || !session_id(process.strip_prefix(&format!("pid:{pid}:"))?) {
+            return None;
+        }
+        // Even a successful history read can refer to a previous conversation.
+        // Require one unarchived thread in this directory, active since launch.
+        let (live, updated) = only_thread(&home, cwd)?;
+        let exact_resume = watch::codex_resume_args(pid).is_some_and(|(arg, _)| arg == id);
+        (live == id && (exact_resume || updated >= sec * 1000 + micros / 1000))
+            .then(|| id.to_owned())
+    }
+
+    pub(super) fn started_at(&self) -> u64 {
+        self.started.0
+    }
     pub(super) fn in_group(pid: i32, group: i32) -> Option<Self> {
         if pid <= 1 || group <= 1 {
             return None;
@@ -308,36 +471,147 @@ impl Reports {
         report: &str,
         workspace: &Path,
         pty: &dyn MasterPty,
-    ) -> Option<(bool, Option<Resume>)> {
+    ) -> Option<u64> {
         let fields = verified_fields(report, &self.token, chrono::Utc::now().timestamp())?;
         let pid = fields.get("pid")?.parse().ok()?;
         let time = fields.get("time")?.parse().ok()?;
         let owner = Owner::foreground(pid, pty)?;
-        if self.owner.as_ref() == Some(&owner) && time < self.last_time {
-            return None;
-        }
         let executable = executable_path(pid)?;
         if executable.file_name() != Some(OsStr::new("codex")) {
             return None;
         }
-        let prior = self
-            .resume
-            .take()
-            .filter(|_| self.owner.as_ref() == Some(&owner) && fields.contains_key("clear"));
-        self.resume = parse_resume(&fields, executable, workspace, pid);
+        let next = parse_resume(&fields, executable, workspace, pid).and_then(|mut resume| {
+            resume.home = Some(watch::codex_profile(pid)?);
+            Some(resume)
+        });
+        self.advance(owner, time, next, workspace)
+    }
+
+    fn advance(
+        &mut self,
+        owner: Owner,
+        time: i64,
+        next: Option<Resume>,
+        workspace: &Path,
+    ) -> Option<u64> {
+        if self.owner.as_ref() == Some(&owner) && time < self.last_time {
+            return None;
+        }
+        let repeated = self.owner.as_ref() == Some(&owner)
+            && self
+                .resume
+                .as_ref()
+                .zip(next.as_ref())
+                .is_some_and(|(old, new)| {
+                    old.id == new.id
+                        && old.cwd == new.cwd
+                        && old.home == new.home
+                        && old.executable == new.executable
+                        && old.installation == new.installation
+                });
+        self.last_time = time;
+        self.manual = false;
+        self.recovered = false;
+        if repeated {
+            return (!self.confirmed).then_some(self.generation);
+        }
+        self.generation += 1;
+        self.confirmed = false;
+        self.resume = next;
         if let Some(resume) = &mut self.resume {
             resume.launcher = Candidate::find(&[workspace.to_owned()])
                 .filter(|candidate| candidate.executable == resume.executable)
                 .map(|candidate| candidate.launcher);
         }
         self.owner = Some(owner);
-        self.last_time = time;
-        Some((self.resume.is_some(), self.resume.clone().or(prior)))
+        self.resume.as_ref().map(|_| self.generation)
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(super) fn manual(&self) -> bool {
+        self.manual
+    }
+
+    pub(super) fn recovered(&self) -> bool {
+        self.recovered
+    }
+
+    // A bare CLI or an exact resume invocation can lack an ID report.
+    // Never override an authenticated ID, an explicit clear, or a different profile.
+    pub(super) fn manual_candidate(
+        &self,
+        pid: i32,
+        pty: &dyn MasterPty,
+        root: &Path,
+        cwd: &Path,
+        id: &str,
+    ) -> Option<(Owner, Resume)> {
+        let owner = Owner::foreground(pid, pty)?;
+        if self.owner.as_ref() == Some(&owner) || !session_id(id) {
+            return None;
+        }
+        let mut resume = self.unreported(pid, pty, root)?;
+        if resume.id.as_deref().is_some_and(|arg| arg != id) {
+            return None;
+        }
+        resume.home = Some(watch::codex_profile(pid)?);
+        if resume.cwd() != cwd || !resume.same_profile() || !resume.installation_matches(root) {
+            return None;
+        }
+        resume.id = Some(id.to_owned());
+        (Owner::foreground(pid, pty)? == owner).then_some((owner, resume))
+    }
+
+    pub(super) fn assign(
+        &mut self,
+        owner: Owner,
+        resume: Resume,
+        revision: u64,
+        recovered: bool,
+    ) -> bool {
+        if self.generation != revision || self.owner.as_ref() == Some(&owner) {
+            return false;
+        }
+        self.generation += 1;
+        self.last_time = 0;
+        self.owner = Some(owner);
+        self.resume = Some(resume);
+        self.confirmed = true;
+        self.manual = !recovered;
+        self.recovered = recovered;
+        true
+    }
+
+    pub(super) fn confirm(&mut self, generation: u64) -> bool {
+        if self.generation != generation || self.confirmed || self.resume.is_none() {
+            return false;
+        }
+        self.confirmed = true;
+        true
+    }
+
+    pub(super) fn candidate(&self, pty: &dyn MasterPty, root: &Path) -> Option<&Resume> {
+        let owner = self.owner.as_ref()?;
+        let resume = self.resume.as_ref()?;
+        (Owner::foreground(owner.pid, pty).as_ref() == Some(owner)
+            && resume.same_profile()
+            && resume.home.is_some()
+            && executable_path(owner.pid).as_ref() == Some(&resume.executable)
+            && resume.installation_matches(root)
+            && watch::working_directory(owner.pid)?.canonicalize().ok()? == resume.cwd)
+            .then_some(resume)
+    }
+
+    pub(super) fn owner(&self) -> Option<&Owner> {
+        self.owner.as_ref()
     }
 
     pub(super) fn reported(&self, pty: &dyn MasterPty) -> Option<&Resume> {
         let owner = self.owner.as_ref()?;
-        (Owner::foreground(owner.pid, pty).as_ref() == Some(owner))
+        (self.confirmed && Owner::foreground(owner.pid, pty).as_ref() == Some(owner))
             .then_some(self.resume.as_ref())
             .flatten()
     }
@@ -347,32 +621,66 @@ impl Reports {
             && Owner::foreground(owner.pid, pty).as_ref() == Some(owner)
         {
             // An explicit clear or unsupported report also takes precedence.
-            return self.resume.clone();
+            return self.reported(pty).cloned();
         }
 
         // Before the first message Codex emits no OSC 7577. Only reopen a
         // bare foreground invocation, never a shell command or a guessed ID.
         let group = pty.process_group_leader()?;
         let (pid, executable) = foreground_codex(group, pty)?;
+        self.invocation(pid, executable, pty, workspace)
+            .filter(|r| r.id.is_none())
+    }
+
+    // Reuse the observer's PID. Scanning every process again for every
+    // blank tab is unnecessary, and a cleared report must stay cleared.
+    pub(super) fn unreported(
+        &self,
+        pid: i32,
+        pty: &dyn MasterPty,
+        workspace: &Path,
+    ) -> Option<Resume> {
         let owner = Owner::foreground(pid, pty)?;
-        if executable.file_name() != Some(OsStr::new("codex"))
-            || executable.starts_with(workspace)
-            || !bare_codex(&watch::process_argv(pid)?)
+        if self.owner.as_ref() == Some(&owner) {
+            return None;
+        }
+        self.invocation(pid, executable_path(pid)?, pty, workspace)
+    }
+
+    fn invocation(
+        &self,
+        pid: i32,
+        executable: PathBuf,
+        pty: &dyn MasterPty,
+        workspace: &Path,
+    ) -> Option<Resume> {
+        let owner = Owner::foreground(pid, pty)?;
+        if executable.file_name() != Some(OsStr::new("codex")) || executable.starts_with(workspace)
         {
             return None;
         }
+        let (id, no_daemon) = if bare_codex(&watch::process_argv(pid)?) {
+            (None, false)
+        } else {
+            let (id, no_daemon) = watch::codex_resume_args(pid)?;
+            if !session_id(&id) {
+                return None;
+            }
+            (Some(id), no_daemon)
+        };
         let cwd = project_path::project_directory(&watch::working_directory(pid)?).ok()?;
         let installation = Installation::read(&executable)?;
         if !cwd.starts_with(workspace) || Owner::foreground(pid, pty)? != owner {
             return None;
         }
         Some(Resume {
-            id: None,
+            id,
+            home: None,
             cwd,
             executable,
             installation,
             launcher: None,
-            no_daemon: false,
+            no_daemon,
         })
     }
 }
@@ -436,6 +744,8 @@ fn parse_resume(
     let installation = Installation::read(&executable)?;
     Some(Resume {
         id: Some(id),
+        // Reports::record attaches the foreground process profile.
+        home: None,
         cwd,
         executable,
         installation,
@@ -448,6 +758,95 @@ fn parse_resume(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn reports_are_ordered_across_all_read_boundaries() {
+        let bytes = b"ordinary\x1b]7577;clear=1\x07\x1b]7577;next\x1b\\\x1b]12;ignore\x07";
+        for split in 0..=bytes.len() {
+            let mut stream = ReportStream::default();
+            let mut seen = Vec::new();
+            for part in [&bytes[..split], &bytes[split..]] {
+                stream.feed(part, |packet| seen.push(packet.to_owned()));
+            }
+            assert_eq!(seen, ["clear=1", "next"]);
+        }
+        let mut stream = ReportStream::default();
+        stream.feed(
+            format!("\x1b]7577;{}\x07", "a".repeat(2049)).as_bytes(),
+            |_| panic!(),
+        );
+        assert!(stream.body.is_empty());
+    }
+
+    #[test]
+    fn late_results_cannot_cross_a_clear_switch_or_reused_pid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let make = |id: &str| {
+            Some(Resume {
+                id: Some(id.to_owned()),
+                cwd: tmp.path().to_owned(),
+                home: None,
+                executable: exe.clone(),
+                installation: Installation::read(&exe).unwrap(),
+                launcher: None,
+                no_daemon: false,
+            })
+        };
+        let mut reports = Reports::default();
+        let owner = Owner {
+            pid: 42,
+            started: (10, 0),
+        };
+        let mut assigned = Reports::default();
+        assert!(!assigned.assign(owner.clone(), make("x").unwrap(), 1, false));
+        assert!(assigned.assign(owner.clone(), make("x").unwrap(), 0, false));
+        assert!(assigned.manual());
+        assert!(!assigned.assign(owner.clone(), make("y").unwrap(), 1, false));
+        assert!(
+            assigned
+                .advance(owner.clone(), 11, make("x"), tmp.path())
+                .is_none()
+        );
+        assert!(!assigned.manual());
+        assert!(assigned.confirmed);
+        assigned.advance(owner.clone(), 12, None, tmp.path());
+        assert!(!assigned.confirmed);
+        assert!(!assigned.assign(
+            owner.clone(),
+            make("x").unwrap(),
+            assigned.generation(),
+            false
+        ));
+        let x = reports
+            .advance(owner.clone(), 11, make("x"), tmp.path())
+            .unwrap();
+        assert!(
+            reports
+                .advance(owner.clone(), 12, None, tmp.path())
+                .is_none()
+        );
+        assert!(!reports.confirm(x));
+        let y = reports
+            .advance(owner.clone(), 12, make("y"), tmp.path())
+            .unwrap();
+        assert!(
+            reports
+                .advance(owner.clone(), 11, make("x"), tmp.path())
+                .is_none()
+        );
+        assert!(!reports.confirm(x));
+        assert!(reports.confirm(y));
+        assert!(!reports.confirm(y));
+        assert!(reports.advance(owner, 13, make("y"), tmp.path()).is_none());
+        let reused = Owner {
+            pid: 42,
+            started: (14, 0),
+        };
+        let current = reports.advance(reused, 14, make("y"), tmp.path()).unwrap();
+        assert!(!reports.confirm(y));
+        assert!(reports.confirm(current));
+    }
 
     #[test]
     fn launcher_switch_requires_confirmation_even_if_the_old_binary_still_exists() {
@@ -472,6 +871,7 @@ mod tests {
         let launcher = bin.join("codex");
         std::os::unix::fs::symlink(&old, &launcher).unwrap();
         let resume = Resume {
+            home: None,
             id: Some("12d88171-5094-4f38-bf17-a20e1d5bf06f".into()),
             cwd: workspace.clone(),
             installation: Installation::read(&old).unwrap(),
@@ -519,6 +919,7 @@ mod tests {
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let fresh = Resume {
             id: None,
+            home: None,
             cwd: workspace.clone(),
             installation: Installation::read(&executable).unwrap(),
             executable: executable.clone(),
@@ -569,6 +970,9 @@ mod tests {
         let cwd = STANDARD.encode(nested.to_str().unwrap());
         let mut fields = BTreeMap::from([("argv", argv.as_str()), ("cwd", cwd.as_str())]);
         let resume = parse_resume(&fields, executable.clone(), &workspace, 42).unwrap();
+        let mut foreign = resume.clone();
+        foreign.home = Some(tmp.path().join("foreign"));
+        assert!(foreign.command(&workspace).is_err());
         let command = resume.command(&workspace).unwrap();
         assert_eq!(
             command.get_argv()[1..],

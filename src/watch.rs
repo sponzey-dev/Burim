@@ -209,7 +209,7 @@ fn versioned_claude_name(name: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-pub(crate) fn process_argv(pid: i32) -> Option<Vec<Vec<u8>>> {
+fn process_args(pid: i32) -> Option<(usize, Vec<u8>)> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut length = 0;
     // Ask the kernel for its buffer size before passing a writable allocation.
@@ -241,19 +241,66 @@ pub(crate) fn process_argv(pid: i32) -> Option<Vec<Vec<u8>>> {
     {
         return None;
     }
-    let buffer = buffer.get(..length)?;
+    buffer.truncate(length);
     let argc = i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?);
     if argc < 1 {
         return None;
     }
+    Some((argc as usize, buffer))
+}
+
+fn arg_bytes(buffer: &[u8]) -> Option<&[u8]> {
     let body = buffer.get(4..)?;
     let executable_end = body.iter().position(|&byte| byte == 0)?;
     let argv = body.get(executable_end + 1..)?;
     let argv = argv.get(argv.iter().position(|&byte| byte != 0)?..)?;
-    // The buffer also contains the environment. Only inspect argv[0] and argv[1].
+    Some(argv)
+}
+
+// Only the active Codex process needs a profile check. Never return or
+// retain any other environment variables.
+#[allow(dead_code)]
+pub(crate) fn codex_profile(pid: i32) -> Option<PathBuf> {
+    let (argc, buffer) = process_args(pid)?;
+    let mut home = None;
+    for field in arg_bytes(&buffer)?.split(|&b| b == 0).skip(argc) {
+        if let Some(value) = field.strip_prefix(b"CODEX_HOME=") {
+            return Path::new(std::ffi::OsStr::from_bytes(value))
+                .canonicalize()
+                .ok();
+        }
+        if let Some(value) = field.strip_prefix(b"HOME=") {
+            home = Some(Path::new(std::ffi::OsStr::from_bytes(value)));
+        }
+    }
+    home?.join(".codex").canonicalize().ok()
+}
+
+// Only return a positional resume ID for a plain Codex resume invocation.
+#[allow(dead_code)]
+pub(crate) fn codex_resume_args(pid: i32) -> Option<(String, bool)> {
+    let (argc, buffer) = process_args(pid)?;
+    if !matches!(argc, 3 | 4) {
+        return None;
+    }
+    let mut args = arg_bytes(&buffer)?.split(|&b| b == 0).skip(1);
+    if args.next()? != b"resume" {
+        return None;
+    }
+    let id = std::str::from_utf8(args.next()?).ok()?;
+    if id.len() != 36 || (argc == 4 && args.next()? != b"--no-daemon") {
+        return None;
+    }
+    Some((id.to_owned(), argc == 4))
+}
+
+pub(crate) fn process_argv(pid: i32) -> Option<Vec<Vec<u8>>> {
+    let (argc, buffer) = process_args(pid)?;
+    let argv = arg_bytes(&buffer)?;
+    // Only inspect argv[0] and argv[1].
     Some(
         argv.split(|&byte| byte == 0)
-            .take((argc as usize).min(2))
+            .take(argc.min(2))
             .map(<[u8]>::to_vec)
             .collect(),
     )

@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import { bindMessage, bindText, renderMessage } from "./i18n.js";
+import { bindMessage, bindText, renderMessage, t } from "./i18n.js";
+import { addActionGroup, createActionMenu } from "./controls.js";
 
 export function fileIcon(name) {
   const dot = name.lastIndexOf(".");
@@ -29,6 +30,14 @@ export function createDirectoryRequest(read, apply, fail) {
   return load;
 }
 
+export function fileRevealAction(id, button, rows, send = invoke) {
+  const { path } = button.dataset;
+  return async () => {
+    if (rows.get(path) !== button || !button.getClientRects().length) return;
+    await send("editor_reveal_file", { id, path });
+  };
+}
+
 export function createExplorer(root, id, open) {
   let selected;
   let refreshing;
@@ -36,6 +45,7 @@ export function createExplorer(root, id, open) {
   let rescan = false;
   const changedFolders = new Set();
   const rows = new Map();
+  let fileMenu;
   const status = document.createElement("p");
   status.setAttribute("role", "status");
   status.hidden = true;
@@ -110,6 +120,34 @@ export function createExplorer(root, id, open) {
     return current;
   }
 
+  function showFileMenu(button) {
+    const menu = createActionMenu(() => t("editor.reveal_file"), {
+      contextTarget: button, dismissOnOutsidePointerDown: true,
+    });
+    const action = document.createElement("button");
+    bindMessage(action, "editor.reveal_file");
+    const reveal = fileRevealAction(id, button, rows);
+    action.onclick = async () => {
+      status.hidden = true;
+      try {
+        await reveal();
+      } catch {
+        if (top.disposed) return;
+        bindText(status, () => button.dataset.path + " — " + t("editor.reveal_failed"));
+        status.hidden = false;
+      }
+    };
+    addActionGroup(menu.popover, null, action);
+    document.body.append(menu.container);
+    menu.popover.addEventListener("toggle", event => {
+      if (event.newState !== "closed") return;
+      menu.container.remove();
+      if (fileMenu === menu) fileMenu = undefined;
+    });
+    fileMenu = menu;
+    menu.open();
+  }
+
   function row(entry, depth) {
     const button = document.createElement("button");
     button.className = "tree-row";
@@ -126,6 +164,15 @@ export function createExplorer(root, id, open) {
     rows.set(entry.path, button);
     if (!entry.directory) {
       button.onclick = () => open(entry.path);
+      button.oncontextmenu = event => {
+        event.preventDefault();
+        showFileMenu(button);
+      };
+      button.onkeydown = event => {
+        if (event.isComposing || !(event.key === "ContextMenu" || (event.shiftKey && event.key === "F10"))) return;
+        event.preventDefault();
+        showFileMenu(button);
+      };
       if (selected === entry.path) mark(selected);
       return { button };
     }
@@ -144,6 +191,7 @@ export function createExplorer(root, id, open) {
   }
 
   function remove(node) {
+    if (fileMenu?.trigger === node.button) fileMenu.popover.hidePopover();
     rows.delete(node.button.dataset.path);
     node.button.remove();
     if (node.folder) {

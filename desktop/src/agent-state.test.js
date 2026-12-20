@@ -103,3 +103,96 @@ test("normal completion is only unread for the observed live turn", () => {
   assert.equal(aborted.state, "idle");
   assert.equal(advanceAgentState(aborted, codex, false).state, "idle");
 });
+
+test("Codex identifies questions and approvals, including consecutive requests in one render", () => {
+  const status = createCodexStatus();
+  const step = packet => {
+    status.update(packet + ":app=codex");
+    return status.current();
+  };
+  step("state=working");
+  const question = step("state=blocked:kind=question");
+  assert.equal(question.reason, "question");
+  assert.ok(question.request);
+  assert.equal(step("state=blocked:kind=question").request, question.request);
+  step("state=working");
+  assert.notEqual(step("state=blocked:kind=question").request, question.request);
+  const approval = step("state=blocked:kind=permission");
+  assert.equal(approval.reason, "approval");
+  const waiting = advanceAgentState(undefined, approval, false);
+  const repaint = advanceAgentState(waiting, {state:"unknown"}, false);
+  assert.equal(repaint.request, approval.request);
+  assert.equal(repaint.reason, "approval");
+  assert.equal(advanceAgentState(repaint, step("state=idle"), false).request, undefined);
+  const other = step("state=blocked:kind=other");
+  assert.equal(other.state, "blocked");
+  assert.equal(other.reason, undefined);
+});
+
+test("scoped Codex requests survive unrelated clears without accepting arbitrary activity", () => {
+  const status = createCodexStatus();
+  const step = packet => {
+    status.update(packet);
+    return status.current();
+  };
+  step("app=codex:state=working");
+  for (const suffix of ["id=sample", "id=bad id:kind=question", "id=sample:kind=unknown",
+    "id=sample:kind=question:id=other", "id=sample:kind=question:app=other"]) {
+    assert.equal(step("app=codex:state=blocked:" + suffix).state, "working");
+  }
+  const first = step("app=codex:state=blocked:kind=question:id=sample");
+  assert.equal(first.reason, "question");
+  step("app=codex:state=blocked:kind=permission:id=two");
+  step("app=other:state=clear:id=two");
+  assert.equal(step("state=clear:id=sample").reason, "approval");
+  assert.equal(step("state=clear:id=two").state, "working");
+  step("app=codex:state=blocked:kind=question:id=three");
+  assert.equal(step("app=codex:state=done").state, "idle");
+  status.reset();
+  assert.equal(status.current(), undefined);
+});
+
+test("a live Codex answer panel can supersede working, quoted questions and menus cannot", () => {
+  const codexStatus = createCodexStatus();
+  codexStatus.update("app=codex:state=working");
+  const inspect = lines => terminalState({
+    agent: { name: "Codex" }, running: () => true, codexStatus,
+    terminal: { rows: lines.length, buffer: { active: { baseY: 0, getLine: i => ({ translateToString: () => lines[i] }) } } },
+  });
+  const panel = ["Question 1/1 (1 unanswered)", "Which route?", "› 1. First", "2. Second",
+    "tab to add notes | enter to submit answer | esc to interrupt"];
+  assert.equal(inspect(panel).reason, "question");
+  assert.equal(inspect([...panel.slice(0,-1), "────", "› Add notes", "────", "esc to clear notes | enter to submit answer"]).reason, "question");
+  assert.equal(inspect(["Would you like to run the following command?", "› 1. Yes, proceed (y)", "Press enter to confirm or esc to cancel"]).reason, "approval");
+  assert.equal(inspect([...panel, "› Ask Codex", "? for shortcuts"]).state, "working");
+  assert.equal(inspect(["Which route?"]).state, "working");
+  assert.equal(inspect(["Select a model", "› 1. First", "Enter to select, Esc to cancel"]).state, "working");
+  assert.notEqual(inspectScreen("Codex", ["Select a model", "› 1. First", "Enter to select, Esc to cancel"]).state, "blocked");
+});
+
+test("a resolved request cannot be re-announced by the old panel before it repaints", () => {
+  const codexStatus = createCodexStatus();
+  let lines = ["Question 1/1 (1 unanswered)", "Which route?", "› 1. First",
+    "tab to add notes | enter to submit answer | esc to interrupt"];
+  const item = { agent: {name: "Codex"}, running: () => true, codexStatus,
+    terminal: { rows: 4, buffer: { active: { baseY: 0, getLine: i => ({translateToString: () => lines[i]}) } } } };
+  codexStatus.update("app=codex:state=blocked:kind=question");
+  assert.equal(terminalState(item).reason, "question");
+  codexStatus.update("app=codex:state=working");
+  assert.equal(terminalState(item).state, "working");
+  assert.equal(terminalState(item).state, "working");
+  const panel = lines;
+  lines = ["", "• Working", "› Ask Codex", "? for shortcuts"];
+  assert.equal(terminalState(item).state, "working");
+  lines = panel;
+  assert.equal(terminalState(item).reason, "question");
+});
+
+test("explicit clear expires the notification even when the screen has not repainted", () => {
+  const status = createCodexStatus();
+  status.update("app=codex:state=blocked:kind=question");
+  const pending = advanceAgentState(undefined, status.current(), false);
+  status.update("state=clear");
+  const observation = status.fromScreen({state:"unknown"}, status.current());
+  assert.deepEqual(agentEvents(advanceAgentState(pending, observation, false)), []);
+});

@@ -6,7 +6,7 @@ const agentName = agent => agent === "codex" ? "Codex" : "Claude Code";
 export function matchConversations(results, input) {
   const query = searchKey(input.trim());
   return results
-    .filter(({ workspace, entry }) => [entry.name ?? "", agentName(entry.agent), workspace.name, workspace.path]
+    .filter(({ workspace, entry }) => [entry.name ?? "", agentName(entry.agent), workspace.name, workspace.path, entry.cwd ?? ""]
       .some(value => searchKey(value).includes(query)))
     .sort((a, b) => Number(b.entry.pinned) - Number(a.entry.pinned) ||
       (b.entry.confirmedAt ?? Number.MIN_SAFE_INTEGER) - (a.entry.confirmedAt ?? Number.MIN_SAFE_INTEGER));
@@ -53,7 +53,7 @@ export function createConversationQuickOpen(dialog, { listConversations, isOpen,
     showError();
     try {
       await openConversation(result.workspace, result.entry.agent, true, {
-        id: result.entry.id,
+        id: result.entry.id, cwd: result.entry.cwd,
         active: () => active(current),
         close: () => dialog.close(),
         showError,
@@ -97,7 +97,7 @@ export function createConversationQuickOpen(dialog, { listConversations, isOpen,
         return fields.join(" · ");
       });
       const path = document.createElement("small");
-      path.textContent = workspace.path;
+      path.textContent = entry.cwd && entry.cwd !== workspace.path ? `${workspace.path} · ${entry.cwd.slice(workspace.path.length + 1)}` : workspace.path;
       row.append(name, detail, path);
       row.onclick = () => void choose(result, current);
       list.append(row);
@@ -161,7 +161,8 @@ export function createConversationQuickOpen(dialog, { listConversations, isOpen,
       const workspace = workspaces[index];
       if (!isOpen(workspace)) return;
       if (load.status === "fulfilled") {
-        for (const entry of load.value) current.results.push({ workspace, entry });
+        if (load.value.partial) current.failures.push(workspace.path);
+        for (const entry of load.value.entries) current.results.push({ workspace, entry });
       } else {
         current.failures.push(workspace.path);
       }

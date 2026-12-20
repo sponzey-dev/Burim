@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use tauri::{AppHandle, State, WebviewWindow};
 
 use super::{Desktop, Text, message};
@@ -7,13 +6,13 @@ use super::{Desktop, Text, message};
 pub(super) struct FileEvents {
     revision: u32,
     #[cfg(target_os = "macos")]
-    subscription: Option<macos::Subscription>,
+    subscriptions: Vec<macos::Subscription>,
 }
 
 impl FileEvents {
     pub(super) fn stop(&mut self) {
         #[cfg(target_os = "macos")]
-        self.subscription.take();
+        self.subscriptions.clear();
     }
 }
 
@@ -22,38 +21,48 @@ pub(super) fn watch_workspace_files(
     app: AppHandle,
     window: WebviewWindow,
     desktop: State<'_, Desktop>,
-    id: Option<u32>,
+    ids: Vec<u32>,
     revision: u32,
-) -> Result<bool, Text> {
+) -> Result<Vec<u32>, Text> {
     if window.label() != "main" {
-        return Ok(false);
+        return Ok(vec![]);
     }
     let mut watch = desktop.file_events.lock().map_err(message)?;
     if revision <= watch.revision {
-        return Ok(false);
+        return Ok(vec![]);
     }
     watch.revision = revision;
     watch.stop();
-    let Some(id) = id else { return Ok(false) };
     if cfg!(debug_assertions) && std::env::var("BURIM_FILE_WATCH_PROBE").as_deref() == Ok("off") {
-        return Ok(false);
+        return Ok(vec![]);
     }
-    let root: PathBuf = desktop
-        .workspaces
-        .lock()
-        .map_err(message)?
-        .folder_mut(id)?
-        .path
-        .clone();
     #[cfg(target_os = "macos")]
     {
-        watch.subscription = macos::Subscription::start(app, root, id, revision);
-        Ok(watch.subscription.is_some())
+        let mut started = Vec::new();
+        for id in ids {
+            if started.contains(&id) {
+                continue;
+            }
+            let Ok(root) = desktop
+                .workspaces
+                .lock()
+                .map_err(message)?
+                .folder_mut(id)
+                .map(|folder| folder.path.clone())
+            else {
+                continue;
+            };
+            if let Some(stream) = macos::Subscription::start(app.clone(), root, id, revision) {
+                watch.subscriptions.push(stream);
+                started.push(id);
+            }
+        }
+        Ok(started)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (app, root);
-        Ok(false)
+        let _ = (app, ids);
+        Ok(vec![])
     }
 }
 
@@ -77,6 +86,8 @@ mod macos {
     const SCAN_SUBDIRS: u32 = 0x1;
     const DROPPED_OR_WRAPPED: u32 = 0x2 | 0x4 | 0x8;
     const ROOT_CHANGED_OR_UNMOUNTED: u32 = 0x20 | 0x80;
+    // ItemInodeMetaMod, ItemModified, ItemChangeOwner, ItemXattrMod.
+    const CONTENT_OR_METADATA: u32 = 0x400 | 0x1000 | 0x2000 | 0x8000;
     const CREATED_REMOVED_OR_RENAMED: u32 = 0x100 | 0x200 | 0x800;
 
     unsafe extern "C" {
@@ -112,6 +123,7 @@ mod macos {
         id: u32,
         revision: u32,
         folders: BTreeSet<String>,
+        paths: BTreeSet<String>,
         rescan: bool,
         reset: bool,
     }
@@ -169,6 +181,7 @@ mod macos {
             id: context.id,
             revision: context.revision,
             folders: BTreeSet::new(),
+            paths: BTreeSet::new(),
             rescan: false,
             reset: false,
         };
@@ -182,21 +195,24 @@ mod macos {
                 batch.rescan = true;
                 continue;
             }
-            if flags & CREATED_REMOVED_OR_RENAMED == 0 {
+            if flags & (CREATED_REMOVED_OR_RENAMED | CONTENT_OR_METADATA) == 0 {
                 continue;
             }
             let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
             let path = Path::new(std::ffi::OsStr::from_bytes(bytes));
-            if let Some(parent) = path
-                .strip_prefix(&context.root)
-                .ok()
-                .and_then(Path::parent)
-                .and_then(Path::to_str)
+            let Ok(relative) = path.strip_prefix(&context.root) else {
+                continue;
+            };
+            if let Some(name) = relative.to_str() {
+                batch.paths.insert(name.to_owned());
+            }
+            if flags & CREATED_REMOVED_OR_RENAMED != 0
+                && let Some(parent) = relative.parent().and_then(Path::to_str)
             {
                 batch.folders.insert(parent.to_owned());
             }
         }
-        if batch.rescan || !batch.folders.is_empty() {
+        if batch.rescan || !batch.paths.is_empty() || !batch.folders.is_empty() {
             let _ = context
                 .app
                 .emit_to("main", "workspace-files-changed", batch);

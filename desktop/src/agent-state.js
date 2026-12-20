@@ -1,8 +1,15 @@
+const startupRequests = new Set(["startup/trust", "startup/hooks", "startup/update"]);
+
 export function createCodexStatus() {
   const records = new Map();
+  let sequence = 0;
+  let awaitingRepaint = false;
+  function endRequest(id) {
+    if (records.get(id)?.state === "blocked") awaitingRepaint = true;
+    records.delete(id);
+  }
   const states = {
     working: { state: "working" },
-    blocked: { state: "blocked" },
     done: { state: "idle", completed: true },
     idle: { state: "idle", interrupted: true },
     error: { state: "idle", interrupted: true },
@@ -20,9 +27,33 @@ export function createCodexStatus() {
       const id = fields.get("id") ?? "";
       const app = fields.get("app");
       const state = fields.get("state");
-      if (id && !["startup/trust", "startup/hooks", "startup/update"].includes(id)) return;
-      if (state === "clear" && (!app || app === "codex")) records.delete(id);
-      else if (app === "codex" && Object.hasOwn(states, state)) records.set(id, states[state]);
+      if (state === "clear" && (!app || app === "codex")) {
+        if (id) endRequest(id);
+        else for (const key of records.keys()) endRequest(key);
+        return;
+      }
+      if (app !== "codex") return;
+      if (state === "blocked") {
+        const kind = fields.get("kind");
+        const reason = kind === "question" ? "question"
+          : kind === "permission" || kind === "approval" ? "approval" : undefined;
+        // Only track named input requests, never unrelated progress records.
+        if (id && !startupRequests.has(id) &&
+            (!reason || !/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$/.test(id))) return;
+        const old = records.get(id);
+        if (old?.state === "blocked" && old.reason === reason) return;
+        if (id && !old && records.size >= 32) return;
+        records.set(id, { state, reason, request: ++sequence });
+      } else if (Object.hasOwn(states, state)) {
+        if (id) {
+          endRequest(id);
+          return;
+        }
+        if (state !== "working") {
+          for (const key of records.keys()) endRequest(key);
+        } else endRequest("");
+        records.set("", states[state]);
+      }
     },
     current() {
       for (const [id, observation] of records) {
@@ -30,8 +61,34 @@ export function createCodexStatus() {
       }
       return records.get("");
     },
-    reset() { records.clear(); },
+    // A resolution packet can precede the redraw that removes the old
+    // question. A new explicit blocked packet always takes precedence.
+    fromScreen(screen, status) {
+      if (awaitingRepaint) {
+        if (screen.state !== "blocked") awaitingRepaint = false;
+        if (screen.state === "blocked" || screen.state === "unknown") {
+          return status || { state: "unknown", resolved: true };
+        }
+      }
+      return status && screen.state !== "blocked" ? status : screen;
+    },
+    reset() { records.clear(); awaitingRepaint = false; },
   };
+}
+
+function codexRequest(screen, index, footer) {
+  const before = screen.slice(0, index);
+  const options = /^›\s*\d+[.)]/.test(screen[index]);
+  if (/enter to submit answer/i.test(footer) &&
+      /(?:esc to (?:interrupt|clear notes)|tab to add notes)/i.test(footer) &&
+      before.some(line => /^Question \d+\/\d+\b/i.test(line))) {
+    return { state: "blocked", reason: "question" };
+  }
+  if (options && /enter to confirm or esc to cancel/i.test(footer) &&
+      (/^›\s*1[.)]\s*Yes, proceed\b/i.test(screen[index]) ||
+       before.some(line => /^Would you like to run the following command\?/i.test(line)))) {
+    return { state: "blocked", reason: "approval" };
+  }
 }
 
 // Inspect the live screen, never the user's scrollback or stored conversation.
@@ -44,7 +101,10 @@ export function inspectScreen(agent, lines) {
   const index = screen.findLastIndex(line => cursor.test(line));
   if (index === -1) return unknown;
   const footer = screen.slice(index + 1).join(" ");
-  if (/^[›❯]\s*\d+[.)]/.test(screen[index]) &&
+  if (codex) {
+    const request = codexRequest(screen, index, footer);
+    if (request) return request;
+  } else if (/^[›❯]\s*\d+[.)]/.test(screen[index]) &&
       /(?:esc to cancel|enter to confirm|enter to select)/i.test(footer)) return { state: "blocked" };
   if (index < screen.length - 5) return unknown;
   const preceding = screen.slice(Math.max(0, index - 6), index);
@@ -68,15 +128,20 @@ export function inspectScreen(agent, lines) {
   return { state: "idle", completed: ended !== -1 && !interrupted, interrupted };
 }
 
-export function advanceAgentState(previous, { state, completed, interrupted }, seen) {
+export function advanceAgentState(previous, { state, completed, interrupted, reason, request, resolved }, seen) {
   const finished = state === "idle" && completed && previous?.working;
   const stillUnread = (state === "idle" || state === "unknown") && previous?.unread;
   const unread = !seen && Boolean(finished || stillUnread);
   // A CLI can repaint its ready prompt in a different PTY write from the completion marker.
   const working = state === "working" || ((state === "idle" || state === "unknown") &&
     !finished && !interrupted && Boolean(previous?.working));
-  const blocked = state === "blocked" || (state === "unknown" && Boolean(previous?.blocked));
-  return { state: state === "idle" && unread ? "done" : state, working, unread, blocked };
+  const blocked = state === "blocked" || (state === "unknown" && !resolved && Boolean(previous?.blocked));
+  const next = { state: state === "idle" && unread ? "done" : state, working, unread, blocked };
+  if (blocked) {
+    next.reason = state === "unknown" ? previous.reason : reason;
+    next.request = state === "unknown" ? previous.request : request;
+  }
+  return next;
 }
 
 export function agentEvents(status) {
@@ -92,14 +157,20 @@ export function nextWaitingAgent(items, current) {
 
 export function terminalState(item) {
   if (!item.agent || !item.running()) return { state: "unknown" };
-  if (item.agent.name === "Codex") {
-    const status = item.codexStatus?.current();
-    if (status) return status;
-  }
+  const codex = item.agent.name === "Codex" ? item.codexStatus : null;
+  const status = codex?.current();
+  if (status && (status.state !== "working" || !item.terminal)) return status;
   const { buffer, rows } = item.terminal;
   const lines = [];
-  for (let i = 0; i < rows; i++) {
-    lines.push(buffer.active.getLine(buffer.active.baseY + i)?.translateToString(true) ?? "");
+  // In the ordinary working state only inspect the footer. A live input
+  // panel must have a submit or confirm hint before scanning the rest.
+  for (let i = rows - 1; i >= 0; i--) {
+    const line = buffer.active.getLine(buffer.active.baseY + i)?.translateToString(true) ?? "";
+    if (line.trim()) lines.push(line);
+    if (status && lines.length === 3 && !/submit answer|esc to cancel/i.test(lines.join(" "))) {
+      return codex.fromScreen(status, status);
+    }
   }
-  return inspectScreen(item.agent.name, lines);
+  const screen = inspectScreen(item.agent.name, lines.reverse());
+  return codex ? codex.fromScreen(screen, status) : screen;
 }

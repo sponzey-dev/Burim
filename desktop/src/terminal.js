@@ -4,11 +4,11 @@ import { FitAddon } from "@xterm/addon-fit";
 import { attachTerminalIme } from "./terminal-ime.js";
 import { bindTerminalFind } from "./terminal-find.js";
 import { bindCodexPromptSelection } from "./terminal-prompt.js";
-import { bindMessage, t } from "./i18n.js";
+import { bindMessage, bindText, renderMessage, t } from "./i18n.js";
 import { createCodexStatus } from "./agent-state.js";
 import { confirmCodexRetry } from "./file-dialogs.js";
 
-export function createTerminal(workspace, number, canInput, report, changed, shellExited) {
+export function createTerminal(workspace, number, canInput, changed, shellExited) {
   const id = workspace.id;
   const panel = document.createElement("section");
   panel.className = "terminal-panel";
@@ -37,6 +37,11 @@ export function createTerminal(workspace, number, canInput, report, changed, she
     find.refresh();
   }
   const focus = find.focus;
+  function report(error) {
+    if (disposed) return;
+    bindText(launchError, () => renderMessage(error));
+    launchError.hidden = false;
+  }
   function notice(key, values) {
     const canRetry = run.retry && !run.codex && !run.starting;
     if (!key && canRetry && run.retryFailed) key = "workspace_restore.codex_retry_exited";
@@ -46,33 +51,15 @@ export function createTerminal(workspace, number, canInput, report, changed, she
     retry.hidden = !canRetry;
     retry.disabled = choosingRetry;
   }
-  let resumeReports = Promise.resolve();
   const codexStatus = createCodexStatus();
   terminal.parser.registerOscHandler(7501, payload => {
     codexStatus.update(payload);
     return true;
   });
-  terminal.parser.registerOscHandler(7577, report => {
-    const current = run;
-    if (!disposed && current?.ready && !current.ended && report.length <= 2048) {
-      resumeReports = resumeReports.then(async () => {
-        const { terminal } = await current.ready;
-        if (!disposed && current === run) {
-          const pendingRetry = await invoke("record_codex_resume", { id, terminal, report });
-          if (current === run && !pendingRetry && current.retry) {
-            current.retry = false;
-            if (current.live) notice(null);
-          }
-        }
-      }).catch(() => {});
-    }
-    return true;
-  });
+  // The PTY reader validates resume reports before sending output to xterm.
+  terminal.parser.registerOscHandler(7577, () => true);
   function finishShell(current) {
-    if (current.starting) return;
-    void resumeReports.then(() => {
-      if (!disposed && current === run) shellExited();
-    });
+    if (!current.starting && !disposed && current === run) shellExited();
   }
   async function start(codex = null, preserveOutput = false, candidate = null, projectAgent = null) {
     if (disposed || run?.starting || (run?.live && !candidate)) return;
@@ -98,6 +85,12 @@ export function createTerminal(workspace, number, canInput, report, changed, she
         return;
       }
       if (current.ended) return;
+      if (event === "codexLinked") {
+        current.retry = false;
+        if (current.live) notice(null);
+        changed();
+        return;
+      }
       if (event === "output") terminal.write(new Uint8Array(data));
       else if (event === "ended") {
         current.ended = true;
@@ -116,13 +109,13 @@ export function createTerminal(workspace, number, canInput, report, changed, she
       current.id = result.terminal;
       current.codex = result.codex;
       current.agent = result.agent;
-      current.retry = result.retry;
+      current.retry ??= result.retry;
       if (disposed || current !== run || current.ended || current.shellExited) return;
       current.live = true;
       notice(null);
       resize();
       if (cols !== terminal.cols || rows !== terminal.rows) syncSize(terminal);
-      focus();
+      if (canInput()) focus();
     } catch (detail) {
       current.ended = true;
       if (projectAgent) {
@@ -161,7 +154,7 @@ export function createTerminal(workspace, number, canInput, report, changed, she
     } finally {
       choosingRetry = false;
       retry.disabled = false;
-      focus();
+      if (canInput()) focus();
     }
   });
   let pending = Promise.resolve();
@@ -185,11 +178,10 @@ export function createTerminal(workspace, number, canInput, report, changed, she
     openFind: find.open,
     name: () => {
       const agent = item.agent;
-      const conversationName = run?.live && agent?.terminalId === run.id ? agent?.conversation?.name : null;
+      const conversationName = run?.live && agent?.terminalId === run.id ? agent?.pendingName ?? agent?.conversation?.name : null;
       return conversationName ?? item.customName ?? defaultName();
     },
     terminalId: () => run?.id, running: () => run?.live, busy: () => run?.starting || choosingRetry,
-    flushResumeReports: () => resumeReports,
     mount(codex, isCodexPrompt, projectAgent) {
       terminal.open(host);
       bindMessage(terminal.textarea, "terminal.input", undefined, "aria-label");

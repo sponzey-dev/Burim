@@ -4,6 +4,16 @@ import { t } from "./i18n.js";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
+for (const command of ["undo", "redo"]) {
+  void listen(command + "-input", () => {
+    const input = document.activeElement;
+    if (!input || !input.dispatchEvent(new Event("burim-" + command, { cancelable: true }))) return;
+    if (input instanceof HTMLInputElement || input instanceof HTMLTextAreaElement || input.isContentEditable) {
+      document.execCommand(command);
+    }
+  }).catch(console.error);
+}
+
 void listen("select-all-input", () => {
   const input = document.activeElement;
   if (!input || !input.dispatchEvent(new Event("burim-select-all", { bubbles: true, cancelable: true }))) return;

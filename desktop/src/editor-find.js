@@ -1,5 +1,6 @@
 import { bindMessage } from "./i18n.js";
-import { bindEditorReplacement, replacementEdit } from "./editor-replace.js";
+import { replaceEdit } from "./editor-code.js";
+import { replacementEdit } from "./editor-replace.js";
 
 export const foldAscii = value => value.replace(/[A-Z]/g, letter => letter.toLowerCase());
 
@@ -18,8 +19,7 @@ export function nextMatchIndex(index, count, direction) {
   return count ? (index + direction + count) % count : -1;
 }
 
-export function bindEditorFind(source, separateUndo) {
-  const input = source.querySelector("textarea");
+export function bindEditorFind(source, input) {
   const bar = source.querySelector(".editor-find");
   const query = bar.querySelector("input[type=search]");
   const result = bar.querySelector("[role=status]");
@@ -31,10 +31,6 @@ export function bindEditorFind(source, separateUndo) {
   const replaceOne = replaceRow.querySelector(".editor-replace-one");
   const replaceAll = replaceRow.querySelector(".editor-replace-all");
   const activity = replaceRow.querySelector("[role=status]");
-  const applyReplacement = bindEditorReplacement(input, separateUndo);
-  const overlay = source.querySelector(".editor-find-overlay");
-  const mirror = overlay.firstElementChild;
-  const mark = document.createElement("mark");
   let matches = [];
   let index = -1;
   let composing = false;
@@ -49,45 +45,16 @@ export function bindEditorFind(source, separateUndo) {
     bindMessage(activity, key, values);
   }
 
-  function alignOverlay() {
-    if (overlay.hidden) return;
-    overlay.style.width = `${input.clientWidth}px`;
-    overlay.style.height = `${input.clientHeight}px`;
-    mirror.style.transform = `translate(${-input.scrollLeft}px, ${-input.scrollTop}px)`;
-  }
-
-  function revealMatch() {
-    alignOverlay();
-    const viewport = overlay.getBoundingClientRect();
-    const first = mark.getClientRects()[0];
-    if (!first || !viewport.height) return;
-    if (first.top < viewport.top) input.scrollTop -= viewport.top - first.top;
-    else if (first.bottom > viewport.bottom) input.scrollTop += first.bottom - viewport.bottom;
-    if (first.left < viewport.left) input.scrollLeft -= viewport.left - first.left;
-    else if (first.right > viewport.right) input.scrollLeft += first.right - viewport.right;
-    alignOverlay();
-  }
-
-  function paintMatch(match) {
-    const text = input.value;
-    mark.textContent = text.slice(match.start, match.end);
-    mirror.replaceChildren(text.slice(0, match.start), mark, text.slice(match.end));
-  }
-
   function display(reveal) {
     const match = matches[index];
     previous.disabled = next.disabled = !match;
     updateReplaceActions();
     if (match) {
       bindMessage(result, "editor.find_position", { current: index + 1, count: matches.length });
-      paintMatch(match);
     } else {
       bindMessage(result, query.value ? "editor.find_empty" : null);
-      mirror.replaceChildren();
     }
-    overlay.hidden = !match;
-    if (match && reveal) revealMatch();
-    else alignOverlay();
+    input.mark(match, reveal);
   }
 
   function sync(anchor = input.selectionStart, reveal = false) {
@@ -122,10 +89,7 @@ export function bindEditorFind(source, separateUndo) {
     replacing = true;
     updateReplaceActions();
     try {
-      const changed = await applyReplacement(edit, () => !bar.hidden && source.getClientRects().length &&
-        !input.readOnly && term === query.value && value === replacement.value);
-      if (changed === null) return;
-      if (!changed) {
+      if (!replaceEdit(input.view, edit)) {
         say("editor.replace_failed");
         return;
       }
@@ -138,13 +102,10 @@ export function bindEditorFind(source, separateUndo) {
   }
 
   function close(selectMatch) {
-    if (selectMatch && matches[index]) {
-      const { start, end } = matches[index];
-      input.setSelectionRange(start, end);
-    }
-    bar.hidden = overlay.hidden = true;
-    mirror.replaceChildren();
-    input.focus({ preventScroll: true });
+    if (selectMatch && matches[index]) input.reveal(matches[index]);
+    bar.hidden = true;
+    input.mark(null);
+    input.focus();
   }
 
   for (const field of [query, replacement]) {
@@ -166,7 +127,7 @@ export function bindEditorFind(source, separateUndo) {
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
-      close(event.target !== input);
+      close(!input.view.contentDOM.contains(event.target));
     } else if (event.target === query && event.key === "Enter") {
       event.preventDefault();
       move(event.shiftKey ? -1 : 1);
@@ -183,36 +144,20 @@ export function bindEditorFind(source, separateUndo) {
   replaceOne.onclick = () => void replace(false);
   replaceAll.onclick = () => void replace(true);
   bar.querySelector(".editor-find-close").onclick = () => close(true);
-  input.addEventListener("scroll", alignOverlay);
-  const resize = new ResizeObserver(() => {
-    if (!overlay.hidden) revealMatch();
-  });
-  resize.observe(input);
 
   return {
-    revealRange(range) {
-      paintMatch(range);
-      overlay.hidden = false;
-      revealMatch();
-      if (bar.hidden) {
-        overlay.hidden = true;
-        mirror.replaceChildren();
-      } else {
-        sync(range.start);
-      }
-    },
     open() {
       if (source.hidden) return false;
       if (bar.hidden) {
         bar.hidden = false;
         sync(input.selectionStart, true);
-      } else if (matches[index]) revealMatch();
+      } else if (matches[index]) display(true);
       query.focus({ preventScroll: true });
       query.select();
       return true;
     },
+    close() { if (!bar.hidden) close(false); },
     sync,
     updateReplaceActions,
-    dispose: () => resize.disconnect(),
   };
 }

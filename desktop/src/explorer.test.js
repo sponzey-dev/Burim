@@ -1,6 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createDirectoryRequest, fileIcon } from "./explorer.js";
+import { createDirectoryRequest, fileIcon, fileRevealAction } from "./explorer.js";
+
+test("Finder uses the context row and ignores a hidden or replaced row", async () => {
+  const path = "자료/한글 샘플 #1.py";
+  const row = { dataset: { path }, getClientRects: () => [1] };
+  const rows = new Map([[path, row], ["draft.py", { selected: true }]]);
+  const calls = [];
+  const show = fileRevealAction(7, row, rows, (...args) => calls.push(args));
+  await show();
+  row.getClientRects = () => [];
+  await show();
+  row.getClientRects = () => [1];
+  rows.set(path, { ...row });
+  await show();
+  assert.deepEqual(calls, [["editor_reveal_file", { id: 7, path }]]);
+});
 
 test("the file explorer can distinguish familiar types and fall back to a generic icon", () => {
   assert.equal(fileIcon("UI.TSX"), "file-code");

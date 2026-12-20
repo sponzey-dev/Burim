@@ -20,6 +20,7 @@
         <section id="explorer" class="side-section" data-sidebar-pane="2" data-resize-label="sidebar.resize_files" hidden>
           <div class="side-section-header">
             <button aria-expanded="true" aria-controls="trees" data-i18n="editor.workspace_files">Workspace files</button>
+            <button id="git-toggle" type="button" aria-pressed="false" hidden>Git</button>
             <button id="refresh-workspace-files" type="button" aria-label="Refresh workspace files"></button>
             <button id="search-workspace-files" type="button" aria-pressed="false" aria-label="Search workspace files"></button>
           </div>
@@ -33,6 +34,7 @@
             <p role="alert"></p>
             <ul></ul>
           </section>
+          <section id="git-changes" data-i18n-aria="git.open" hidden></section>
           <div id="trees"></div>
         </section>
         <div class="sidebar-divider" role="separator" aria-orientation="horizontal" tabindex="0" hidden></div>
@@ -194,6 +196,7 @@
           <ul id="recent-conversations-list"></ul>
         </fieldset>
         <div class="dialog-buttons">
+          <button id="recent-conversations-find" type="button" data-i18n="agent_menu.history_find">Find missing conversations</button>
           <button id="recent-conversations-save" type="submit" data-i18n="ui.save" disabled>Save</button>
           <button id="recent-conversations-close" type="button" autofocus data-i18n="notifications.close">Close</button>
         </div>

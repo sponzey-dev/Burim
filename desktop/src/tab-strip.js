@@ -5,3 +5,12 @@ export function bindNewTerminalGesture(bar, tabs, gap, getWorkspace, newTerminal
     if (workspace) void newTerminal(workspace);
   });
 }
+
+export function bindPaneZoom(tab, toggle) {
+  tab.addEventListener("dblclick", event => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    toggle();
+  });
+}
