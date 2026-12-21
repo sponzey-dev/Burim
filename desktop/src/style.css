@@ -696,3 +696,10 @@ body.skill-window { grid-template-columns: minmax(0, 1fr); }
 .workspace-frame[data-current] .workspace-heading { background: #2d474b; }
 .workspace-frame[data-current] .workspace-heading button { color: #adf4e1; }
 .workspace[data-visible][aria-current=false] { box-shadow: inset 3px 0 #46716e; }
+
+#trees .tree-name {
+  display: block; width: 100%; min-width: 0; padding: 4px 6px;
+  font: inherit; color: inherit; background: #121e25;
+  border: 1px solid #85e2ca; border-radius: 3px;
+}
+#trees .tree-name-error { color: #ffcb9d; overflow-wrap: anywhere; margin: 4px; }

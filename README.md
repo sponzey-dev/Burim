@@ -6,7 +6,7 @@ Sponzey Burim is a macOS workspace for developers who use AI coding agents acros
 
 ## Install on macOS
 
-**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.1.4_macos_arm64.dmg` and `SHA256SUMS` from the [v0.1.4 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.4).
+**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.1.5_macos_arm64.dmg` and `SHA256SUMS` from the [v0.1.5 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.5).
 
 This release uses an ad hoc signature and has no Apple notarization or verified Developer ID. macOS may block the first launch. Managed Macs can prohibit an exception.
 
@@ -37,7 +37,12 @@ Press **⌘P** to open a file in the selected project by its name or relative pa
 
 In the source editor, press **⌃G** or choose **Go to Line** and enter a line number. Press Enter to jump or Esc to cancel. Use the arrows beside line numbers to fold code. Searching or jumping to a hidden line reveals it. Tab and Shift+Tab change the indentation of the current or selected lines. Enter indents the new line. Press Esc in the editor to focus the toolbar and Esc again to return.
 
-Right-click or Control-click a file in **Workspace files** and choose **Show in Finder** to select it in its folder. With the keyboard, focus the file and press Shift+F10. Your current tab and unsaved edits stay in place.
+Right-click or Control-click an item under **Workspace files**, or focus it and press Shift+F10.
+
+- Choose **New File** or **New Folder** to create an item inside a folder, beside a file, or at the project root from the heading or blank space. Enter confirms the name and Esc cancels.
+- **Rename** and **Cut → Paste** carry open drafts and their save paths along with the item. **Copy → Paste** copies the saved contents on disk. Work with one item at a time within the same workspace. Existing items are never overwritten. For a copy in the same folder, enter another name.
+- **Move to Trash** applies to the file or the entire folder. Save or close modified tabs first. The operation stops if the Trash is unavailable.
+- Use **Show in Finder**, **Copy Path** or **Copy Relative Path** to locate an item. **Open in New Terminal** starts a shell in the folder and keeps existing terminals running.
 
 The source editor highlights these formats without a language server or extra setup.
 
@@ -80,6 +85,12 @@ Run `codex` or `claude` without arguments in Burim’s built-in zsh to continue 
 **Profiles and plugins.** Personal and Work keep separate repositories, recent folders, and plugin settings. Use **Plugins** to register a trusted local package such as the [project tags example](plugins/project-tags/README.md).
 
 ## Release history
+
+### [v0.1.5](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.5)
+
+- Right-click a file, folder, or blank space in **Workspace files** to create files and folders. Rename items or use **Cut**, **Copy**, and **Paste** within the same project. Copies use the saved version on disk.
+- Renaming or moving a folder keeps open drafts attached to their new paths. **Move to Trash** asks for confirmation and stops if the item or a file inside it has unsaved edits.
+- Copy absolute or project-relative paths, reveal folders in Finder, or open a new terminal in the selected directory without interrupting a running shell.
 
 ### [v0.1.4](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.4)
 

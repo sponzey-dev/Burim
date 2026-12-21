@@ -10,6 +10,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let mut spaces = crate::Workspaces::default();
+        fn reveal_target(
+            spaces: &mut crate::Workspaces,
+            id: u32,
+            path: &Path,
+        ) -> Result<PathBuf, Text> {
+            let root = &spaces.folder_mut(id)?.path;
+            crate::tree::Target::read(root, id, path.into(), false)?.check(root, id)
+        }
         let relative = Path::new("자료/한글 샘플 #1.py");
         let mut ids = Vec::new();
         for dir in ["a/api", "b/api"] {
@@ -371,53 +379,6 @@ impl Editor {
     }
 }
 
-fn reveal_target(spaces: &mut super::Workspaces, id: u32, path: &Path) -> Result<PathBuf, Text> {
-    let root = &spaces.folder_mut(id)?.path;
-    if path.as_os_str().is_empty()
-        || !path
-            .components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)))
-    {
-        return Err(Message::new("editor.reveal_failed").into());
-    }
-    // The tree never lists links. Reject a file or parent replaced with one since listing.
-    let target = document::resolve(root, path).map_err(message)?;
-    if target != root.join(path) || !target.symlink_metadata().map_err(message)?.is_file() {
-        return Err(Message::new("editor.reveal_failed").into());
-    }
-    Ok(target)
-}
-
-#[tauri::command]
-pub(super) async fn editor_reveal_file(
-    window: tauri::Window,
-    desktop: State<'_, Desktop>,
-    id: u32,
-    path: PathBuf,
-) -> Result<(), Text> {
-    let failed = || Message::new("editor.reveal_failed");
-    if window.label() != "main" {
-        return Err(failed().into());
-    }
-    let target = {
-        let mut spaces = desktop.workspaces.lock().map_err(message)?;
-        reveal_target(&mut spaces, id, &path)?
-    };
-    let status = tauri::async_runtime::spawn_blocking(move || {
-        std::process::Command::new("/usr/bin/open")
-            .arg("-R")
-            .arg(target)
-            .status()
-    })
-    .await
-    .map_err(|_| failed())?
-    .map_err(|_| failed())?;
-    if !status.success() {
-        return Err(failed().into());
-    }
-    Ok(())
-}
-
 #[tauri::command]
 pub(super) fn editor_list(
     desktop: State<'_, Desktop>,
@@ -666,4 +627,27 @@ pub(super) fn editor_close(
         .remove(&document_id)
         .ok_or(Message::new("error.file_closed"))?;
     Ok(())
+}
+
+impl Editor {
+    pub(super) fn paths(&self) -> Option<(&Path, &Path)> {
+        self.current
+            .as_ref()
+            .map(|doc| (doc.relative.as_path(), doc.path.as_path()))
+    }
+
+    pub(super) fn moved(&mut self, from: &Path, to: &Path) {
+        let Some(doc) = self.current.as_mut() else {
+            return;
+        };
+        let Ok(tail) = doc.relative.strip_prefix(from) else {
+            return;
+        };
+        let mut next = to.to_path_buf();
+        if !tail.as_os_str().is_empty() {
+            next.push(tail);
+        }
+        doc.path = doc.folder.join(&next);
+        doc.relative = next;
+    }
 }

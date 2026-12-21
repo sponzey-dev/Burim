@@ -12,6 +12,13 @@ export async function confirmCodexRetry(executable) {
   return await choose(dialog) === "confirm";
 }
 
+export async function confirmTrash(path, title) {
+  const dialog = document.getElementById("tree-trash");
+  dialog.querySelector("h2").textContent = title;
+  dialog.querySelector("p").textContent = path;
+  return await choose(dialog) === "confirm";
+}
+
 export function confirmDocument(path, { keep = false, save = true } = {}) {
   const dialog = document.getElementById("unsaved");
   dialog.querySelector("p").textContent = path;

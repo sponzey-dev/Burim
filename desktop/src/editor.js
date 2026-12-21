@@ -55,9 +55,9 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
   const findButton = panel.querySelector(".editor-find-open");
   const source = panel.querySelector(".editor-source");
   const preview = panel.querySelector(".markdown-preview");
-  const { path } = opened;
+  let { path } = opened;
   const ref = { id: workspace.id, documentId: opened.id };
-  const base = path.split("/").at(-1);
+  let base = path.split("/").at(-1);
   panel.querySelector(".editor-path").textContent = path;
   const lineButton = panel.querySelector(".editor-line-open");
   const jump = source.querySelector(".editor-jump");
@@ -166,12 +166,12 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
       else report({ key: "editor.preview_heading_missing", args: { heading: fragment } });
     }
   }
-  function showSource() {
+  function showSource(restoreFocus = true) {
     preview.hidden = true;
     source.hidden = lineButton.hidden = findButton.hidden = false;
     bindMessage(modeButton, "editor.preview");
     find.sync();
-    focus();
+    if (restoreFocus) focus();
   }
   modeButton.onclick = () => preview.hidden ? showPreview() : showSource();
   function revealSearchResult(hit, query) {
@@ -297,7 +297,25 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
   render();
   if (!modeButton.hidden) showPreview();
   return {
-    kind: "editor", panel, path, fullPath, dirty, focus, save, showPreview, busy: () => busy,
+    kind: "editor", panel, get path() { return path; }, fullPath, dirty, focus, save, showPreview,
+    busy: () => busy || composing,
+    lockPath(value) {
+      busy = value;
+      if (busy) disk.invalidate();
+      render();
+      if (!busy) disk.check();
+    },
+    moved(next) {
+      path = opened.path = next;
+      base = path.split("/").at(-1);
+      opened.target = fullPath();
+      watchedPaths.splice(0, watchedPaths.length, path);
+      panel.querySelector(".editor-path").textContent = path;
+      renderedText = undefined;
+      code.setPath(path);
+      modeButton.hidden = !isMarkdown(path);
+      if (!preview.hidden && modeButton.hidden) showSource(false);
+    },
     openFind, revealSearchResult, revealGitLine,
     refreshDisk(paths) {
       if (!paths || affectsDocument(watchedPaths, paths)) return disk.check();

@@ -11,7 +11,7 @@ import "@xterm/xterm/css/xterm.css";
 import { setupGitReview } from "./git-review.js";
 import { createEditor } from "./editor.js";
 import { createEditorFontSettings } from "./editor-font.js";
-import { confirmDocument } from "./file-dialogs.js";
+import { confirmDocument, confirmTrash } from "./file-dialogs.js";
 import { renderExternalActivity } from "./external.js";
 import { createRecentFolders } from "./recent.js";
 import { findGithubSkill } from "./github-skill.js";
@@ -131,6 +131,16 @@ element("refresh-workspace-files").onclick = () => {
     if (ok && selected === workspace && watched.size < fileWatchTargets.length) updateFileWatch(true);
   });
 };
+function workspaceRootMenu(event) {
+  if (event.type === "keydown" && event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+  if (!selected || event.isComposing || !canOpenFolder()) return;
+  workspaceFilesToggle.setAttribute("aria-expanded", "true");
+  gitReview.close();
+  closeWorkspaceSearch();
+  selected.explorer.rootMenu(event);
+}
+workspaceFilesToggle.addEventListener("contextmenu", workspaceRootMenu);
+workspaceFilesToggle.addEventListener("keydown", workspaceRootMenu);
 setupSidebar(document.querySelector(".sidebar-panes"), document.body, element("sidebar-resizer"));
 const list = element("workspaces");
 const tabs = element("work-tabs");
@@ -353,6 +363,7 @@ function paintBoard() {
 
 function select(workspace, target = workspace?.active, focus = true) {
   closeActionMenu();
+  if (workspace !== selected) selected?.explorer.cancelEdit();
   if (workspace !== selected) quickOpen.close();
   if (workspace !== selected && !element("file-search").hidden) closeWorkspaceSearch();
   if (!globalSkillsView.hidden) {
@@ -733,7 +744,7 @@ function addItem(workspace, item, show = true, destination = workspace.layout.fo
   return item;
 }
 
-function newTerminal(workspace, savedTab, projectAgent) {
+function newTerminal(workspace, savedTab, projectAgent, location) {
   if (!workspace || closing) return;
   const { number: savedNumber, codex, name } = savedTab ?? {};
   const number = savedNumber ?? workspace.sequence + 1;
@@ -758,9 +769,9 @@ function newTerminal(workspace, savedTab, projectAgent) {
   });
   addItem(workspace, item, savedNumber == null && !projectAgent?.fromRecent);
   return item.mount(codex, () => isCurrentAgent(item) && item.agentObserved &&
-    item.agent.name === "Codex" && !item.agentStatus?.blocked, projectAgent)
+    item.agent.name === "Codex" && !item.agentStatus?.blocked, projectAgent, location)
     .then(() => workspace.items.includes(item) ? item : undefined, error => {
-      if (projectAgent) removeItem(workspace, item, true);
+      if (projectAgent || location) removeItem(workspace, item, true);
       throw error;
     });
 }
@@ -1122,8 +1133,48 @@ async function openQuickOpenPath(workspace, path, current) {
   return true;
 }
 
+async function changeTreePath(workspace, target, destination, name) {
+  const files = workspace.items.filter(item => item.kind === "editor" &&
+    (item.path === target.path || item.path.startsWith(target.path + "/")));
+  if (workspace.mutating || workspace.opening.size || files.some(item => item.busy())) {
+    throw { key: "tree.in_use" };
+  }
+  const locked = [];
+  const trash = name === undefined;
+  if (trash) {
+    const dirty = files.find(item => item.dirty());
+    if (dirty) throw { key: "tree.unsaved", args: { path: dirty.path } };
+  }
+  workspace.mutating = true;
+  try {
+    if (trash) {
+      const title = t(target.directory ? "tree.trash_folder" : "tree.trash_file");
+      if (!await confirmTrash(workspace.path + "/" + target.path, title)) return false;
+      if (selected !== workspace || files.some(item => item.busy() || item.dirty())) {
+        throw { key: "tree.in_use" };
+      }
+    }
+    for (const item of files) {
+      item.lockPath(true);
+      locked.push(item);
+    }
+    if (trash) {
+      await invoke("tree_trash", { target });
+      for (const item of files) removeItem(workspace, item, false);
+      return true;
+    }
+    const result = await invoke("tree_move", { target, destination, name });
+    for (const item of files) item.moved(result + item.path.slice(target.path.length));
+    for (const item of workspace.items) updateTab(item);
+    return result;
+  } finally {
+    workspace.mutating = false;
+    for (const item of locked) if (workspace.items.includes(item)) item.lockPath(false);
+  }
+}
+
 async function openFile(workspace, path, savedTab, active, onError = report) {
-  if (closing || workspace.opening.has(path) || active?.() === false) return;
+  if (closing || workspace.mutating || workspace.opening.has(path) || active?.() === false) return;
   const previous = workspace.items.find(item => item.path === path);
   if (previous) {
     if (!savedTab) select(workspace, previous);
@@ -1714,6 +1765,25 @@ function createWorkspace(folder) {
     if (active()) void openFile(workspace, path, undefined, active);
   }, workspace.recent, (path, row) => {
     if (canOpenFolder()) gitReview.compare(workspace, path, row);
+  }, {
+    selectedId: () => selected?.id,
+    active: () => selected === workspace && canOpenFolder() && !tree.hidden && !workspace.mutating,
+    terminal: target => newTerminal(workspace, undefined, undefined, target),
+    async copy(target, destination, name) {
+      if (workspace.mutating) throw { key: "tree.in_use" };
+      workspace.mutating = true;
+      try { return await invoke("tree_copy", { target, destination, name }); }
+      finally { workspace.mutating = false; }
+    },
+    trash: target => changeTreePath(workspace, target),
+    move: (target, destination, name) => changeTreePath(workspace, target, destination, name),
+    changed() {
+      if (selected === workspace) {
+        gitReview.refresh();
+        quickOpen.close();
+        if (!element("file-search").hidden) closeWorkspaceSearch();
+      }
+    },
   });
   setupAgents(workspace, externalBadge);
   terminal.onclick = () => {
@@ -2061,7 +2131,7 @@ async function closeWorkspace(quit = false, workspace = selected) {
   if (closing || choosing || restoring || (!quit && !workspace) || document.querySelector("dialog[open]") ||
       (quit && sourceEditor.busy())) return;
   const candidates = quit ? Array.from(workspaces.values()) : [workspace];
-  if (candidates.some(w => w.opening.size || w.items.some(item => item.busy?.()))) return;
+  if (candidates.some(w => w.mutating || w.opening.size || w.items.some(item => item.busy?.()))) return;
   closing = true;
   closeActionMenu();
   report();

@@ -1,21 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createDirectoryRequest, fileIcon, fileRevealAction, markRecentFile } from "./explorer.js";
-
-test("Finder uses the context row and ignores a hidden or replaced row", async () => {
-  const path = "자료/한글 샘플 #1.py";
-  const row = { dataset: { path }, getClientRects: () => [1] };
-  const rows = new Map([[path, row], ["draft.py", { selected: true }]]);
-  const calls = [];
-  const show = fileRevealAction(7, row, rows, (...args) => calls.push(args));
-  await show();
-  row.getClientRects = () => [];
-  await show();
-  row.getClientRects = () => [1];
-  rows.set(path, { ...row });
-  await show();
-  assert.deepEqual(calls, [["editor_reveal_file", { id: 7, path }]]);
-});
+import { createDirectoryRequest, currentContext, fileIcon, markRecentFile, menuContext } from "./explorer.js";
 
 test("the file explorer can distinguish familiar types and fall back to a generic icon", () => {
   assert.equal(fileIcon("UI.TSX"), "file-code");
@@ -61,4 +46,22 @@ test("recent tree markers follow the visible file, including late expansion and 
   markRecentFile(button, false);
   markRecentFile(button, undefined);
   assert.ok(!attrs.has("data-recent"));
+});
+
+test("folder and empty space commands stay in their original workspace", () => {
+  const file = menuContext(7, "src/한글 예제.ts", false);
+  const folder = menuContext(7, "src", true);
+  assert.equal(file.dir, "src");
+  assert.equal(folder.dir, "src");
+  assert.equal(menuContext(7, "", true).dir, "");
+  const row = { getClientRects: () => [1] };
+  const rows = new Map([["src", row]]);
+  assert.equal(currentContext(folder, 8, true, row, rows), false);
+  assert.equal(currentContext(folder, 7, false, row, rows), false);
+  assert.equal(currentContext(folder, 7, true, row, rows), true);
+  row.getClientRects = () => [];
+  assert.equal(currentContext(folder, 7, true, row, rows), false);
+  row.getClientRects = () => [1];
+  rows.set("src", { ...row });
+  assert.equal(currentContext(folder, 7, true, row, rows), false);
 });

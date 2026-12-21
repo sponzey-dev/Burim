@@ -121,6 +121,10 @@ export function createCodeEditor(parent, path, text, draft, changed, openLine, l
 
   return {
     view,
+    setPath(next) {
+      path = next;
+      void applySyntax(view.state.sliceDoc());
+    },
     get value() { return view.state.sliceDoc(); },
     get selectionStart() { return view.state.selection.main.from; },
     get selectionEnd() { return view.state.selection.main.to; },

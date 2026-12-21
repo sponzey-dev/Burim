@@ -19,6 +19,7 @@ mod codex_resume;
 mod codex_title;
 mod conversation_recovery;
 mod editor;
+mod tree;
 mod editor_font;
 mod editor_quick_open;
 mod editor_search;
@@ -1344,6 +1345,8 @@ fn codex_retry_candidate(
 
 #[tauri::command]
 fn start_terminal(
+    window: tauri::Window,
+    location: Option<tree::Target>,
     app: AppHandle,
     desktop: State<'_, Desktop>,
     id: u32,
@@ -1447,7 +1450,12 @@ fn start_terminal(
             (codex.command(&path)?, Some(Agent::Codex))
         }
     } else {
-        (shell_command(&path), None)
+        let cwd = match location {
+            Some(target) if window.label() == "main" => target.cwd(&path, id)?,
+            Some(_) => return Err(Message::new("tree.changed").into()),
+            None => path.clone(),
+        };
+        (shell_command(&cwd), None)
     };
     let mut command = command;
     if let Some(runtime) = runtime.as_ref() {
@@ -2370,7 +2378,12 @@ fn main() {
             plugin_alerts::unregister_plugin,
             plugin_alerts::set_plugin_enabled,
             editor::editor_list,
-            editor::editor_reveal_file,
+            tree::tree_target,
+            tree::tree_location,
+            tree::tree_create,
+            tree::tree_move,
+            tree::tree_copy,
+            tree::tree_trash,
             editor_quick_open::editor_quick_open_paths,
             editor_quick_open::editor_quick_open_exists,
             git_review::git_review,

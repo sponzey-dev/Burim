@@ -61,7 +61,7 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
   function finishShell(current) {
     if (!current.starting && !disposed && current === run) shellExited();
   }
-  async function start(codex = null, preserveOutput = false, candidate = null, projectAgent = null) {
+  async function start(codex = null, preserveOutput = false, candidate = null, projectAgent = null, location = null) {
     if (disposed || run?.starting || (run?.live && !candidate)) return;
     const previous = run;
     const current = run = {
@@ -103,7 +103,7 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
     try {
       const { cols, rows } = terminal;
       current.ready = invoke("start_terminal", {
-        id, cols, rows, output, codex, previous: previous?.id ?? null, candidate, projectAgent,
+        id, cols, rows, output, codex, previous: previous?.id ?? null, candidate, projectAgent, location,
       });
       const result = await current.ready;
       current.id = result.terminal;
@@ -118,7 +118,7 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
       if (canInput()) focus();
     } catch (detail) {
       current.ended = true;
-      if (projectAgent) {
+      if (projectAgent || location) {
         throw detail;
       } else if (candidate && current === run && !disposed) {
         run = previous;
@@ -182,7 +182,7 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
       return conversationName ?? item.customName ?? defaultName();
     },
     terminalId: () => run?.id, running: () => run?.live, busy: () => run?.starting || choosingRetry,
-    mount(codex, isCodexPrompt, projectAgent) {
+    mount(codex, isCodexPrompt, projectAgent, location) {
       terminal.open(host);
       bindMessage(terminal.textarea, "terminal.input", undefined, "aria-label");
       const prompt = bindCodexPromptSelection(terminal, () =>
@@ -193,7 +193,7 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
         prompt.dispose();
       };
       observer.observe(host);
-      return start(codex, false, null, projectAgent);
+      return start(codex, false, null, projectAgent, location);
     },
     close() {
       if (run?.id == null) return;

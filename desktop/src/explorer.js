@@ -30,12 +30,13 @@ export function createDirectoryRequest(read, apply, fail) {
   return load;
 }
 
-export function fileRevealAction(id, button, rows, send = invoke) {
-  const { path } = button.dataset;
-  return async () => {
-    if (rows.get(path) !== button || !button.getClientRects().length) return;
-    await send("editor_reveal_file", { id, path });
-  };
+export function menuContext(id, path, directory) {
+  return { id, path, directory, dir: directory ? path : path.split("/").slice(0, -1).join("/") };
+}
+
+export function currentContext(context, id, visible, button, rows) {
+  return visible && context.id === id && (!context.path || rows.get(context.path) === button) &&
+    button.getClientRects().length > 0;
 }
 
 export function markRecentFile(button, deleted) {
@@ -112,7 +113,7 @@ function recentList(root, recent, open, compare) {
   return render;
 }
 
-export function createExplorer(root, id, open, recent, compare) {
+export function createExplorer(root, id, open, recent, compare, actions) {
   let selected;
   let refreshing;
   let changing;
@@ -165,6 +166,7 @@ export function createExplorer(root, id, open, recent, compare) {
         retry.onclick = () => void load(current, true);
         notice.append(retry);
       }
+      if (!error && path) notice.oncontextmenu = event => menuEvent(event, rows.get(path), path);
       parent.append(notice);
     }
     current.read = createDirectoryRequest(
@@ -211,24 +213,170 @@ export function createExplorer(root, id, open, recent, compare) {
     return current;
   }
 
-  function showFileMenu(button) {
-    const menu = createActionMenu(() => t("editor.reveal_file"), {
-      contextTarget: button, dismissOnOutsidePointerDown: true,
-    });
-    const action = document.createElement("button");
-    bindMessage(action, "editor.reveal_file");
-    const reveal = fileRevealAction(id, button, rows);
-    action.onclick = async () => {
-      status.hidden = true;
+  let editing;
+  let transfer;
+  function editName(parent, label, initial, directory, commit, before) {
+    if (editing?.busy) return;
+    editing?.cancel();
+    const box = document.createElement("div");
+    const input = document.createElement("input");
+    const error = document.createElement("p");
+    input.className = "tree-name";
+    input.spellcheck = false;
+    input.value = initial;
+    bindMessage(input, label, {}, "aria-label");
+    error.className = "tree-name-error";
+    error.setAttribute("role", "alert");
+    error.hidden = true;
+    box.append(input, error);
+    parent.insertBefore(box, before ?? parent.firstChild);
+    function finish() {
+      box.remove();
+      if (editing === request) editing = undefined;
+    }
+    const request = editing = { cancel() { if (!request.busy) finish(); } };
+    input.onkeydown = async event => {
+      event.stopPropagation();
+      if (event.isComposing || event.keyCode === 229 || request.busy) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        finish();
+        (before ?? rows.get(selected) ?? tree).focus();
+        return;
+      }
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      if (!actions.active() || (initial && input.value === initial)) return finish();
+      request.busy = input.readOnly = true;
       try {
-        await reveal();
-      } catch {
-        if (top.disposed) return;
-        bindText(status, () => button.dataset.path + " — " + t("editor.reveal_failed"));
-        status.hidden = false;
+        await commit(input.value);
+        finish();
+      } catch (detail) {
+        request.busy = input.readOnly = false;
+        bindText(error, () => renderMessage(detail));
+        error.hidden = false;
+        if (actions.active()) input.focus();
       }
     };
-    addActionGroup(menu.popover, null, action);
+    input.focus();
+    const dot = initial.lastIndexOf(".");
+    input.setSelectionRange(0, !directory && dot > 0 ? dot : initial.length);
+    input.scrollIntoView({ block: "nearest" });
+  }
+
+  async function destination(dir) {
+    const button = rows.get(dir);
+    if (button?.getAttribute("aria-expanded") === "false") button.click();
+    const folder = visibleFolder(dir);
+    if (folder?.pending) await folder.pending;
+    if (!folder || folder.disposed || !actions.active()) throw { key: "tree.changed" };
+    return folder.parent;
+  }
+
+  async function revealResult(path, folders) {
+    actions.changed();
+    await changed(folders);
+    if (!actions.active()) return;
+    mark(path);
+    rows.get(path)?.scrollIntoView({ block: "nearest" });
+    rows.get(path)?.focus();
+  }
+
+  function showFileMenu(button, path, directory) {
+    if (!actions.active() || editing?.busy) return;
+    editing?.cancel();
+    const context = menuContext(id, path, directory);
+    const valid = () => !top.disposed &&
+      currentContext(context, actions.selectedId(), actions.active(), button, rows);
+    const snapshot = invoke("tree_target", { id, path, directory }).then(
+      target => ({ target }), error => ({ error }));
+    const menu = createActionMenu(() => t("editor.workspace_files"), {
+      contextTarget: button, dismissOnOutsidePointerDown: true,
+    });
+    function command(key, run) {
+      const action = document.createElement("button");
+      bindMessage(action, key);
+      action.onclick = async () => {
+        status.hidden = true;
+        try {
+          const { target, error } = await snapshot;
+          if (!valid()) return;
+          if (error) throw error;
+          await run(target);
+        } catch (detail) {
+          if (top.disposed) return;
+          bindMessage(status, "tree.error", { path: path || ".", detail });
+          status.hidden = false;
+          status.scrollIntoView({ block: "nearest" });
+        }
+      };
+      return action;
+    }
+    const create = (key, isDir) => command(key, async target => {
+      const parent = await destination(context.dir);
+      editName(parent, key, "", isDir, async name => {
+        const result = await invoke("tree_create", { target, name, directory: isDir });
+        await revealResult(result, [context.dir]);
+        if (!isDir && actions.active()) open(result);
+      });
+    });
+    addActionGroup(menu.popover, null, create("tree.file", false), create("tree.folder", true));
+    const location = action => target => invoke("tree_location", { target, action });
+    addActionGroup(menu.popover, null, command("editor.reveal_file", location("reveal")),
+      command("tree.terminal", actions.terminal));
+    addActionGroup(menu.popover, null, command("tree.absolute", location("absolute")),
+      command("tree.relative", location("relative")));
+    const source = transfer;
+    const original = source?.target.path;
+    const sourceParent = original?.split("/").slice(0, -1).join("/");
+    const paste = command("tree.paste", async target => {
+      const parent = await destination(context.dir);
+      const initial = original.split("/").at(-1);
+      async function pasteAs(name) {
+        if (source !== transfer) throw { key: "tree.changed" };
+        const result = source.cut
+          ? await actions.move(source.target, target, name)
+          : await actions.copy(source.target, target, name);
+        if (source.cut && source === transfer) transfer = undefined;
+        await revealResult(result, [sourceParent, context.dir]);
+      }
+      if (sourceParent === context.dir) {
+        editName(parent, "tree.copy_name", initial, source.target.directory, pasteAs);
+      } else await pasteAs(initial);
+    });
+    paste.disabled = !source || (source.cut && sourceParent === context.dir) ||
+      context.dir === original || context.dir.startsWith(original + "/");
+    const selectSource = cut => target => { transfer = { target, cut }; };
+    const transferCommands = path ? [command("tree.cut", selectSource(true)), command("tree.copy", selectSource(false))] : [];
+    addActionGroup(menu.popover, null, ...transferCommands, paste);
+    if (path) {
+      const rename = command("tree.rename", target => {
+        const initial = path.split("/").at(-1);
+        editName(button.parentElement, "tree.rename", initial, directory, async name => {
+          const result = await actions.move(target, null, name);
+          await revealResult(result, [path.split("/").slice(0, -1).join("/")]);
+        }, button);
+      });
+      addActionGroup(menu.popover, null, rename);
+      const trash = command("tree.trash", async target => {
+        if (!await actions.trash(target)) return;
+        if (transfer?.target.path === path || transfer?.target.path.startsWith(path + "/")) transfer = undefined;
+        actions.changed();
+        await changed([path.split("/").slice(0, -1).join("/")]);
+      });
+      trash.className = "menu-danger";
+      addActionGroup(menu.popover, null, trash);
+    }
+    menu.popover.onkeydown = event => {
+      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) || event.isComposing) return;
+      event.preventDefault();
+      const entries = [...menu.popover.querySelectorAll("button:enabled")];
+      const offset = event.key === "ArrowUp" ? -1 : 1;
+      const index = event.key === "Home" ? 0 : event.key === "End" ? entries.length - 1
+        : (entries.indexOf(document.activeElement) + offset + entries.length) % entries.length;
+      entries[index].focus();
+      entries[index].scrollIntoView({ block: "nearest" });
+    };
     document.body.append(menu.container);
     menu.popover.addEventListener("toggle", event => {
       if (event.newState !== "closed") return;
@@ -237,6 +385,14 @@ export function createExplorer(root, id, open, recent, compare) {
     });
     fileMenu = menu;
     menu.open();
+  }
+
+  function menuEvent(event, button, path = "", directory = true) {
+    if (event.isComposing || (event.type === "keydown" && event.key !== "ContextMenu" &&
+        !(event.shiftKey && event.key === "F10"))) return;
+    event.preventDefault();
+    event.stopPropagation();
+    showFileMenu(button, path, directory);
   }
 
   function row(entry, depth) {
@@ -253,18 +409,10 @@ export function createExplorer(root, id, open, recent, compare) {
     button.title = entry.path;
     button.dataset.path = entry.path;
     rows.set(entry.path, button);
+    button.oncontextmenu = button.onkeydown = event => menuEvent(event, button, entry.path, entry.directory);
     if (!entry.directory) {
       if (recent.entries.get(entry.path) === false) markRecentFile(button, false);
       button.onclick = () => open(entry.path);
-      button.oncontextmenu = event => {
-        event.preventDefault();
-        showFileMenu(button);
-      };
-      button.onkeydown = event => {
-        if (event.isComposing || !(event.key === "ContextMenu" || (event.shiftKey && event.key === "F10"))) return;
-        event.preventDefault();
-        showFileMenu(button);
-      };
       if (selected === entry.path) mark(selected);
       return { button };
     }
@@ -329,6 +477,12 @@ export function createExplorer(root, id, open, recent, compare) {
   const tree = document.createElement("div");
   root.append(status, tree);
   const top = branch(tree, "", 0);
+  tree.tabIndex = 0;
+  root.oncontextmenu = event => {
+    if (event.target === root || (tree.contains(event.target) && !event.target.closest("input,button"))) {
+      menuEvent(event, tree);
+    }
+  };
 
   function refresh() {
     if (refreshing) return refreshing;
@@ -388,6 +542,7 @@ export function createExplorer(root, id, open, recent, compare) {
 
   tree.onkeydown = event => {
     const current = event.target;
+    if (current === tree) menuEvent(event, tree);
     const visible = Array.from(tree.querySelectorAll("button")).filter(row => row.clientHeight);
     const index = visible.indexOf(current);
     if (index < 0 || event.isComposing) return;
@@ -412,5 +567,12 @@ export function createExplorer(root, id, open, recent, compare) {
     next?.focus();
   };
   void load(top);
-  return { mark, refresh, changed, renderRecent, dispose: () => disposeBranch(top) };
+  return { mark, refresh, changed, renderRecent,
+    cancelEdit: () => editing?.cancel(),
+    rootMenu: event => menuEvent(event, event.currentTarget),
+    dispose() {
+      fileMenu?.popover.hidePopover();
+      disposeBranch(top);
+    },
+  };
 }

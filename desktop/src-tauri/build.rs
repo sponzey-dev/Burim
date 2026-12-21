@@ -8,12 +8,14 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=UserNotifications");
         println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=CoreServices");
+        println!("cargo:rerun-if-changed=src/tree_trash.m");
         cc::Build::new()
             .files([
                 "src/app_quit.m",
                 "src/notifications.m",
                 "src/window_appearance.m",
                 "src/file_events.m",
+                "src/tree_trash.m",
             ])
             .flag("-fobjc-arc")
             .compile("burim_macos");
