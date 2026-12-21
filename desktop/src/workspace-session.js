@@ -1,4 +1,4 @@
-import { leaves, show } from "./split-layout.js";
+import { leaves, pinsFirst, show } from "./split-layout.js";
 
 // Shells can exit between capture and the native write. Indices would then
 // refer to unrelated tabs. These keys are local to one workspace.
@@ -13,11 +13,16 @@ function encode(node, leaf) {
 }
 
 function captureGroups(tree, items) {
-  return encode(tree.root, pane => ({
-    items: pane.items.filter(item => items.includes(item)).map(tabKey),
-    active: items.includes(pane.active) ? tabKey(pane.active) : null,
-    focused: pane === tree.focus,
-  }));
+  return encode(tree.root, pane => {
+    const members = pane.items.filter(item => items.includes(item));
+    const pinned = members.filter(item => item.pinned).map(tabKey);
+    return {
+      items: members.map(tabKey),
+      ...(pinned.length && { pinned }),
+      active: items.includes(pane.active) ? tabKey(pane.active) : null,
+      focused: pane === tree.focus,
+    };
+  });
 }
 
 // Only resolve references to objects that have already opened. A lost item
@@ -39,6 +44,7 @@ function restoreGroups(tree, saved, opened) {
   const remaining = new Map(items.map(item => [tabKey(item),item]));
   if (remaining.size !== items.length) return false;
   let focus;
+  const pinned = new Set();
   const seen = new Set();
   try {
     const root = decode(saved, entry => {
@@ -52,6 +58,10 @@ function restoreGroups(tree, saved, opened) {
       }
       if (entry.items.length && !members.length) return;
       const active = members.find(item => tabKey(item) === entry.active) ?? members[0];
+      if (Array.isArray(entry.pinned)) {
+        const keys = new Set(entry.pinned);
+        for (const item of members) if (keys.has(tabKey(item))) pinned.add(item);
+      }
       const pane = {items:members,active};
       if (entry.focused) {
         if (focus) throw Error("Multiple focused groups");
@@ -60,6 +70,9 @@ function restoreGroups(tree, saved, opened) {
       return pane;
     });
     if (!root || remaining.size) return false;
+    // Apply only after validating the complete layout. Old sessions omit pins.
+    for (const item of items) item.pinned = pinned.has(item);
+    for (const pane of leaves(root)) pinsFirst(pane.items);
     tree.root = root;
     tree.focus = focus ?? leaves(root)[0];
     return true;
@@ -108,7 +121,7 @@ export function captureWorkspaces(workspaces, selected, kept = new Set(), recove
     selected: selected?.path ?? null,
     recovered,
     workspaces: Array.from(workspaces, workspace => {
-      const items = workspace.items.filter(item => item.kind === "terminal" || item.kind === "editor");
+      const items = workspace.items.filter(item => item.kind === "terminal" || item.kind === "editor" || item.kind === "viewer");
       const index = items.indexOf(workspace.active);
       return {
         path: workspace.path,
@@ -121,7 +134,7 @@ export function captureWorkspaces(workspaces, selected, kept = new Set(), recove
               ...(item.customName && { name: item.customName }),
               ...codexDraft(item),
             }
-          : { kind: "editor", path: item.path, ...(kept.has(item) && { draft: item.draft() }) }),
+          : { kind: "editor", path: item.path, ...(item.kind === "editor" && kept.has(item) && { draft: item.draft() }) }),
       };
     }),
   };

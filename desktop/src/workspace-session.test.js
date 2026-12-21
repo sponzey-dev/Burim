@@ -172,3 +172,28 @@ test("legacy sessions keep one pane and the selected tab", async () => {
   assert.equal(current.layout.focus.active, tabs[0]);
   assert.deepEqual(current.layout.root.items,tabs);
 });
+
+test("a preview restores as a file reference without binary data or a draft",()=>{
+  const item={kind:"viewer",path:"a.pdf"};
+  const w={path:"/api",items:[item],active:item};
+  assert.deepEqual(captureWorkspaces([w],w).workspaces[0].tabs,[{kind:"editor",path:"a.pdf"}]);
+});
+
+test("pin keys in a saved pane cannot shift onto neighbors after a missing file or shell", async () => {
+  const w = {path:"/one",layout:layout(),items:[
+    {kind:"terminal",number:1,pinned:true},
+    {kind:"editor",path:"missing.txt",pinned:true},
+    {kind:"viewer",path:"img.png",pinned:true},
+    {kind:"terminal",number:2},
+    {kind:"editor",path:"other.txt"},
+  ]};
+  for (const item of w.items) put(w.layout,item);
+  const session = captureWorkspaces([w],w);
+  session.workspaces[0].tabs.shift();
+  const {current} = await reopen(session,"missing.txt");
+  assert.deepEqual(current.layout.focus.items.map(tab => !!tab.pinned),[true,false,false]);
+  assert.equal(current.layout.focus.active.path,"other.txt");
+  delete session.workspaces[0].layout.pinned;
+  const legacy = await reopen(structuredClone(session),"missing.txt");
+  assert.equal(legacy.current.layout.focus.items.some(i=>i.pinned),false);
+});

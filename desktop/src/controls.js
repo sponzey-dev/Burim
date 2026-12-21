@@ -3,7 +3,7 @@ import { bindText } from "./i18n.js";
 const icons = {
   split: "◫", zoom: "⛶", restore: "❐", balance: "⊞",
   add: "+", close: "×", refresh: "↻", more: "⋯", terminal: "›_", codex: "",
-  git: "±", editor: "✎", skills: "◇", plugins: "", recent: "◷", folder: "", update: "↑", search: "",
+  git: "±", review: "±", viewer: "▧", editor: "✎", skills: "◇", plugins: "", recent: "◷", folder: "", update: "↑", search: "",
 };
 
 export function decorateButton(button, icon, label, shortcut = "") {
@@ -80,6 +80,16 @@ export function closeActionMenu() {
   active?.hidePopover();
 }
 
+const menuPadding = 8;
+
+// clientX/Y and the fixed popover share viewport coordinates, even inside a scrolled tree.
+export function contextMenuOffset(point, size, viewport) {
+  const limit = viewport - size - menuPadding;
+  if (point <= limit) return Math.max(menuPadding, point);
+  if (point - size >= menuPadding) return point - size;
+  return Math.max(menuPadding, limit);
+}
+
 export function createActionMenu(label, { icon, name, contextTarget, dismissOnOutsidePointerDown = false } = {}) {
   const container = document.createElement("div");
   container.className = "action-control";
@@ -100,11 +110,17 @@ export function createActionMenu(label, { icon, name, contextTarget, dismissOnOu
   bindText(popover, name || label, "aria-label");
   container.append(popover);
   const escapeTarget = dismissOnOutsidePointerDown ? document : popover;
+  let pointer;
 
   function position() {
-    const anchor = trigger.getBoundingClientRect();
     const { width, height } = popover.getBoundingClientRect();
-    const padding = 8;
+    if (pointer) {
+      popover.style.left = `${contextMenuOffset(pointer.x, width, innerWidth)}px`;
+      popover.style.top = `${contextMenuOffset(pointer.y, height, innerHeight)}px`;
+      return;
+    }
+    const anchor = trigger.getBoundingClientRect();
+    const padding = menuPadding;
     const x = Math.max(padding, Math.min(anchor.right - width, innerWidth - width - padding));
     const below = anchor.bottom + 5;
     const y = below + height <= innerHeight - padding ? below
@@ -126,8 +142,10 @@ export function createActionMenu(label, { icon, name, contextTarget, dismissOnOu
     if (restoreFocus) trigger.focus();
   }
 
-  function open() {
-    if (trigger.disabled || popover.matches(":popover-open")) return;
+  function open(event) {
+    if (trigger.disabled) return;
+    pointer = event?.type === "contextmenu" ? { x: event.clientX, y: event.clientY } : undefined;
+    if (popover.matches(":popover-open")) return position();
     closeActionMenu();
     popover.showPopover({ source: trigger });
     position();

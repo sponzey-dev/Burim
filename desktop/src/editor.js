@@ -1,5 +1,7 @@
+import { breadcrumbs } from "./breadcrumbs.js";
+import { hasPreview, renderDocument } from "./document-preview.js";
 import { invoke } from "@tauri-apps/api/core";
-import { saveWithConflict } from "./file-dialogs.js";
+import { saveWorkspaceFile } from "./file-dialogs.js";
 import { bindMessage, bindText, renderMessage, translateTree } from "./i18n.js";
 import { isMarkdown, renderMarkdown } from "./markdown.js";
 import { linePosition } from "./editor-structure.js";
@@ -8,6 +10,7 @@ import { bindEditorFind } from "./editor-find.js";
 import { affectsDocument, observeDocument } from "./editor-refresh.js";
 import { lineRange } from "./git-review.js";
 import { searchResultRange } from "./workspace-search.js";
+import { checkpoints } from "./recovery.js";
 
 export function createEditor(workspace, opened, changed, draft, openFile, isVisible) {
   const panel = document.createElement("section");
@@ -16,6 +19,7 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
     <div class="editor-toolbar">
       <span class="editor-path"></span>
       <span class="editor-state" role="status"></span>
+      <span class="recovery-error" role="alert" data-i18n="recovery.write_failed" hidden></span>
       <button class="editor-mode" type="button" hidden data-i18n="editor.preview">Preview</button>
       <button class="editor-line-open" type="button" data-i18n="editor.go_line" aria-keyshortcuts="Control+G">Go to line</button>
       <button class="editor-find-open" type="button" data-i18n="editor.find" aria-keyshortcuts="Meta+F">Find</button>
@@ -58,12 +62,19 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
   let { path } = opened;
   const ref = { id: workspace.id, documentId: opened.id };
   let base = path.split("/").at(-1);
-  panel.querySelector(".editor-path").textContent = path;
+  const crumbs = panel.querySelector(".editor-path");
+  function renderPath() { breadcrumbs(crumbs, workspace, path); }
+  renderPath();
   const lineButton = panel.querySelector(".editor-line-open");
   const jump = source.querySelector(".editor-jump");
   const number = jump.querySelector("input");
   const hint = jump.querySelector("[role=status]");
-  const code = createCodeEditor(source.querySelector(".editor-text"), path, opened.text, draft, onInput, openLine, leaveEditor);
+  let checkpoint;
+  const code = createCodeEditor(source.querySelector(".editor-text"), path, opened.text, draft, onInput, openLine, leaveEditor,
+    (offset, reason) => {
+      if (checkpoint && reason !== "edit" && !busy && dirty()) checkpoint.change(true);
+      if (workspace.active?.panel === panel && !panel.hidden) workspace.locations?.visit(path, offset, reason);
+    });
   const find = bindEditorFind(source, code);
   function leaveEditor() {
     if (!source.querySelector(".editor-find").hidden || composing) return false;
@@ -121,12 +132,24 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
   findButton.onclick = openFind;
   let busy = false;
   let retained = Boolean(draft);
+  const retainedPath = path;
+  async function retireKept() {
+    if (!draft) return;
+    await invoke("retire_kept_draft", { root: workspace.path, relative: retainedPath, old: draft });
+    draft = null;
+  }
   let renderedText;
   let headings = new Map();
-  modeButton.hidden = !isMarkdown(path);
+  modeButton.hidden = !isMarkdown(path) && !hasPreview(path);
   function updatePreview() {
     if (renderedText === code.value) return;
     preview.replaceChildren();
+    if (hasPreview(path)) {
+      headings.clear();
+      renderDocument(preview, path, code.value, bindMessage);
+      renderedText = code.value;
+      return;
+    }
     try {
       headings = renderMarkdown(preview, code.value, {
         path,
@@ -206,6 +229,18 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
   const watchedPaths = [path, opened.target.slice(workspace.path.replace(/\/$/, "").length + 1)];
   const state = panel.querySelector(".editor-state");
   let composing = false;
+  const snapshot = () => ({
+    target: opened.target, base: opened.base, text: code.value,
+    selectionStart: code.selectionStart, selectionEnd: code.selectionEnd,
+  });
+  const recoveryError = panel.querySelector(".recovery-error");
+  checkpoint = checkpoints({
+    composing: () => composing,
+    read: () => dirty() ? snapshot() : null,
+    write: draft => invoke("checkpoint_editor", { ...ref, draft }),
+    warn: failed => { recoveryError.hidden = !failed; },
+  });
+  code.view.contentDOM.addEventListener("blur", checkpoint.flush);
   let diskStatus = null;
   function renderState() {
     state.classList.toggle("warning", Boolean(diskStatus));
@@ -254,7 +289,9 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
     let failure;
     render();
     try {
-      const result = await saveWithConflict(fullPath(), code.value,
+      await checkpoint.flush();
+      const original = retained && !opened.baseMatches ? null : opened.text;
+      const result = await saveWorkspaceFile(fullPath(), code.value, original,
         change => invoke("editor_save", { ...ref, base: opened.base, ...change }));
       if (!result) return false;
       opened.text = result.text;
@@ -266,6 +303,8 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
         find.sync();
       }
       saved = code.view.state.doc;
+      await checkpoint.clear();
+      try { await retireKept(); } catch (error) { failure = error; }
       return true;
     } catch (error) {
       failure = error;
@@ -280,22 +319,47 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
     }
   }
   saveButton.onclick = save;
+  async function recover({token, draft: copy}) {
+    if (busy || composing || dirty() || opened.target !== copy.target) return false;
+    busy = true;
+    disk.invalidate();
+    render();
+    try {
+      await checkpoint.flush();
+      await invoke("attach_recovery", { ...ref, token });
+      // Preserve the old digest even if the file was edited while Burim was down.
+      opened.baseMatches = opened.base === copy.base;
+      opened.base = copy.base;
+      retained = true;
+      code.load(copy.text, copy);
+      find.sync();
+      if (!preview.hidden) showSource();
+      return true;
+    } finally {
+      busy = false;
+      render();
+      changed();
+      disk.check();
+    }
+  }
   code.view.contentDOM.addEventListener("compositionstart", () => {
     composing = true;
     disk.invalidate();
   });
   code.view.contentDOM.addEventListener("compositionend", () => {
     composing = false;
+    checkpoint.change();
     disk.resume();
   });
   function onInput() {
+    checkpoint.change();
     render();
     find.sync();
     changed();
     if (diskStatus === "changed" && !dirty()) disk.check();
   }
   render();
-  if (!modeButton.hidden) showPreview();
+  if (isMarkdown(path)) showPreview();
   return {
     kind: "editor", panel, get path() { return path; }, fullPath, dirty, focus, save, showPreview,
     busy: () => busy || composing,
@@ -309,23 +373,47 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
       path = opened.path = next;
       base = path.split("/").at(-1);
       opened.target = fullPath();
+      if (dirty()) checkpoint.change();
       watchedPaths.splice(0, watchedPaths.length, path);
-      panel.querySelector(".editor-path").textContent = path;
+      renderPath();
       renderedText = undefined;
       code.setPath(path);
-      modeButton.hidden = !isMarkdown(path);
+      modeButton.hidden = !isMarkdown(path) && !hasPreview(path);
       if (!preview.hidden && modeButton.hidden) showSource(false);
     },
     openFind, revealSearchResult, revealGitLine,
+    offset: () => code.view.state.selection.main.head,
+    visit(offset) {
+      const start = Math.min(offset, code.view.state.doc.length);
+      revealRange({start,end:start});
+    },
+    revealLocation(line, column = 1) {
+      const doc = code.view.state.doc;
+      if (busy || composing || !Number.isInteger(line) || line < 1 || line > doc.lines) return;
+      const { from, to } = doc.line(line);
+      const start = Math.min(to, from + Math.max(0, column - 1));
+      revealRange({ start, end: start });
+    },
     refreshDisk(paths) {
       if (!paths || affectsDocument(watchedPaths, paths)) return disk.check();
     },
-    dispose() { disk.dispose(); code.destroy(); },
-    close: () => invoke("editor_close", ref),
-    draft: () => ({
-      target: opened.target, base: opened.base, text: code.value,
-      selectionStart: code.selectionStart, selectionEnd: code.selectionEnd,
-    }),
+    flushRecovery: checkpoint.flush, recover, retireKept,
+    dispose() { checkpoint.dispose(); disk.dispose(); code.destroy(); },
+    async close() {
+      busy = true;
+      render();
+      try {
+        await checkpoint.flush();
+        await retireKept();
+        await invoke("editor_close", ref);
+      } catch (error) {
+        busy = false;
+        render();
+        disk.resume();
+        throw error;
+      }
+    },
+    draft: snapshot,
     name: () => workspace.items.some(i => i.path !== path && i.path?.split("/").at(-1) === base)
       ? path : base,
   };

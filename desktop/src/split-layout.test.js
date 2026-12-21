@@ -30,6 +30,63 @@ test("only the focused outer slot changes and each workspace retains its own lay
   assert.equal(view.root,left);
 });
 
+test("a workspace drop splits the indicated project, keeping its neighbors and inner tabs", () => {
+  for (const side of ["left", "right", "top", "bottom"]) {
+    const [a,b,c] = ["a/api","b/api","c/api"].map(path => ({path, layout:layout()}));
+    const tree = {};
+    show(tree,a);
+    show(tree,b,"right");
+    show(tree,a);
+    tree.root.ratio = 0.37;
+    const left = tree.focus;
+    const terminal = {}, draft = {text:"unsaved"};
+    put(b.layout,terminal);
+    put(b.layout,draft);
+    move(b.layout,draft,b.layout.focus,"right");
+    const inner = b.layout.root;
+    const active = b.layout.focus;
+    put(c.layout,42);
+    show(tree,c,side,b);
+    assert.equal(tree.root.first,left);
+    assert.equal(tree.root.ratio,0.37);
+    assert.equal(tree.root.second.axis, ["left","right"].includes(side) ? "x" : "y");
+    const before = ["left","top"].includes(side);
+    assert.deepEqual(leaves(tree.root).map(slot => slot.workspace),before ? [a,c,b] : [a,b,c]);
+    assert.equal(tree.focus.workspace,c);
+    assert.equal(b.layout.root,inner);
+    assert.equal(b.layout.focus,active);
+    assert.equal(b.layout.focus.active,draft);
+    assert.equal(inner.first.active,terminal);
+    assert.equal(c.layout.focus.active,42);
+  }
+});
+
+test("invalid workspace drops never fall back to focus, replace a slot or exit zoom", () => {
+  const [a,b,c,d] = [{},{},{},{}], tree = {};
+  show(tree,a);
+  show(tree,b,"right");
+  show(tree,a);
+  const unchanged = (source,side,target) => {
+    const focus = tree.focus;
+    const before = leaves(tree.root).map(slot => slot.workspace);
+    const zoom = tree.zoomed;
+    assert.equal(show(tree,source,side,target),false);
+    assert.equal(tree.focus,focus);
+    assert.equal(tree.zoomed,zoom);
+    assert.equal(leaves(tree.root).length,before.length);
+    leaves(tree.root).forEach((slot,i) => assert.equal(slot.workspace,before[i]));
+  };
+  unchanged(b,"right",a);
+  unchanged(c,undefined,b);
+  tree.zoomed = tree.focus;
+  unchanged(c,"top",a);
+  delete tree.zoomed;
+  show(tree,d);
+  unchanged(c,"top",a);
+  dismiss(tree,b);
+  unchanged(c,"bottom",b);
+});
+
 test("tab moves have one owner, reject stale and cross-workspace destinations, collapse empty panes", () => {
   const a=layout(), b=layout();
   const file={}, shell={};
@@ -192,4 +249,34 @@ test("equalization accounts for every divider and preserves the other axis and l
     assert.ok(leaves(root).every((p,i)=>order[i]===p));
   }
   assert.equal(equalize(layout()),false);
+});
+
+test("a tree drop sends the only tab to the requested edge", () => {
+  const tree = layout(), file = {};
+  put(tree,file);
+  move(tree,file,tree.focus,"right",{fromTree:true});
+  assert.deepEqual(leaves(tree.root).map(p=>p.items),[[],[file]]);
+  assert.equal(tree.focus.active,file);
+});
+
+test("pins stay with the actual tab across moves and merges, without changing selection", async () => {
+  const { togglePin } = await import("./split-layout.js");
+  const tree = layout(), left = tree.focus;
+  const [a,b,c,d] = ["a","b","c","d"].map(name => ({name}));
+  for (const item of [a,b,c,d]) put(tree,item);
+  togglePin(tree,c);
+  togglePin(tree,b);
+  assert.deepEqual(left.items,[c,b,a,d]);
+  assert.equal(left.active,d);
+  move(tree,d,left,"right");
+  const right = tree.focus;
+  move(tree,b,right);
+  assert.deepEqual(right.items,[b,d]);
+  merge(tree,right);
+  assert.deepEqual(left.items,[c,b,a,d]);
+  assert.equal(left.active,b);
+  togglePin(tree,c);
+  assert.deepEqual(left.items,[b,c,a,d]);
+  assert.equal(togglePin(layout(),b),false);
+  assert.equal(b.pinned,true);
 });

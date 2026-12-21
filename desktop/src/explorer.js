@@ -1,3 +1,4 @@
+import { navigateTree } from "./navigation.js";
 import { invoke } from "@tauri-apps/api/core";
 import { bindMessage, bindText, renderMessage, t } from "./i18n.js";
 import { addActionGroup, createActionMenu } from "./controls.js";
@@ -142,6 +143,38 @@ export function createExplorer(root, id, open, recent, compare, actions) {
   status.setAttribute("role", "status");
   status.hidden = true;
 
+  let revealRevision = 0;
+  const interrupt = () => { revealRevision++; };
+  function collapse() {
+    interrupt();
+    for (const button of rows.values()) {
+      if (button.getAttribute("aria-expanded") === "true") {
+        button.setAttribute("aria-expanded", "false");
+        button.nextElementSibling.hidden = true;
+      }
+    }
+  }
+  async function reveal(path, focus = false) {
+    const revision = ++revealRevision;
+    if (!focus) mark(path);
+    const current = () => revision === revealRevision && !root.hidden && !top.disposed;
+    if (!path) {
+      if (focus) { root.scrollTop = 0; tree.focus({preventScroll:true}); }
+      return;
+    }
+    const entry = await navigateTree(top, path, current,
+      folder => folder.pending ?? (folder.stale ? load(folder) : true),
+      (_, {folder,button}) => {
+        folder.parent.hidden = false;
+        button.setAttribute("aria-expanded", "true");
+      });
+    if (!entry || !current()) return;
+    if (focus) entry.button.focus({preventScroll:true});
+    const box = root.getBoundingClientRect(), row = entry.button.getBoundingClientRect();
+    if (row.top < box.top) root.scrollTop += row.top - box.top;
+    else if (row.bottom > box.bottom) root.scrollTop += row.bottom - box.bottom;
+  }
+
   function mark(path) {
     if (!path) return;
     rows.get(selected)?.removeAttribute("aria-current");
@@ -282,7 +315,7 @@ export function createExplorer(root, id, open, recent, compare, actions) {
     rows.get(path)?.focus();
   }
 
-  function showFileMenu(button, path, directory) {
+  function showFileMenu(button, path, directory, event) {
     if (!actions.active() || editing?.busy) return;
     editing?.cancel();
     const context = menuContext(id, path, directory);
@@ -384,7 +417,7 @@ export function createExplorer(root, id, open, recent, compare, actions) {
       if (fileMenu === menu) fileMenu = undefined;
     });
     fileMenu = menu;
-    menu.open();
+    menu.open(event);
   }
 
   function menuEvent(event, button, path = "", directory = true) {
@@ -392,7 +425,7 @@ export function createExplorer(root, id, open, recent, compare, actions) {
         !(event.shiftKey && event.key === "F10"))) return;
     event.preventDefault();
     event.stopPropagation();
-    showFileMenu(button, path, directory);
+    showFileMenu(button, path, directory, event);
   }
 
   function row(entry, depth) {
@@ -412,6 +445,7 @@ export function createExplorer(root, id, open, recent, compare, actions) {
     button.oncontextmenu = button.onkeydown = event => menuEvent(event, button, entry.path, entry.directory);
     if (!entry.directory) {
       if (recent.entries.get(entry.path) === false) markRecentFile(button, false);
+      actions.bindFile?.(button, entry.path);
       button.onclick = () => open(entry.path);
       if (selected === entry.path) mark(selected);
       return { button };
@@ -423,6 +457,7 @@ export function createExplorer(root, id, open, recent, compare, actions) {
     const folder = branch(group, entry.path, depth + 1);
     button.setAttribute("aria-expanded", "false");
     button.onclick = () => {
+      interrupt();
       group.hidden = !group.hidden;
       button.setAttribute("aria-expanded", String(!group.hidden));
       if (!group.hidden) void refreshVisible(folder, false);
@@ -567,7 +602,7 @@ export function createExplorer(root, id, open, recent, compare, actions) {
     next?.focus();
   };
   void load(top);
-  return { mark, refresh, changed, renderRecent,
+  return { mark, reveal, collapse, interrupt, refresh, changed, renderRecent,
     cancelEdit: () => editing?.cancel(),
     rootMenu: event => menuEvent(event, event.currentTarget),
     dispose() {

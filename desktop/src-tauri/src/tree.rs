@@ -91,6 +91,118 @@ impl Target {
     }
 }
 
+// A terminal may print arbitrary paths. Do not even probe external files on hover.
+fn confirmed_external_file(
+    root: &Path,
+    path: &Path,
+    confirm: impl FnOnce(&str) -> bool,
+) -> Result<Option<PathBuf>, Text> {
+    let invalid = || Message::new("editor.preview_web_blocked");
+    let shown = path.to_str().ok_or_else(invalid)?;
+    if !path.is_absolute()
+        || path.starts_with(root)
+        || shown.starts_with("//")
+        || shown.split('/').any(|part| matches!(part, "." | ".."))
+        || shown.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return Err(invalid().into());
+    }
+    if !confirm(shown) {
+        return Ok(None);
+    }
+    if !path.symlink_metadata().map_err(message)?.is_file() {
+        return Err(invalid().into());
+    }
+    Ok(Some(path.to_owned()))
+}
+
+#[tauri::command]
+pub(crate) async fn reveal_terminal_file(
+    window: tauri::Window,
+    desktop: State<'_, Desktop>,
+    language: State<'_, crate::language::Language>,
+    id: u32,
+    path: PathBuf,
+) -> Result<(), Text> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+
+    if window.label() != "main" {
+        return Err(changed());
+    }
+    let root = desktop
+        .workspaces
+        .lock()
+        .map_err(message)?
+        .folder_mut(id)?
+        .path
+        .clone();
+    let locale = language.locale();
+    tauri::async_runtime::spawn_blocking(move || {
+        let selected = confirmed_external_file(&root, &path, |shown| {
+            let question = locale.format("terminal.external_confirm", &[("path", shown)]);
+            window
+                .dialog()
+                .message(question)
+                .parent(&window)
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    locale.text("editor.reveal_file").into(),
+                    locale.text("ui.cancel").into(),
+                ))
+                .blocking_show()
+        })?;
+        if let Some(file) = selected {
+            let status = std::process::Command::new("/usr/bin/open")
+                .arg("-R")
+                .arg(file)
+                .status()
+                .map_err(message)?;
+            if !status.success() {
+                return Err(Message::new("editor.reveal_failed").into());
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(message)?
+}
+
+#[cfg(test)]
+#[test]
+fn external_link_requires_confirmation_before_finder_selection() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let root = base.join("api");
+    fs::create_dir(&root).unwrap();
+    let path = base.join("자료 한글.png");
+    fs::write(&path, b"fixture").unwrap();
+    assert_eq!(
+        confirmed_external_file(&root, &path, |_| false).unwrap(),
+        None
+    );
+    let selected = confirmed_external_file(&root, &path, |shown| {
+        assert_eq!(shown, path.to_str().unwrap());
+        true
+    })
+    .unwrap();
+    assert_eq!(selected.as_deref(), Some(path.as_path()));
+    symlink(&path, base.join("link")).unwrap();
+    for invalid in [base.clone(), base.join("link"), base.join("missing")] {
+        assert!(confirmed_external_file(&root, &invalid, |_| true).is_err());
+    }
+    for blocked in [
+        root.join("file"),
+        "foo".into(),
+        "/tmp/../file".into(),
+        "/tmp/a\nb".into(),
+    ] {
+        assert!(confirmed_external_file(&root, &blocked, |_| panic!("invalid path")).is_err());
+    }
+}
+
 #[tauri::command]
 pub(crate) fn tree_target(
     window: tauri::Window,

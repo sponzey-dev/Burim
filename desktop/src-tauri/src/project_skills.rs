@@ -5454,6 +5454,7 @@ mod tests {
                 path: project.clone(),
                 shells: Default::default(),
                 codex: None,
+                intervals: Default::default(),
                 editor: Default::default(),
                 skills: SkillView {
                     pending: Some((7, PendingChange::Placement(change))),
@@ -5518,6 +5519,7 @@ mod tests {
                 path: project.clone(),
                 shells: Default::default(),
                 codex: None,
+                intervals: Default::default(),
                 editor: Default::default(),
                 skills: SkillView {
                     pending: Some((1, PendingChange::Placement(change))),
@@ -5744,6 +5746,7 @@ mod tests {
             path: project.clone(),
             shells: Default::default(),
             codex: None,
+            intervals: Default::default(),
             editor: Default::default(),
             skills: SkillView {
                 pending: Some((1, PendingChange::Placement(change))),

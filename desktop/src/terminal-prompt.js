@@ -62,3 +62,77 @@ export function bindCodexPromptSelection(terminal, canSelect) {
     },
   };
 }
+
+// Codex paints its own selection (SGR 7) when it owns mouse reporting.
+// Read only the contiguous highlighted run touching the live composer cursor.
+export function promptCopyText(terminal) {
+  const {buffer:{active}, cols, rows} = terminal;
+  if (!codexPromptSelection(terminal)) return;
+  const {baseY, cursorX, cursorY} = active;
+  const cell = active.getNullCell();
+  let top = cursorY, start;
+  for (; top >= 0; top--) {
+    const line = active.getLine(baseY+top);
+    const prefix = line?.translateToString(true).search(/\S/) ?? -1;
+    if (prefix >= 0 && line.getCell(prefix,cell)?.getChars() === "›" && cell.isBold()) {
+      start = prefix + 2;
+      break;
+    }
+  }
+  if (start == null) return;
+  let text = "", touches = false, lastRow = -1, lastColumn;
+  for (let y = top; y < rows-2; y++) {
+    const line = active.getLine(baseY+y);
+    if (!line || (y > top && line.translateToString(true,0,start).trim())) break;
+    for (let x = start; x < cols; x++) {
+      const glyph = line.getCell(x,cell);
+      if (!glyph?.getWidth() || !glyph.isInverse() || !glyph.getChars()) continue;
+      if (lastRow !== -1 && (y === lastRow ? lastColumn !== x : x !== start)) return;
+      if (y === cursorY && (x === cursorX || x+glyph.getWidth() === cursorX)) touches = true;
+      if (lastRow !== -1 && y !== lastRow) {
+        // Codex reserves the final column. A two-cell glyph can wrap one
+        // column earlier, leaving a single unselected space on the right.
+        const wraps = lastColumn + glyph.getWidth() > cols - 1;
+        text += "\n".repeat(y - lastRow - Number(wraps));
+      }
+      text += glyph.getChars();
+      lastRow = y;
+      lastColumn = x+glyph.getWidth();
+    }
+  }
+  if (touches && text) return text;
+}
+
+export function bindTerminalCopy(terminal, selected, canCopyPrompt, write) {
+  const {textarea} = terminal;
+  const selection = () => {
+    if (!selected() || textarea.ownerDocument.activeElement !== textarea) return;
+    if (terminal.hasSelection()) return terminal.getSelection();
+    if (canCopyPrompt()) return promptCopyText(terminal);
+  };
+  const before = event => { if (selection()) event.preventDefault(); };
+  const copy = event => {
+    const text = selection();
+    if (!text || !event.clipboardData) return;
+    event.clipboardData.setData("text/plain",text);
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  const key = event => {
+    if (!event.metaKey || event.altKey || event.ctrlKey || event.shiftKey ||
+        (event.code ? event.code !== "KeyC" : event.key?.toLowerCase() !== "c")) return;
+    const text = selection();
+    if (!text) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (!event.repeat) write(text);
+  };
+  textarea.addEventListener("beforecopy",before,true);
+  textarea.addEventListener("copy",copy,true);
+  terminal.element.addEventListener("keydown",key,true);
+  return () => {
+    textarea.removeEventListener("beforecopy",before,true);
+    textarea.removeEventListener("copy",copy,true);
+    terminal.element.removeEventListener("keydown",key,true);
+  };
+}

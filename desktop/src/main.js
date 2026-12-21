@@ -9,6 +9,8 @@ import { createTerminal } from "./terminal.js";
 import { createUpdateMonitor, createUpdatePanel } from "./update.js";
 import "@xterm/xterm/css/xterm.css";
 import { setupGitReview } from "./git-review.js";
+import { createViewer } from "./viewer.js";
+import { fileView } from "./document-preview.js";
 import { createEditor } from "./editor.js";
 import { createEditorFontSettings } from "./editor-font.js";
 import { confirmDocument, confirmTrash } from "./file-dialogs.js";
@@ -23,9 +25,13 @@ import { createWorkspaceSearch } from "./workspace-search.js";
 import { createQuickOpen } from "./quick-open.js";
 import { createConversationQuickOpen } from "./conversation-quick-open.js";
 import { setupSidebar } from "./sidebar-layout.js";
-import { workspacePanes, surface, directionButtons, fits, revealPane, adjacentPane } from "./split-view.js";
-import { layout, put, remove, leaves, show, dismiss, displayRoot, equalize, toggleZoom } from "./split-layout.js";
+import { workspacePanes, surface, directionButtons, fits, revealPane, adjacentPane, bindWorkspaceDrag } from "./split-view.js";
+import { closeSavedFiles, otherSavedFiles } from "./tab-strip.js";
+import { createWorkReview } from "./work-review.js";
+import { ClosedFiles, Locations } from "./navigation.js";
+import { layout, move, put, remove, owner, togglePin, leaves, show, dismiss, displayRoot, equalize, toggleZoom } from "./split-layout.js";
 import { captureWorkspaces, restoreWorkspaces } from "./workspace-session.js";
+import { destination as recoveryDestination } from "./recovery.js";
 import { bindMessage, bindText, renderMessage, setLocale, t } from "./i18n.js";
 import {
   addActionGroup, closeActionMenu, createActionMenu, decorateButton, describeButton, installIconHints,
@@ -122,6 +128,7 @@ workspaceSearchToggle.onclick = () => {
   element("trees").hidden = true;
   workspaceSearch.show(selected);
 };
+element("collapse-files").onclick = () => selected?.explorer.collapse();
 element("refresh-workspace-files").onclick = () => {
   if (!canOpenFolder() || !selected) return;
   const workspace = selected;
@@ -218,6 +225,7 @@ let restoring = false;
 let restoreReadFailed = false;
 const restorationFailures = [];
 let recoveredDrafts = [];
+let recoveryCopies = [];
 const recentFolders = createRecentFolders(
   element,
   () => invoke("recent_folders"),
@@ -345,6 +353,7 @@ function paintBoard() {
   const visible = new Set(leaves(displayRoot(slots)).map(slot => slot.workspace));
   outer.render(slot => slot.workspace.frame);
   for (const item of workspaces.values()) {
+    item.cancelDrag();
     const current = item === selected;
     item.tree.hidden = !current;
     item.button.setAttribute("aria-current", String(current));
@@ -363,6 +372,7 @@ function paintBoard() {
 
 function select(workspace, target = workspace?.active, focus = true) {
   closeActionMenu();
+  if (workspace !== selected) selected?.explorer.interrupt();
   if (workspace !== selected) selected?.explorer.cancelEdit();
   if (workspace !== selected) quickOpen.close();
   if (workspace !== selected && !element("file-search").hidden) closeWorkspaceSearch();
@@ -414,9 +424,11 @@ function toggleGlobalSkills() {
 function updateTab(item) {
   const name = item.name();
   item.label.textContent = name;
-  item.tab.title = item.path || name;
+  const title = [item.path || name, item.pinned && t("tabs.pinned")].filter(Boolean).join(" · ");
+  item.tab.title = title;
+  item.row.classList.toggle("pinned", !!item.pinned);
   item.row.classList.toggle("dirty", Boolean(item.dirty?.()));
-  item.tab.setAttribute("aria-label", (item.path || name) + (item.dirty?.() ? " · " + t("editor.modified") : ""));
+  item.tab.setAttribute("aria-label", title + (item.dirty?.() ? " · " + t("editor.modified") : ""));
   describeButton(item.remove, t("ui.close_item", { name: item.path || name }));
 }
 
@@ -488,7 +500,8 @@ function activate(workspace, item, focus = true) {
     return;
   }
   if (focus) item.row.scrollIntoView({ block: "nearest", inline: "nearest" });
-  workspace.explorer?.mark(item.path);
+  workspace.explorer?.reveal(item.path);
+  if (item.offset) workspace.locations.visit(item.path, item.offset(), "open");
   item.resize?.();
   if (!watched.has(workspace.id)) item.refreshDisk?.();
   if (isCurrentAgent(item) && updateAgentState(workspace, item, true)) renderAgents();
@@ -718,6 +731,51 @@ function editAgentConversationName(workspace, item) {
   });
 }
 
+function tabMenu(event, workspace, item) {
+  if (event.type === "keydown" && event.key !== "ContextMenu" &&
+      !(event.shiftKey && event.key === "F10")) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const pane = owner(workspace.layout, item);
+  if (!pane || !canOpenFolder() || composing || event.isComposing) return;
+  const menu = createActionMenu(() => item.name(), {contextTarget: item.tab});
+  function action(key, run) {
+    const button = document.createElement("button");
+    bindMessage(button, key);
+    button.onclick = () => {
+      if (!canOpenFolder() || composing || workspaces.get(workspace.id) !== workspace ||
+          owner(workspace.layout, item) !== pane) return;
+      run();
+    };
+    return button;
+  }
+  const commands = [];
+  if (["terminal", "editor", "viewer"].includes(item.kind)) {
+    commands.push(action(item.pinned ? "tabs.unpin" : "tabs.pin", () => {
+      if (!togglePin(workspace.layout, item)) return;
+      updateTab(item);
+      workspace.panes.render();
+      item.tab.focus({ preventScroll: true });
+      item.row.scrollIntoView({block:"nearest", inline:"nearest"});
+    }));
+  }
+  if (item.kind === "terminal") {
+    commands.push(action("tabs.rename", () => editTerminalName(workspace, item)));
+  }
+  addActionGroup(menu.popover, null, ...commands);
+  const reopen = action("tabs.reopen", () => reopenFile(workspace, pane));
+  reopen.disabled = !workspace.closedFiles.available;
+  const targets = otherSavedFiles(pane, item);
+  const others = action("tabs.close_others", () => closeOthers(workspace, pane, item, targets));
+  others.disabled = !targets.length;
+  addActionGroup(menu.popover, null, reopen, others);
+  document.body.append(menu.container);
+  menu.popover.addEventListener("toggle", e => {
+    if (e.newState === "closed") menu.container.remove();
+  });
+  menu.open(event);
+}
+
 function addItem(workspace, item, show = true, destination = workspace.layout.focus) {
   mountTab(item, () => select(workspace, item), () => closeItem(workspace, item));
   workspace.panes.bindDrag(item);
@@ -730,11 +788,10 @@ function addItem(workspace, item, show = true, destination = workspace.layout.fo
       if (workspace !== selected) select(workspace, item, false);
       editTerminalName(workspace, item);
     };
-    item.tab.oncontextmenu = event => {
-      event.preventDefault();
-      menu.click();
-    };
     item.row.insertBefore(menu, item.remove);
+  }
+  if (["terminal", "editor", "viewer"].includes(item.kind)) {
+    item.tab.oncontextmenu = item.tab.onkeydown = event => tabMenu(event, workspace, item);
   }
   workspace.items.push(item);
   put(workspace.layout, item, destination, show);
@@ -760,6 +817,15 @@ function newTerminal(workspace, savedTab, projectAgent, location) {
       || terminalNameTarget === item;
     if (removeItem(workspace, item, focused)) {
       void item.close()?.catch(report);
+    }
+  }, async ({ web, path, line, column, external }) => {
+    if (external) return invoke("reveal_terminal_file", { id: workspace.id, path: external });
+    if (web) return invoke("editor_preview_open_web", { url: web });
+    const active = () => receivesInput() && workspaces.get(workspace.id) === workspace;
+    const file = await openFile(workspace, path, undefined, active, error => { throw error; });
+    if (file && selected === workspace && workspace.active === file) {
+      if (line) file.revealLocation?.(line, column);
+      else if (/\.svg$/i.test(path)) file.showPreview?.();
     }
   });
   item.customName = terminalTabName(name);
@@ -1095,6 +1161,7 @@ async function openGitLine(workspace, line, current) {
   if (!valid || !active()) return false;
   const item = await openFile(workspace, path, undefined, active);
   if (!item || workspace !== selected || workspace.active !== item) return false;
+  if (!item.revealGitLine) return false;
   item.revealGitLine(line);
   return true;
 }
@@ -1105,7 +1172,7 @@ async function openSearchResult(workspace, hit, query, current) {
   if (!await invoke("editor_check_search_result", { id: workspace.id, path: hit.path, base: hit.base })) return false;
   if (!active()) return false;
   const item = await openFile(workspace, hit.path, undefined, active);
-  return active() && workspace.active === item && item?.revealSearchResult(hit, query);
+  return active() && workspace.active === item && item?.revealSearchResult?.(hit, query);
 }
 
 function showQuickOpen() {
@@ -1134,7 +1201,7 @@ async function openQuickOpenPath(workspace, path, current) {
 }
 
 async function changeTreePath(workspace, target, destination, name) {
-  const files = workspace.items.filter(item => item.kind === "editor" &&
+  const files = workspace.items.filter(item => (item.kind === "editor" || item.kind === "viewer") &&
     (item.path === target.path || item.path.startsWith(target.path + "/")));
   if (workspace.mutating || workspace.opening.size || files.some(item => item.busy())) {
     throw { key: "tree.in_use" };
@@ -1158,13 +1225,19 @@ async function changeTreePath(workspace, target, destination, name) {
       item.lockPath(true);
       locked.push(item);
     }
+    await Promise.all(files.map(item => item.flushRecovery?.()));
     if (trash) {
       await invoke("tree_trash", { target });
+      workspace.locations.relocate(target.path);
+      workspace.closedFiles.relocate(target.path);
       for (const item of files) removeItem(workspace, item, false);
       return true;
     }
     const result = await invoke("tree_move", { target, destination, name });
+    workspace.locations.relocate(target.path, result);
+    workspace.closedFiles.relocate(target.path, result);
     for (const item of files) item.moved(result + item.path.slice(target.path.length));
+    await Promise.all(files.map(item => item.flushRecovery?.()));
     for (const item of workspace.items) updateTab(item);
     return result;
   } finally {
@@ -1173,32 +1246,57 @@ async function changeTreePath(workspace, target, destination, name) {
   }
 }
 
-async function openFile(workspace, path, savedTab, active, onError = report) {
+function reopenFile(workspace, pane) {
+  if (!workspace || selected !== workspace || pane !== workspace.layout.focus ||
+      !canInput() || composing || !globalSkillsView.hidden || updateTabActive()) return;
+  void workspace.closedFiles.reopen(async path => {
+    const origin = workspace.active;
+    let failed = false;
+    let revision = workspace.lastOpen;
+    const current = () => selected === workspace && workspace.layout.focus === pane &&
+      workspace.active === origin && workspace.lastOpen === revision && canOpenFolder() &&
+      globalSkillsView.hidden && !updateTabActive();
+    const pending = openFile(workspace, path, undefined, current, error => {
+      failed = true;
+      report(error);
+    });
+    revision = workspace.lastOpen;
+    return !!(await pending) || failed;
+  }).catch(report);
+}
+
+async function openFile(workspace, path, savedTab, active, onError = report, drop) {
   if (closing || workspace.mutating || workspace.opening.has(path) || active?.() === false) return;
   const previous = workspace.items.find(item => item.path === path);
   if (previous) {
+    if (drop) move(workspace.layout, previous, drop.pane, drop.side, {fromTree:true});
     if (!savedTab) select(workspace, previous);
     return previous;
   }
   workspace.opening.add(path);
-  const destination = workspace.layout.focus;
+  const destination = drop?.pane ?? workspace.layout.focus;
   const request = ++workspace.lastOpen;
   try {
     const savedDraft = savedTab?.draft;
     const draftBase = savedDraft ? { target: savedDraft.target, base: savedDraft.base } : null;
-    const doc = await invoke("editor_open", { id: workspace.id, path, draftBase });
-    if (!workspaces.has(workspace.id)) return;
-    if (active?.() === false || !leaves(workspace.layout.root).includes(destination)) {
-      await invoke("editor_close", { id: workspace.id, documentId: doc.id });
+    const viewer = !savedDraft && fileView(path) ? await createViewer(workspace, path) : null;
+    const doc = viewer ? null : await invoke("editor_open", { id: workspace.id, path, draftBase });
+    if (workspaces.get(workspace.id) !== workspace || active?.() === false || !leaves(workspace.layout.root).includes(destination)) {
+      if (viewer) viewer.dispose();
+      else if (workspaces.get(workspace.id) === workspace) await invoke("editor_close", { id: workspace.id, documentId: doc.id });
       return;
     }
-    const item = createEditor(workspace, doc, () => updateTab(item), savedDraft,
+    const item = viewer ?? createEditor(workspace, doc, () => updateTab(item), savedDraft,
       target => openFile(workspace, target, undefined, () =>
         workspace === selected && workspace.active === item && !updateTabActive() && globalSkillsView.hidden),
       () => !workspace.frame.hidden && !document.hidden);
-    addItem(workspace, item, !savedTab && workspace === selected && request === workspace.lastOpen && globalSkillsView.hidden, destination);
+    if (drop) {
+      addItem(workspace,item,false,destination);
+      if (drop.side) move(workspace.layout, item, destination, drop.side, {fromTree:true});
+      select(workspace,item);
+    } else addItem(workspace, item, !savedTab && workspace === selected && request === workspace.lastOpen && globalSkillsView.hidden, destination);
     if (!workspace.frame.hidden) {
-      if (watched.has(workspace.id)) item.refreshDisk();
+      if (!viewer && watched.has(workspace.id)) item.refreshDisk();
       updateFileWatch();
     }
     return item;
@@ -1737,6 +1835,12 @@ function createWorkspace(folder) {
     items: [], layout: layout(), get active() { return this.layout.focus.active; },
     sequence: 0, opening: new Set(), lastOpen: 0, startingAgents: new Set(),
   };
+  workspace.cancelDrag = bindWorkspaceDrag(workspace, slots, frameSize,
+    () => !slots.zoomed && !board.hidden && !composing && canInput() && !removingRecentFolder &&
+      workspaces.get(workspace.id) === workspace,
+    (target, side) => {
+      if (show(slots, workspace, side, target)) select(workspace);
+    });
   const canSplit = side => selected && frame.hidden && fits(selected.frame, side, ...frameSize);
   const directions = directionButtons("split.workspace", side => {
     if (!canOpenFolder() || composing || !canSplit(side) || !workspaces.has(workspace.id)) return;
@@ -1748,7 +1852,9 @@ function createWorkspace(folder) {
     if (event.newState !== "open") return;
     for (const entry of directions) entry.disabled = !canSplit(entry.dataset.side);
   });
+  workspace.closedFiles = new ClosedFiles();
   workspace.panes = workspacePanes(workspace, {
+    reopen: pane => reopenFile(workspace, pane),
     create: newTerminal, setTab: setTabSelected,
     allowed: () => canOpenFolder() && !composing && workspaces.has(workspace.id),
     selected: pane => selected === workspace && workspace.layout.focus === pane,
@@ -1759,6 +1865,33 @@ function createWorkspace(folder) {
       else activate(workspace, pane.active, focus);
     },
   });
+  workspace.locations = new Locations();
+  workspace.showFolder = dir => {
+    if (workspace !== selected || !canOpenFolder()) return;
+    workspaceFilesToggle.setAttribute("aria-expanded","true");
+    gitReview.close();
+    closeWorkspaceSearch();
+    void workspace.explorer.reveal(dir,true);
+  };
+  workspace.navigate = async delta => {
+    const history = workspace.locations;
+    if (composing || history.replaying || !canOpenFolder() || selected !== workspace) return;
+    const start = history.index;
+    const origin = workspace.active;
+    const current = () => selected === workspace && workspace.active === origin && !workspace.mutating;
+    history.replaying = true;
+    try {
+      for (let entry; (entry = history.step(delta));) {
+        const file = await openFile(workspace,entry.path,undefined,current,()=>{});
+        if (file && selected === workspace && workspace.active === file) {
+          file.visit?.(entry.offset);
+          return;
+        }
+        if (!current()) break;
+      }
+      history.index = start;
+    } finally { history.replaying = false; }
+  };
   workspace.recent = new RecentFiles();
   workspace.explorer = createExplorer(tree, folder.id, path => {
     const active = () => selected === workspace && canOpenFolder() && !workspace.tree.hidden;
@@ -1766,6 +1899,14 @@ function createWorkspace(folder) {
   }, workspace.recent, (path, row) => {
     if (canOpenFolder()) gitReview.compare(workspace, path, row);
   }, {
+    bindFile(button, path) {
+      workspace.panes.bindFile(button,(pane,side,valid) => {
+        const origin = workspace.active;
+        const current = () => selected === workspace && workspace.active === origin &&
+          !workspace.tree.hidden && canOpenFolder() && !workspace.mutating && valid();
+        void openFile(workspace,path,undefined,current,report,{pane,side});
+      });
+    },
     selectedId: () => selected?.id,
     active: () => selected === workspace && canOpenFolder() && !tree.hidden && !workspace.mutating,
     terminal: target => newTerminal(workspace, undefined, undefined, target),
@@ -1785,6 +1926,13 @@ function createWorkspace(folder) {
       }
     },
   });
+  workspace.review = createWorkReview(workspace,invoke,tab => {
+    if (!workspace.items.includes(tab)) addItem(workspace,tab);
+    else select(workspace,tab);
+  }, (line,current)=>openGitLine(workspace,line,()=>selected===workspace && current()), path => {
+    const origin = workspace.active;
+    void openFile(workspace,path,undefined,() => selected===workspace && workspace.active===origin && canOpenFolder());
+  });
   setupAgents(workspace, externalBadge);
   terminal.onclick = () => {
     if (!canOpenFolder() || workspaces.get(workspace.id) !== workspace) return;
@@ -1798,11 +1946,13 @@ function createWorkspace(folder) {
   close.onclick = directClose.onclick = closeFolder;
   item.oncontextmenu = (event) => {
     event.preventDefault();
-    menu.open();
+    menu.open(event);
   };
   button.onclick = () => select(workspace);
   workspace.dispose = () => {
+    workspace.cancelDrag();
     workspace.panes.dispose();
+    workspace.review.dispose();
     workspace.explorer.dispose();
     for (const entry of workspace.items) {
       entry.dispose?.();
@@ -1829,8 +1979,9 @@ async function forgetRecentFolder(path, revision) {
   }
 }
 
-async function openWorkspace(path, revision = null) {
-  const folder = await invoke("register_folder", { path, revision });
+async function openWorkspace(path, revision = null, recover = false) {
+  const folder = recover ? await invoke("restore_folder", { path })
+    : await invoke("register_folder", { path, revision });
   let workspace = workspaces.get(folder.id);
   if (workspace) {
     select(workspace);
@@ -1848,19 +1999,64 @@ async function openWorkspace(path, revision = null) {
   }
 }
 
+async function readRecoveryCopies() {
+  try {
+    const { entries, unreadable } = await invoke("load_recovery");
+    if (unreadable) restorationFailures.push({ error: { key: "recovery.unreadable" } });
+    for (const entry of entries) {
+      const space = [...workspaces.values()].find(w => w.path === entry.root);
+      const item = space?.items.find(i => i.path === entry.path);
+      // The ordinary session already restored this exact retained draft.
+      if (recoveryDestination(entry, space?.path, item) === "duplicate") {
+        try {
+          await invoke("discard_recovery", { token: entry.token });
+          continue;
+        } catch (error) {
+          restorationFailures.push({ error });
+        }
+      }
+      recoveryCopies.push(entry);
+    }
+  } catch {
+    restorationFailures.push({ error: { key: "recovery.unreadable" } });
+  }
+}
+
+async function recoverFile(entry) {
+  let space = [...workspaces.values()].find(w => w.path === entry.root);
+  if (!space) {
+    await openWorkspace(entry.root, null, true);
+    space = [...workspaces.values()].find(w => w.path === entry.root);
+  }
+  if (!space || space.mutating) return false;
+  const item = await openFile(space, entry.path);
+  const state = recoveryDestination(entry, space.path, item);
+  if (state === "occupied" || state === "duplicate") {
+    select(space, item);
+    throw { key: "recovery.occupied" };
+  }
+  if (state !== "restore" || !await item.recover(entry)) return false;
+  select(space, item);
+  return true;
+}
+
 function renderWorkspaceRecovery() {
   const view = element("workspace-recovery");
   const items = element("workspace-recovery-items");
-  view.hidden = !restorationFailures.length && !recoveredDrafts.length;
+  view.hidden = !restorationFailures.length && !recoveredDrafts.length && !recoveryCopies.length;
+  const title = view.querySelector("summary");
+  title.dataset.i18n = recoveryCopies.length ? "recovery.title" : "workspace_restore.incomplete";
+  title.textContent = t(title.dataset.i18n);
   items.replaceChildren(...restorationFailures.map(({ path, error }) => {
     const line = document.createElement("p");
     bindText(line, () => path ? `${path} — ${renderMessage(error)}` : renderMessage(error));
     return line;
   }));
-  for (const entry of recoveredDrafts) {
+  for (const entry of [...recoveryCopies, ...recoveredDrafts]) {
+    const path = entry.token ? entry.root.replace(/\/$/, "") + "/" + entry.path : entry.path;
     const section = document.createElement("details");
     const label = document.createElement("summary");
-    bindMessage(label, "workspace_restore.recovered_draft", { path: entry.path });
+    bindMessage(label, "workspace_restore.recovered_draft", { path });
     const text = document.createElement("textarea");
     text.value = entry.draft.text;
     text.readOnly = true;
@@ -1868,12 +2064,39 @@ function renderWorkspaceRecovery() {
     const discard = document.createElement("button");
     discard.type = "button";
     bindMessage(discard, "ui.discard");
-    discard.onclick = async () => {
-      if (!canInput() || await confirmDocument(entry.path, { save: false }) !== "discard") return;
-      recoveredDrafts = recoveredDrafts.filter(draft => draft !== entry);
-      renderWorkspaceRecovery();
-    };
-    section.append(label, text, discard);
+    const error = document.createElement("p");
+    error.hidden = true;
+    async function decide(restore) {
+      if (!canOpenFolder()) return;
+      choosing = true;
+      try {
+        if (restore) {
+          if (!await recoverFile(entry)) throw { key: "recovery.unavailable" };
+        } else {
+          if (await confirmDocument(path, { save: false }) !== "discard") return;
+          if (entry.token) await invoke("discard_recovery", { token: entry.token });
+        }
+        recoveryCopies = recoveryCopies.filter(copy => copy !== entry);
+        recoveredDrafts = recoveredDrafts.filter(draft => draft !== entry);
+        renderWorkspaceRecovery();
+      } catch (detail) {
+        error.hidden = false;
+        bindMessage(error, detail?.key === "recovery.occupied" ? detail.key
+          : restore ? "recovery.unavailable" : "recovery.write_failed");
+      } finally {
+        choosing = false;
+      }
+    }
+    discard.onclick = () => decide(false);
+    section.append(label, error, text);
+    if (entry.token) {
+      const restore = document.createElement("button");
+      restore.className = "primary";
+      bindMessage(restore, "recovery.restore");
+      restore.onclick = () => decide(true);
+      section.append(restore);
+    }
+    section.append(discard);
     items.append(section);
   }
 }
@@ -1895,7 +2118,10 @@ async function restoreLastWorkspace() {
     }, (workspace, tab) => tab.kind === "terminal"
       ? newTerminal(workspace, tab)
       : openFile(workspace, tab.path, tab),
-    (workspace, item) => activate(workspace, workspace.items.includes(item) ? item : workspace.active),
+    (workspace, item) => {
+      workspace.items.forEach(updateTab);
+      activate(workspace, workspace.items.includes(item) ? item : workspace.active);
+    },
     (path, error, drafts) => {
       restorationFailures.push({ path, error });
       recoveredDrafts.push(...drafts);
@@ -1907,7 +2133,9 @@ async function restoreLastWorkspace() {
     restoreReadFailed = true;
     restorationFailures.push({ error });
   } finally {
+    await readRecoveryCopies();
     renderWorkspaceRecovery();
+    if (recoveryCopies.length) element("workspace-recovery").open = true;
     restoring = false;
     for (const surface of surfaces) surface.inert = false;
   }
@@ -2086,6 +2314,27 @@ function removeItem(workspace, item, focus) {
   return true;
 }
 
+async function finishTabClose(workspace, item, focus) {
+  await item.close?.();
+  if (removeItem(workspace, item, focus)) workspace.closedFiles.record(item);
+}
+
+async function closeOthers(workspace, pane, keep, targets) {
+  if (workspace.mutating || !canOpenFolder() || workspace !== selected) return;
+  if (targets.includes(pane.active) && otherSavedFiles(pane, keep).includes(pane.active)) {
+    select(workspace, keep);
+  }
+  closing = true;
+  try {
+    await closeSavedFiles(pane, keep, targets, item => finishTabClose(workspace, item, false));
+  } catch (error) {
+    report(error);
+  } finally {
+    closing = false;
+    focusTerminal(selected);
+  }
+}
+
 async function closeItem(workspace, item) {
   if (!canOpenFolder() || item.busy?.()) return;
   closing = true;
@@ -2102,8 +2351,7 @@ async function closeItem(workspace, item) {
       }
     }
     if (!workspace.items.includes(item)) return;
-    await item.close?.();
-    removeItem(workspace, item, true);
+    await finishTabClose(workspace, item, true);
   } catch (error) {
     report(error);
   } finally {
@@ -2127,6 +2375,7 @@ async function quitRisks(candidates) {
 }
 
 async function closeWorkspace(quit = false, workspace = selected) {
+  const locked = [];
   const sourceEditor = globalSkills.sourceViewer;
   if (closing || choosing || restoring || (!quit && !workspace) || document.querySelector("dialog[open]") ||
       (quit && sourceEditor.busy())) return;
@@ -2167,6 +2416,13 @@ async function closeWorkspace(quit = false, workspace = selected) {
         return;
       }
     }
+    for (const space of candidates) {
+      for (const item of space.items.filter(item => item.kind === "editor")) {
+        item.lockPath(true);
+        locked.push(item);
+      }
+    }
+    await Promise.all(locked.map(item => item.flushRecovery()));
     if (quit) {
       for (;;) {
         const current = await quitRisks(candidates);
@@ -2177,9 +2433,12 @@ async function closeWorkspace(quit = false, workspace = selected) {
       const session = restoreReadFailed && !workspaces.size ? null
         : captureWorkspaces(workspaces.values(), selected, kept, recoveredDrafts, slots);
       await invoke("quit", { session });
+      locked.length = 0;
     }
     else {
+      for (const item of locked) await item.retireKept();
       await invoke("close_workspace", { id: workspace.id });
+      locked.length = 0;
       workspaces.delete(workspace.id);
       workspace.dispose();
       updateTabLabels();
@@ -2195,6 +2454,7 @@ async function closeWorkspace(quit = false, workspace = selected) {
   } catch (error) {
     report(error);
   } finally {
+    for (const item of locked) item.lockPath(false);
     closing = false;
     focusTerminal(selected);
   }
@@ -2309,7 +2569,7 @@ function updateFileWatch(retry = false) {
     watched = new Set(started);
     for (const w of targets) {
       w.recent.unavailable = !watched.has(w.id);
-      if (w.recent.unavailable) w.recent.gap = true;
+      if (w.recent.unavailable) { w.recent.gap = true; w.review.gap(); }
       refreshOpenDocuments(w);
     }
     selected?.explorer.renderRecent();
@@ -2319,6 +2579,7 @@ function updateFileWatch(retry = false) {
 await listen("workspace-files-changed", ({ payload }) => {
   const workspace = routeFileEvent(workspaces, payload);
   if (!workspace) return;
+  if (payload.reset || payload.rescan) workspace.review.gap();
   if (payload.reset) {
     workspace.watchRevision = undefined;
     if (workspace === selected) gitReview.refresh();
@@ -2368,6 +2629,14 @@ window.addEventListener("keydown", (event) => {
       next.workspace.layout.focus = next.pane;
       select(next.workspace, next.pane.active);
     }
+    return;
+  }
+  if (event.metaKey && event.shiftKey && !event.ctrlKey && !event.altKey && event.code === "KeyT" &&
+      !composing && !event.isComposing && event.keyCode !== 229 && canInput() &&
+      globalSkillsView.hidden && !updateTabActive() && selected) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (!event.repeat) reopenFile(selected, selected.layout.focus);
     return;
   }
   if (event.metaKey && !event.ctrlKey && !event.altKey && event.code === "KeyP" &&

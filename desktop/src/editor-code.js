@@ -58,7 +58,7 @@ function foldMarker(open) {
   return marker;
 }
 
-export function createCodeEditor(parent, path, text, draft, changed, openLine, leaveEditor) {
+export function createCodeEditor(parent, path, text, draft, changed, openLine, leaveEditor, record) {
   const grammar = new Compartment();
   let revision = 0;
   const lock = new Compartment();
@@ -83,7 +83,12 @@ export function createCodeEditor(parent, path, text, draft, changed, openLine, l
     scrollTo: draft ? EditorView.scrollIntoView(initial.selection.main, { y: "center" }) : undefined,
     dispatchTransactions(trs, view) {
       view.update(trs);
-      if (trs.some(tr => tr.docChanged)) changed();
+      if (trs.some(tr => tr.docChanged)) {
+        changed();
+        record?.(view.state.selection.main.head, "edit");
+      } else if (trs.some(tr => tr.selection)) {
+        record?.(view.state.selection.main.head, trs.some(tr => tr.isUserEvent("select")) ? "cursor" : "jump");
+      }
     },
   });
   view.contentDOM.addEventListener("keydown", event => {
@@ -132,11 +137,11 @@ export function createCodeEditor(parent, path, text, draft, changed, openLine, l
     set readOnly(value) {
       if (value !== view.state.readOnly) view.dispatch({ effects: lock.reconfigure(locked(value)) });
     },
-    load(doc) {
+    load(doc, selection) {
       // Disk replacement is a new baseline. Undo must never resurrect an earlier disk version.
       const { anchor, head } = view.state.selection.main;
       const { scrollTop, scrollLeft } = view.scrollDOM;
-      view.setState(state(doc, { selectionStart: anchor, selectionEnd: head }, view.state.readOnly));
+      view.setState(state(doc, selection ?? { selectionStart: anchor, selectionEnd: head }, view.state.readOnly));
       void applySyntax(doc);
       view.scrollDOM.scrollTop = scrollTop;
       view.scrollDOM.scrollLeft = scrollLeft;

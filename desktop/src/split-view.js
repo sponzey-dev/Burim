@@ -1,6 +1,6 @@
 import { adjacent, bounds, displayRoot, dropSide, equalize, leaves, merge, minimum, move, owner, toggleZoom } from "./split-layout.js";
 import { addActionGroup, createActionMenu, decorateButton } from "./controls.js";
-import { bindMessage, t } from "./i18n.js";
+import { bindMessage, bindText, t } from "./i18n.js";
 import { bindNewTerminalGesture, bindPaneZoom } from "./tab-strip.js";
 
 // Scroll only the owning surface. A visible tab label can still leave the
@@ -147,10 +147,97 @@ export function fits(element, side, width, height) {
     ? element.clientWidth >= width*2+6 : element.clientHeight >= height*2+6;
 }
 
+export function workspaceDropSide(frame, x, y, frameSize) {
+  const rect = frame.getBoundingClientRect();
+  const u = (x - rect.left) / rect.width;
+  const v = (y - rect.top) / rect.height;
+  if (!(u >= 0 && u < 1 && v >= 0 && v < 1)) return;
+  const side = dropSide(u,v);
+  if (side && fits(frame,side,...frameSize)) return side;
+}
+
+const dragDistance = 6;
+
+export function bindWorkspaceDrag(workspace, slots, frameSize, allowed, drop) {
+  const {button} = workspace;
+  let cancel, suppressClick = false;
+  // A cancelled drag can still generate a click when released back on its source.
+  button.addEventListener("click", event => {
+    if (!suppressClick || !event.detail) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }, true);
+  button.onpointerdown = start => {
+    if (start.button !== 0 || start.ctrlKey || !start.isPrimary) return;
+    suppressClick = false;
+    if (cancel || !allowed() || !workspace.frame.hidden) return;
+    start.preventDefault();
+    const listeners = new AbortController();
+    const options = {signal: listeners.signal, capture: true};
+    let preview, pointer;
+    function hit(event) {
+      if (!allowed() || !workspace.frame.hidden) return;
+      const {clientX:x, clientY:y} = event;
+      const frame = document.elementFromPoint(x,y)?.closest(".workspace-frame");
+      if (!frame) return;
+      const target = leaves(slots.root).find(slot => slot.workspace.frame === frame)?.workspace;
+      if (!target) return;
+      const side = workspaceDropSide(frame,x,y,frameSize);
+      if (side) return {target,side};
+    }
+    function clear() {
+      if (preview) delete preview.target.frame.dataset.drop;
+      preview = undefined;
+    }
+    function render() {
+      if (!pointer) return;
+      clear();
+      preview = hit(pointer);
+      if (preview) preview.target.frame.dataset.drop = preview.side;
+    }
+    function stop() {
+      listeners.abort();
+      clear();
+      delete button.dataset.dragging;
+      cancel = undefined;
+    }
+    cancel = stop;
+    window.addEventListener("pointermove", event => {
+      if (event.pointerId !== start.pointerId) return;
+      if (!pointer && Math.hypot(event.clientX-start.clientX,event.clientY-start.clientY) < dragDistance) return;
+      suppressClick = true;
+      button.dataset.dragging = "";
+      pointer = event;
+      render();
+    }, options);
+    window.addEventListener("pointerup", event => {
+      if (event.pointerId !== start.pointerId) return;
+      const dest = preview && hit(event);
+      const valid = dest && dest.target === preview.target && dest.side === preview.side;
+      stop();
+      if (valid) drop(dest.target,dest.side);
+    }, options);
+    window.addEventListener("pointercancel", event => {
+      if (event.pointerId === start.pointerId) stop();
+    }, options);
+    window.addEventListener("keydown", event => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      suppressClick = true;
+      stop();
+    }, options);
+    window.addEventListener("blur", stop, {signal:listeners.signal});
+    window.addEventListener("resize", render, options);
+    document.addEventListener("scroll", render, options);
+  };
+  return () => cancel?.();
+}
+
 const paneWidth = 280;
 const paneHeight = 170;
 
-export function workspacePanes(workspace, {focus, create, selected, setTab, allowed}) {
+export function workspacePanes(workspace, {focus, create, selected, setTab, allowed, reopen}) {
   const tree = workspace.layout;
   const view = surface(workspace.panel,tree,paneWidth,paneHeight,"split.resize");
   const elements = new WeakMap();
@@ -195,11 +282,17 @@ export function workspacePanes(workspace, {focus, create, selected, setTab, allo
       if (allowed() && merge(tree,pane)) focus(tree.focus,true);
     };
     addActionGroup(menu.popover,"",maximize,balance,...directions,join);
+    const recent = document.createElement("button");
+    bindText(recent, () => t("tabs.reopen") + "  ⌘⇧T");
+    recent.setAttribute("aria-keyshortcuts", "Meta+Shift+T");
+    recent.onclick = () => reopen(pane);
+    if (reopen) addActionGroup(menu.popover, "", recent);
     menu.popover.addEventListener("beforetoggle", e => {
       if (e.newState !== "open") return;
       for (const button of directions) {
         button.disabled = !pane.active || !fits(box,button.dataset.side,paneWidth,paneHeight);
       }
+      recent.disabled = !workspace.closedFiles?.available;
       maximize.disabled = !tree.root.axis;
       balance.disabled = !tree.root.axis || Boolean(tree.zoomed);
       bindMessage(maximize, tree.zoomed ? "split.restore_pane" : "split.zoom_pane");
@@ -254,8 +347,13 @@ export function workspacePanes(workspace, {focus, create, selected, setTab, allo
   function bindDrag(item) {
     const tab = item.tab;
     bindPaneZoom(tab, () => zoom(owner(tree,item)));
+    bindDrop(tab,item);
+  }
+
+  function bindDrop(tab, item, open) {
     tab.onpointerdown = e => {
-      if (e.button !== 0 || !allowed()) return;
+      if (e.button !== 0 || e.ctrlKey || !allowed()) return;
+      if (open) e.preventDefault();
       let preview, dragging = false;
       const hit = ev => {
         const el = document.elementFromPoint(ev.clientX,ev.clientY);
@@ -270,7 +368,7 @@ export function workspacePanes(workspace, {focus, create, selected, setTab, allo
       };
       function track(ev) {
         if (ev.pointerId !== e.pointerId) return;
-        if (!dragging && Math.hypot(ev.clientX-e.clientX,ev.clientY-e.clientY) < 6) return;
+        if (!dragging && Math.hypot(ev.clientX-e.clientX,ev.clientY-e.clientY) < dragDistance) return;
         dragging = true;
         if (preview) delete preview.dataset.drop;
         const dest = hit(ev);
@@ -290,7 +388,11 @@ export function workspacePanes(workspace, {focus, create, selected, setTab, allo
         tab.addEventListener("click",suppress,{capture:true,once:true});
         setTimeout(() => tab.removeEventListener("click",suppress,true),0);
         const dest = ev.type === "pointerup" && hit(ev);
-        if (dest) splitTab(item,dest.pane,dest.side);
+        if (!dest || !allowed()) return;
+        if (open) open(dest.pane, dest.side, () =>
+          tab.isConnected && leaves(tree.root).includes(dest.pane) &&
+          (!dest.side || fits(dest.box,dest.side,paneWidth,paneHeight)));
+        else splitTab(item,dest.pane,dest.side);
       }
       function cancel(ev) {
         if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); finish(ev); }
@@ -302,5 +404,5 @@ export function workspacePanes(workspace, {focus, create, selected, setTab, allo
       window.addEventListener("keydown",cancel,true);
     };
   }
-  return {render, bindDrag, dispose:view.dispose, element: pane => elements.get(pane)};
+  return {render, bindDrag, bindFile:(button,open) => bindDrop(button,null,open), dispose:view.dispose, element: pane => elements.get(pane)};
 }

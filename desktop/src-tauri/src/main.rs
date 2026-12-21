@@ -34,6 +34,7 @@ mod plugin_alerts;
 mod project_skills;
 mod skill_window;
 mod update;
+mod recovery;
 mod workspace_session;
 // Share the on-disk Skills Manager implementation with the terminal dashboard.
 #[path = "../../../src/local.rs"]
@@ -55,6 +56,7 @@ mod watch;
 
 #[derive(Default)]
 struct Desktop {
+    recovery: std::sync::Arc<Mutex<recovery::Store>>,
     workspaces: Mutex<Workspaces>,
     agent_launch: Mutex<Option<agent_launch::Runtime>>,
     quitting: AtomicBool,
@@ -87,6 +89,7 @@ struct Workspace {
     shells: BTreeMap<u32, Shell>,
     codex: Option<codex::ManagedCodex>,
     editor: BTreeMap<u32, editor::Editor>,
+    intervals: BTreeMap<u32, std::sync::Arc<git_review::work_review::Snapshot>>,
     skills: project_skills::SkillView,
 }
 
@@ -174,6 +177,17 @@ enum TerminalEvent {
     CodexLinked,
     Ended(Option<String>),
     ShellExited,
+}
+
+#[tauri::command]
+async fn copy_terminal_selection(window: tauri::Window, text: String) -> Result<(), Text> {
+    if window.label() != "main" || text.is_empty() {
+        return Ok(());
+    }
+    tauri::async_runtime::spawn_blocking(move || skills::clipboard::copy_text(&text))
+        .await
+        .map_err(message)?
+        .map_err(message)
 }
 
 fn message(error: impl std::fmt::Display) -> Text {
@@ -542,6 +556,7 @@ impl Workspaces {
                     shells: Default::default(),
                     codex: None,
                     editor: Default::default(),
+                    intervals: Default::default(),
                     skills: Default::default(),
                 },
             );
@@ -2181,6 +2196,9 @@ fn terminal_running(desktop: State<'_, Desktop>, id: u32) -> Result<bool, Text> 
 fn close_workspace(app: AppHandle, desktop: State<'_, Desktop>, id: u32) -> Result<(), Text> {
     let (folder, label) = {
         let mut state = desktop.workspaces.lock().map_err(message)?;
+        if let Some(space) = state.folders.get(&id) {
+            desktop.recovery.lock().map_err(message)?.finish(space.editor.keys().copied())?;
+        }
         (state.folders.remove(&id), state.skill_windows.remove(&id))
     };
     if let Some(window) = label.and_then(|name| app.get_webview_window(&name)) {
@@ -2202,6 +2220,8 @@ fn quit(
             workspaces.poll_shell_exits();
             session.capture_codex(&workspaces);
             workspace_session::save(&session)?;
+            let editors = workspaces.folders.values().flat_map(|space| space.editor.keys().copied());
+            desktop.recovery.lock().map_err(message)?.finish(editors)?;
         }
         std::mem::take(&mut workspaces.folders)
     };
@@ -2352,6 +2372,11 @@ fn main() {
             register_folder,
             restore_folder,
             workspace_session::load_workspace_session,
+            workspace_session::retire_kept_draft,
+            recovery::checkpoint_editor,
+            recovery::load_recovery,
+            recovery::attach_recovery,
+            recovery::discard_recovery,
             start_terminal,
             project_conversation,
             recent_project_conversations,
@@ -2364,6 +2389,7 @@ fn main() {
             recover_codex,
             close_terminal,
             write_terminal,
+            copy_terminal_selection,
             resize_terminal,
             terminal_running,
             close_workspace,
@@ -2380,6 +2406,7 @@ fn main() {
             editor::editor_list,
             tree::tree_target,
             tree::tree_location,
+            tree::reveal_terminal_file,
             tree::tree_create,
             tree::tree_move,
             tree::tree_copy,
@@ -2387,11 +2414,13 @@ fn main() {
             editor_quick_open::editor_quick_open_paths,
             editor_quick_open::editor_quick_open_exists,
             git_review::git_review,
+            git_review::work_review::work_interval,
             editor_search::editor_search,
             editor_search::editor_cancel_search,
             editor_search::editor_check_search_result,
             file_events::watch_workspace_files,
             editor::editor_preview_image,
+            editor::editor_pdf_page,
             editor::editor_preview_open_web,
             editor::editor_open,
             editor::editor_disk,

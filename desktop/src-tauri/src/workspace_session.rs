@@ -177,7 +177,7 @@ struct RecoveredDraft {
     draft: Draft,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Draft {
     pub base: String,
@@ -234,8 +234,53 @@ pub(super) fn load_workspace_session() -> Result<Option<Session>, Text> {
         })
 }
 
+// A second window may have replaced the normal session since launch. Serialize
+// the read/modify/write with normal quits and compare the original draft.
+fn session_lock(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::create_dir_all(path.parent().unwrap())?;
+    let lock = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn retire(file: &Path, root: &Path, relative: &Path, old: &Draft) -> io::Result<()> {
+    let _guard = session_lock(file)?;
+    let Some(mut session) = read(file)? else {
+        return Ok(());
+    };
+    for space in &mut session.workspaces {
+        if space.path != root {
+            continue;
+        }
+        for tab in &mut space.tabs {
+            if let Tab::Editor { path, draft } = tab
+                && path == relative
+                && draft.as_ref() == Some(old)
+            {
+                *draft = None;
+                return write(file, &session);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(super) fn retire_kept_draft(root: PathBuf, relative: PathBuf, old: Draft) -> Result<(), Text> {
+    retire(&location()?, &root, &relative, &old).map_err(message)
+}
+
 pub(super) fn save(session: &Session) -> Result<(), Text> {
-    write(&location()?, session).map_err(|error| {
+    let path = location()?;
+    let _guard = session_lock(&path).map_err(message)?;
+    write(&path, session).map_err(|error| {
         Message::new("workspace_restore.write_failed")
             .with_text("detail", message(error))
             .into()
@@ -245,6 +290,32 @@ pub(super) fn save(session: &Session) -> Result<(), Text> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forget_only_the_exact_previously_kept_draft() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("session");
+        let original = serde_json::json!({
+            "target":"/a/x","base":"old","text":"before","selectionStart":1,"selectionEnd":1
+        });
+        let draft: Draft = serde_json::from_value(original.clone()).unwrap();
+        let data = serde_json::json!({
+            "version":1, "workspaces":[{"path":"/a","tabs":[
+                {"kind":"editor","path":"x","draft":original},
+                {"kind":"terminal","number":1}
+            ]}]
+        });
+        fs::write(&file, data.to_string()).unwrap();
+        let mut other: Draft = serde_json::from_value(original).unwrap();
+        other.text = "other".into();
+        retire(&file, Path::new("/a"), Path::new("x"), &other).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), data.to_string());
+        retire(&file, Path::new("/a"), Path::new("x"), &draft).unwrap();
+        let session = read(&file).unwrap().unwrap();
+        let tabs = &session.workspaces[0].tabs;
+        assert_eq!(tabs.len(), 2);
+        assert!(matches!(tabs[0], Tab::Editor { draft: None, .. }));
+    }
 
     #[test]
     fn unconfirmed_codex_draft_survives_without_inventing_a_thread_id() {

@@ -1,14 +1,16 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { homeDir } from "@tauri-apps/api/path";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { attachTerminalIme } from "./terminal-ime.js";
+import { bindTerminalLinks, terminalTarget } from "./terminal-links.js";
 import { bindTerminalFind } from "./terminal-find.js";
-import { bindCodexPromptSelection } from "./terminal-prompt.js";
+import { bindCodexPromptSelection, bindTerminalCopy } from "./terminal-prompt.js";
 import { bindMessage, bindText, renderMessage, t } from "./i18n.js";
 import { createCodexStatus } from "./agent-state.js";
 import { confirmCodexRetry } from "./file-dialogs.js";
 
-export function createTerminal(workspace, number, canInput, changed, shellExited) {
+export function createTerminal(workspace, number, canInput, changed, shellExited, openLink) {
   const id = workspace.id;
   const panel = document.createElement("section");
   panel.className = "terminal-panel";
@@ -17,8 +19,16 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
       <input type="search"><span role="status"></span>
       <button type="button"></button><button type="button"></button><button type="button">×</button>
     </div>
-    <div class="terminal-host"></div><div class="session-status" role="status" hidden><span></span><button></button><button></button></div>`;
-  const [launchError, findBar, host, status] = panel.children;
+    <div class="terminal-host"></div><div class="session-status" role="status" hidden><span></span><button></button><button></button></div>
+    <div class="terminal-link-error" role="alert" hidden><span></span><button type="button">×</button></div>`;
+  const [launchError, findBar, host, status, linkError] = panel.children;
+  bindMessage(linkError.lastChild, "notifications.close", undefined, "aria-label");
+  linkError.lastChild.onclick = () => { linkError.hidden = true; focus(); };
+  function reportLinkError(error) {
+    if (disposed) return;
+    bindText(linkError.firstChild, () => renderMessage(error));
+    linkError.hidden = false;
+  }
   const [text, restart, retry] = status.children;
   bindMessage(restart, "ui.shell_restart");
   bindMessage(retry, "workspace_restore.codex_retry");
@@ -51,7 +61,11 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
     retry.hidden = !canRetry;
     retry.disabled = choosingRetry;
   }
-  const codexStatus = createCodexStatus();
+  const codexStatus = createCodexStatus(event => {
+    if (event === "start" && (!run?.live || item.agent?.name !== "Codex" ||
+        item.agent.terminalId !== run.id || !item.agentObserved)) return;
+    workspace.review?.signal(item, event);
+  });
   terminal.parser.registerOscHandler(7501, payload => {
     codexStatus.update(payload);
     return true;
@@ -175,7 +189,7 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
   const defaultName = () => t("ui.terminal") + " " + number;
   const item = {
     kind: "terminal", number, panel, terminal, codexStatus, launchError, resize, focus, defaultName,
-    openFind: find.open,
+    openFind: find.open, reportLinkError,
     name: () => {
       const agent = item.agent;
       const conversationName = run?.live && agent?.terminalId === run.id ? agent?.pendingName ?? agent?.conversation?.name : null;
@@ -185,10 +199,28 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
     mount(codex, isCodexPrompt, projectAgent, location) {
       terminal.open(host);
       bindMessage(terminal.textarea, "terminal.input", undefined, "aria-label");
-      const prompt = bindCodexPromptSelection(terminal, () =>
-        visible() && canInput() && run?.live && isCodexPrompt());
+      const unbindLinks = bindTerminalLinks(terminal, workspace.path, async (target, raw) => {
+        if (!visible() || !canInput()) return;
+        try {
+          if (target?.external?.startsWith("~/")) {
+            target = terminalTarget(raw, workspace.path, await homeDir());
+            if (!visible() || !canInput()) return;
+          }
+          if (!target) return reportLinkError({ key: "editor.preview_web_blocked" });
+          linkError.hidden = true;
+          await openLink(target);
+        } catch (error) {
+          if (canInput()) reportLinkError(error);
+        }
+      });
+      const inPrompt = () => visible() && canInput() && run?.live && isCodexPrompt();
+      const prompt = bindCodexPromptSelection(terminal, inPrompt);
+      const unbindCopy = bindTerminalCopy(terminal, () => visible() && canInput(), inPrompt,
+        text => invoke("copy_terminal_selection", { text }).catch(report));
       const ime = attachTerminalIme(terminal, prompt.selectAll);
       cleanup = () => {
+        unbindCopy();
+        unbindLinks();
         ime();
         prompt.dispose();
       };
@@ -204,6 +236,7 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
       return closeRequest;
     },
     dispose() {
+      codexStatus.reset();
       disposed = true;
       observer.disconnect();
       cleanup?.();

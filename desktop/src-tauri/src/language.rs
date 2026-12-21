@@ -64,6 +64,10 @@ impl Language {
         }
     }
 
+    pub(super) fn locale(&self) -> Locale {
+        self.selection().locale
+    }
+
     fn selection(&self) -> Selection {
         *self
             .current

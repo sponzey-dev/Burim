@@ -21,6 +21,7 @@
           <div class="side-section-header">
             <button aria-expanded="true" aria-controls="trees" data-i18n="editor.workspace_files">Workspace files</button>
             <button id="git-toggle" type="button" aria-pressed="false" hidden>Git</button>
+            <button id="collapse-files" type="button" data-i18n-title="nav.collapse" data-i18n-aria="nav.collapse">⊟</button>
             <button id="refresh-workspace-files" type="button" aria-label="Refresh workspace files"></button>
             <button id="search-workspace-files" type="button" aria-pressed="false" aria-label="Search workspace files"></button>
           </div>
@@ -319,10 +320,46 @@
         </div>
       </form>
     </dialog>
+    <dialog id="file-merge" aria-labelledby="merge-title">
+      <div class="review-head">
+        <h2 id="merge-title" data-i18n="merge.title">Review changes</h2>
+        <button class="merge-prev" data-i18n="review.prev">Previous change</button>
+        <span class="merge-position"></span>
+        <button class="merge-next" data-i18n="review.next">Next change</button>
+      </div>
+      <p class="conflict-path"></p>
+      <p class="merge-warning" role="alert" hidden></p>
+      <details class="merge-previous" hidden>
+        <summary data-i18n="merge.previous">Previous result</summary>
+        <textarea readonly spellcheck="false" data-i18n-aria="merge.previous"></textarea>
+      </details>
+      <div class="review-labels"><span data-i18n="ui.your_edits">Your edits</span><span data-i18n="ui.on_disk">On disk</span></div>
+      <div class="review-grid" tabindex="0"></div>
+      <p class="merge-state" aria-live="polite"></p>
+      <div class="merge-options" hidden>
+        <button data-choice="mine" data-i18n="merge.mine">Use my edits</button>
+        <button data-choice="disk" data-i18n="merge.disk">Use disk</button>
+        <button data-choice="manual" data-i18n="merge.manual">Edit manually</button>
+        <textarea class="merge-input" data-i18n-aria="merge.manual" spellcheck="false" hidden></textarea>
+      </div>
+      <label class="merge-preview" hidden>
+        <span data-i18n="merge.preview">Merged preview</span>
+        <textarea readonly spellcheck="false"></textarea>
+      </label>
+      <div class="dialog-buttons">
+        <button value="cancel" autofocus data-i18n="ui.continue_editing">Continue editing</button>
+        <button value="merge" class="primary" disabled data-i18n="merge.save">Save merged file</button>
+      </div>
+    </dialog>
     <dialog id="file-conflict" aria-labelledby="conflict-title">
       <form method="dialog">
         <h2 id="conflict-title" data-i18n="ui.file_changed">File changed on disk</h2>
         <p class="conflict-path"></p>
+        <p class="merge-warning" role="alert" hidden></p>
+        <details class="merge-previous" hidden>
+          <summary data-i18n="merge.previous">Previous result</summary>
+          <textarea readonly spellcheck="false" data-i18n-aria="merge.previous"></textarea>
+        </details>
         <div class="conflict-versions">
           <section><h3 data-i18n="ui.your_edits">Your edits</h3><pre class="editor-version" tabindex="0"></pre></section>
           <section><h3 data-i18n="ui.on_disk">On disk</h3><pre class="disk-version" tabindex="0"></pre></section>

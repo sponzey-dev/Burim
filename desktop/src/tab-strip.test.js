@@ -35,3 +35,31 @@ test("only a primary double click on the tab label toggles its pane", async () =
   }
   assert.equal(toggles,1);
 });
+
+test("close others protects pins, drafts, busy files, processes and sibling panes", async () => {
+  const {otherSavedFiles, closeSavedFiles} = await import("./tab-strip.js");
+  const editor = () => ({kind:"editor", dirty:()=>false, busy:()=>false, lockPath() {}});
+  const keep = editor(), clean = editor(), late = editor(), moved = editor(), image = {...editor(),kind:"viewer"};
+  const pane = {items:[keep,clean,late,moved,image,{...editor(),pinned:true},
+    {...editor(),dirty:()=>true},{...editor(),busy:()=>true},{kind:"terminal"},{kind:"review"}]};
+  const sibling = {items:[editor()]};
+  const targets = otherSavedFiles(pane,keep);
+  assert.deepEqual(targets,[clean,late,moved,image]);
+  assert.deepEqual(otherSavedFiles(sibling,keep),[]);
+  const closed = [];
+  await closeSavedFiles(pane,keep,targets,async item=>{
+    closed.push(item);
+    late.dirty = () => true;
+    if (item === clean) sibling.items.push(...pane.items.splice(pane.items.indexOf(moved),1));
+  });
+  assert.deepEqual(closed,[clean,image]);
+});
+
+test("an error unlocks the file and stops the batch without touching further tabs",async () => {
+  const {closeSavedFiles} = await import("./tab-strip.js");
+  const keep = {kind:"terminal"}, locks = [];
+  const file = {kind:"editor",dirty:()=>false,busy:()=>false,lockPath:value=>locks.push(value)};
+  const pane = {items:[keep,file,{...file}]};
+  await assert.rejects(closeSavedFiles(pane,keep,pane.items.slice(1),async()=>{throw Error("failed")}),/failed/);
+  assert.deepEqual(locks,[true,false]);
+});

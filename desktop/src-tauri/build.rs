@@ -9,6 +9,9 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=CoreServices");
         println!("cargo:rerun-if-changed=src/tree_trash.m");
+        println!("cargo:rerun-if-changed=src/pdf_preview.m");
+        println!("cargo:rustc-link-lib=framework=CoreGraphics");
+        println!("cargo:rustc-link-lib=framework=ImageIO");
         cc::Build::new()
             .files([
                 "src/app_quit.m",
@@ -16,6 +19,7 @@ fn main() {
                 "src/window_appearance.m",
                 "src/file_events.m",
                 "src/tree_trash.m",
+                "src/pdf_preview.m",
             ])
             .flag("-fobjc-arc")
             .compile("burim_macos");

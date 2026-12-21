@@ -6,7 +6,7 @@ Sponzey Burim is a macOS workspace for developers who use AI coding agents acros
 
 ## Install on macOS
 
-**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.1.5_macos_arm64.dmg` and `SHA256SUMS` from the [v0.1.5 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.5).
+**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.1.6_macos_arm64.dmg` and `SHA256SUMS` from the [v0.1.6 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.6).
 
 This release uses an ad hoc signature and has no Apple notarization or verified Developer ID. macOS may block the first launch. Managed Macs can prohibit an exception.
 
@@ -22,14 +22,30 @@ This release uses an ad hoc signature and has no Apple notarization or verified 
 3. Install and sign in to Codex CLI or Claude Code separately. Run `codex` or `claude` in a workspace terminal and answer questions and approvals there. **Agents** groups sessions by project across open workspaces. Select an entry to jump to its terminal. Continue external CLI sessions in their original terminals.
 4. Right-click a project or choose **⋯ → Project skills…**. The separate window stays with that project. The × on a tab closes that item. To close the whole project, use the × next to **⋯** on its workspace row or choose **⋯ → Close workspace**.
 
+If both versions changed, press **⌘S** and use **Previous change** and **Next change** to review the edits. The preview combines changes on separate lines. For each overlap, choose **Use my edits**, **Use disk**, or **Edit manually**, then **Save merged file**. If the file changes again, expand the previous result to copy any edits you want to keep. If a restored draft has no verified original or the comparison exceeds the merge limit, review and choose between the two full versions.
+
+**Recover unsaved changes** · After an unexpected quit, expand the file path under **Recover unsaved changes**. Choose **Recover** to continue editing at the saved cursor position, or **Discard** to remove the copy. If the file moved or another draft is open, you can copy the text from the recovery panel. The original file changes only when you save.
+
+Burim temporarily stores unsaved text and selections in a folder restricted to your Mac user account. These copies can include sensitive files such as `.env`. Changes made since the last successful copy may be missing. Saving or discarding an edit clears its copy. On a normal quit you can still choose which drafts to keep.
+
+**Copy prompt text.** Press **⌘C** to copy a terminal selection. In the Codex prompt, drag to select text or use **⌘A** before copying. Burim skips Codex drafts that scroll beyond the visible input area. **Ctrl+C** still goes to the CLI.
+
+**Open terminal links.** Click a link or a path such as `src/app.py:12:3` in agent output to open the file at that line and column. Relative paths start at the workspace root. Use quotes, backticks or a Markdown link for paths with spaces. Image and PDF links reuse the matching viewer tab. HTTP and HTTPS links open in your default browser. For absolute paths and `~/` files outside the workspace, confirm the full path to reveal the file in Finder.
+
 ### Split workspaces and tabs
 
-- **Show projects side by side.** Open two folders. In the **⋯** menu of the project currently out of view, choose **Open workspace to the right** or another direction. Clicking a project already on screen focuses its pane. Clicking a hidden project replaces only the focused pane.
+- **Show projects side by side.** Drag an open project that is off screen from the sidebar to an edge of the project you want to split. The highlighted half shows where it will appear. Drop in the center or press Esc to cancel. Restore a maximized workspace first. Alternatively, in the **⋯** menu of the project currently out of view, choose **Open workspace to the right** or another direction. Clicking a project already on screen focuses its pane. Clicking a hidden project replaces only the focused pane.
 - **Split within a project.** Choose a direction from **◫** in the tab bar or drag a tab to a pane edge. Splitting a lone tab creates an empty pane. Drag tabs between groups in the same project or choose **◫ → Merge this group**.
 - **Maximize and restore.** Double-click a tab label or choose **◫ → Maximize this pane** to fill just its workspace. Double-click again or use **❐** to return. Use **⛶** in the split header to maximize a whole workspace. You can restore the two levels independently.
 - **Move between panes.** Hold **⌘⌥** and press an arrow key to focus a neighboring pane. The file tree follows you across projects. Navigation skips panes hidden by a maximized view.
 - **Distribute evenly.** Use **⊞** in the split header for workspaces or **◫ → Distribute panes evenly** within one workspace. Restore the relevant level before distributing it. After a normal quit, Burim keeps the adjusted layout and clears temporary maximization.
 - **Resize and return.** Drag a divider or focus it and use the arrow keys. Scroll inside a split if the window gets too small. The **×** in the split header hides the workspace and keeps its tasks running. The sidebar **×** closes the workspace. After a normal quit, Burim restores both layouts and their selections.
+
+### Manage tabs
+
+- Right-click a terminal, agent or file tab and choose **Pin tab** to keep it at the front of its pane. Choose **Unpin tab** to release it. Restored tabs keep their pins after a normal quit. You can still close a pinned tab with ×. A terminal tab closes when its main shell exits.
+- Right-click the tab to keep and choose **Close other saved files in this pane**. This closes other saved files and read-only viewers in that pane. Pinned tabs, unsaved edits, files being saved, terminals, agents and comparisons stay open.
+- Press **⌘⇧T** or choose **◫ → Reopen closed file** to open the last file closed in this project. Repeat to work back through earlier files. Burim reuses an existing tab with its edits or reads the latest file on disk. Discarded drafts stay discarded. Closing the project clears this history.
 
 ### Open files and search
 
@@ -51,6 +67,12 @@ The source editor highlights these formats without a language server or extra se
 - Rust, Dart, Go, C, C++, C#, Java, Kotlin, Swift, PHP, Ruby
 
 When you open a script without a file extension, Burim checks its first line for a Python or shell interpreter such as `#!/usr/bin/env python3` or `#!/bin/zsh`. It treats `.h` as C and `.hpp` as C++. Unrecognized formats open as plain text.
+
+**Navigate files.** Opening a file reveals its path in the tree. Click an ancestor above the editor to locate that folder. Use ← and → to revisit edit positions in the same project. Drag a file into the middle of a pane to open it there, or onto an edge to split the pane. An existing tab moves with its draft. Use **Collapse all folders** to fold the tree.
+
+**Preview documents.** Read-only tabs support PNG, JPEG, GIF and WebP up to 8 MiB and unencrypted PDF up to 32 MiB. Zoom, return to 100%, fit to the pane or turn PDF pages. Use **Preview** in SVG, CSV and JSON editors to view unsaved changes. SVG previews block scripts and external references.
+
+**Review work.** Burim starts comparisons automatically when Codex reports explicit task boundaries. To choose your own interval, click **Compare from now**, wait for the button to become available and begin work. Click **Finish comparison** to compare the two versions on disk side by side. Use **Review changes during work** to switch between intervals and files. Concurrent edits by other tools are included. Line totals exclude files with missing baselines, binary content or exceeded limits. Closing the workspace clears its comparisons.
 
 Expand **Workspace files → Recent changes** to see up to 100 paths in the current project, most recently detected first. A mint dot marks these files in the tree. Click a path to open its source or **Diff** to review its current Git changes. You can review a deleted file if Git still has a comparison for it.
 
@@ -85,6 +107,15 @@ Run `codex` or `claude` without arguments in Burim’s built-in zsh to continue 
 **Profiles and plugins.** Personal and Work keep separate repositories, recent folders, and plugin settings. Use **Plugins** to register a trusted local package such as the [project tags example](plugins/project-tags/README.md).
 
 ## Release history
+
+### [v0.1.6](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.6)
+
+- After an unexpected quit, recover unsaved files and cursor positions from **Recover unsaved changes**. Temporary copies are local to your Mac user account and can include sensitive text such as `.env`. Changes since the last successful copy may be missing.
+- When you and an agent edit the same file, press **⌘S** to compare changes by line. Preview edits to separate lines together, resolve overlaps individually, and confirm the result before saving.
+- Review file changes side by side for a time interval you choose or for a task whose start and end Codex reports. Changes from other tools during that interval can also appear.
+- Click file paths and web links in terminal output. Open images and PDFs in read-only tabs and preview SVG, CSV, and JSON edits. Copy visible Codex prompt selections with **⌘C**.
+- Drag projects and files to pane edges to split the view. Pin tabs, close other saved files in a pane, or press **⌘⇧T** to reopen a closed file. Use the path above the editor to navigate folders and return to earlier edit positions.
+- Right-click menus open at the pointer and stay inside the window.
 
 ### [v0.1.5](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.5)
 

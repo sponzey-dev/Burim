@@ -14,3 +14,27 @@ export function bindPaneZoom(tab, toggle) {
     toggle();
   });
 }
+
+function savedFile(item) {
+  return (item.kind === "editor" || item.kind === "viewer") &&
+    !item.pinned && !item.dirty() && !item.busy();
+}
+
+export function otherSavedFiles(pane, keep) {
+  if (!pane.items.includes(keep)) return [];
+  return pane.items.filter(item => item !== keep && savedFile(item));
+}
+
+export async function closeSavedFiles(pane, keep, targets, close) {
+  // Never add a new tab to an already displayed menu's set of candidates.
+  for (const item of targets) {
+    if (!pane.items.includes(keep)) break;
+    if (item === keep || !pane.items.includes(item) || !savedFile(item)) continue;
+    item.lockPath(true);
+    try {
+      await close(item);
+    } finally {
+      if (pane.items.includes(item)) item.lockPath(false);
+    }
+  }
+}

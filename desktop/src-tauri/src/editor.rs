@@ -79,6 +79,8 @@ mod tests {
         let doc = restored
             .open_document(&folder, file, 2, Some((&target, &first.base)))
             .unwrap();
+        assert_eq!(serde_json::to_value(&doc).unwrap()["baseMatches"], false);
+        assert_eq!(serde_json::to_value(&first).unwrap()["baseMatches"], true);
         assert!(
             matches!(restored.save(doc.id, "draft\n", None, false).unwrap(), Change::Conflict { disk } if disk == "external\r\n")
         );
@@ -248,6 +250,8 @@ pub(super) struct Opened {
     path: PathBuf,
     pub(super) text: String,
     target: PathBuf,
+    #[serde(rename = "baseMatches")]
+    base_matches: bool,
     base: String,
 }
 
@@ -298,6 +302,10 @@ impl Editor {
             path: document.relative.clone(),
             text: document.text.replace("\r\n", "\n"),
             target: document.path.clone(),
+            base_matches: self
+                .restored_base
+                .as_ref()
+                .is_none_or(|base| base == &self.original_base),
             base: self
                 .restored_base
                 .clone()
@@ -484,6 +492,70 @@ fn preview_image_checks_workspace_and_image_bytes() {
     assert!(image_data(&root, &outside.path().join("external.png")).is_none());
 }
 
+#[cfg(target_os = "macos")]
+fn pdf_page(root: &Path, path: &Path, number: u32) -> Option<(String, u32)> {
+    const MAX_PDF: u64 = 32 * 1024 * 1024;
+    let target = document::resolve(root, path).ok()?;
+    let file = open_project_file(&target).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_PDF || number == 0 {
+        return None;
+    }
+    let mut data = Vec::new();
+    file.take(MAX_PDF + 1).read_to_end(&mut data).ok()?;
+    if data.len() as u64 > MAX_PDF || !data.starts_with(b"%PDF-") {
+        return None;
+    }
+    unsafe extern "C" {
+        fn burim_pdf_page(
+            data: *const u8,
+            size: usize,
+            page: u32,
+            out: *mut *mut u8,
+            count: *mut u32,
+        ) -> usize;
+    }
+    let mut out = std::ptr::null_mut();
+    let mut count = 0;
+    // Core Graphics uses the borrowed slice synchronously. Only the malloc'ed
+    // PNG crosses the boundary, and is freed before returning to the webview.
+    unsafe {
+        let len = burim_pdf_page(data.as_ptr(), data.len(), number, &mut out, &mut count);
+        if len == 0 || out.is_null() {
+            return None;
+        }
+        let encoded = STANDARD.encode(std::slice::from_raw_parts(out, len));
+        libc::free(out.cast());
+        Some((format!("data:image/png;base64,{encoded}"), count))
+    }
+}
+
+#[tauri::command]
+pub(super) async fn editor_pdf_page(
+    window: tauri::Window,
+    desktop: State<'_, Desktop>,
+    id: u32,
+    path: PathBuf,
+    page: u32,
+) -> Result<Option<(String, u32)>, Text> {
+    if window.label() != "main" {
+        return Ok(None);
+    }
+    let root = desktop
+        .workspaces
+        .lock()
+        .map_err(message)?
+        .folder_mut(id)?
+        .path
+        .clone();
+    #[cfg(target_os = "macos")]
+    return tauri::async_runtime::spawn_blocking(move || pdf_page(&root, &path, page))
+        .await
+        .map_err(message);
+    #[cfg(not(target_os = "macos"))]
+    Ok(None)
+}
+
 #[tauri::command]
 pub(super) async fn editor_preview_image(
     desktop: State<'_, Desktop>,
@@ -623,6 +695,9 @@ pub(super) fn editor_close(
 ) -> Result<(), Text> {
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let editor = &mut workspaces.folder_mut(id)?.editor;
+    if editor.contains_key(&document_id) {
+        desktop.recovery.lock().map_err(message)?.finish([document_id])?;
+    }
     editor
         .remove(&document_id)
         .ok_or(Message::new("error.file_closed"))?;

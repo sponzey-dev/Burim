@@ -1,3 +1,7 @@
+import { createReview } from "./file-merge.js";
+import { renderMerge } from "./merge-dialog.js";
+import { renderMessage, t } from "./i18n.js";
+
 function choose(dialog) {
   dialog.returnValue = "cancel";
   dialog.showModal();
@@ -44,5 +48,67 @@ export async function saveWithConflict(path, text, commit) {
     if (decision === "cancel") return null;
     reviewed = result.disk;
     loadDisk = decision === "disk";
+  }
+}
+
+async function askWorkspace({ path, text, original, disk, review, changed, previous, failure }) {
+  const dialog = document.getElementById(review ? "file-merge" : "file-conflict");
+  const warning = dialog.querySelector(".merge-warning");
+  const retained = dialog.querySelector(".merge-previous");
+  const prior = retained.querySelector("textarea");
+  dialog.querySelector(".conflict-path").textContent = path;
+  warning.textContent = [
+    failure && renderMessage(failure),
+    changed && t("merge.changed"),
+    !review && t(original == null ? "merge.no_base" : "merge.large"),
+  ].filter(Boolean).join("\n");
+  warning.hidden = !warning.textContent;
+  retained.hidden = previous == null;
+  retained.open = false;
+  prior.value = previous ?? "";
+  if (!review) {
+    dialog.querySelector(".editor-version").textContent = text;
+    dialog.querySelector(".disk-version").textContent = disk;
+  }
+  const decision = choose(dialog);
+  const cleanup = review && renderMerge(dialog, review);
+  dialog.scrollTop = 0;
+  try {
+    return await decision;
+  } finally {
+    cleanup?.();
+    prior.value = "";
+    retained.hidden = warning.hidden = true;
+    if (!review) {
+      dialog.querySelector(".editor-version").textContent = "";
+      dialog.querySelector(".disk-version").textContent = "";
+    }
+  }
+}
+
+// Never advance the editor's accepted baseline here. Only a successful native
+// save/load can do that. The exact raw disk string is the approval token.
+export async function saveWorkspaceFile(path, text, original, commit, ask = askWorkspace) {
+  let change = { text, reviewed: null, loadDisk: false };
+  let state;
+  for (;;) {
+    try {
+      const result = await commit(change);
+      if (result.event === "saved") return result;
+      state = {
+        path, text, original, disk: result.disk, changed: !!state,
+        previous: state?.review?.result() ?? state?.previous,
+        review: createReview(original, text, result.disk),
+      };
+    } catch (detail) {
+      const failure = { key: "editor.save_failed", args: { path, detail } };
+      if (!state) throw failure;
+      state.failure = failure;
+    }
+    const decision = await ask(state);
+    const candidate = state.review ? state.review.result() : text;
+    if (state.review ? decision !== "merge" || candidate == null
+      : decision !== "save" && decision !== "disk") return null;
+    change = { text: candidate, reviewed: state.disk, loadDisk: decision === "disk" };
   }
 }

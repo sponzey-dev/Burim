@@ -1,4 +1,6 @@
 use crate::{Desktop, editor};
+#[path = "work_review.rs"]
+pub(super) mod work_review;
 use git2::{Delta, DiffDelta, FileMode, Patch, Repository, StatusOptions};
 use std::io::Read;
 
@@ -231,10 +233,14 @@ fn compare(
     // A line number in the index is not necessarily a disk line number.
     let current = !deleted && (!staged || disk(root, path).is_ok_and(|d| d == after));
     let base = current.then(|| editor::digest(new_text));
+    compare_buffers(&before, &after, base)
+}
+
+fn compare_buffers(before: &[u8], after: &[u8], base: Option<String>) -> ReadResult<Comparison> {
     let patch = Patch::from_buffers(
-        &before,
+        before,
         None,
-        &after,
+        after,
         None,
         Some(git2::DiffOptions::new().force_text(true)),
     )

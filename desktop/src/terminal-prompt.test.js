@@ -36,3 +36,44 @@ test("Codex prompt selection uses the live composer and leaves the host clipboar
   prompt.dispose();
   terminal.dispose();
 });
+
+test("copy reads only the inverse selection at the live Codex cursor, not output or hints", async () => {
+  const { promptCopyText } = await import("./terminal-prompt.js");
+  const term = new xterm.Terminal({cols:40,rows:10});
+  const draw = s => new Promise(r=>term.write(s,r));
+  await draw("\x1b[?1049h\x1b[?1002h\x1b[7mold output\x1b[0m\x1b[5;1H\x1b[1m›\x1b[0m sample \x1b[7m한글 text\x1b[0m");
+  assert.equal(promptCopyText(term),"한글 text");
+  await draw("\x1b[6;3H\x1b[7m두 번째\x1b[0m");
+  assert.equal(promptCopyText(term),"한글 text\n두 번째");
+  await draw("\x1b[5;10H\x1b[0K\x1b[6;1H\x1b[0K\x1b[5;10H");
+  assert.equal(promptCopyText(term),undefined);
+  await draw("\x1b[?1049l");
+  assert.equal(promptCopyText(term),undefined);
+  term.dispose();
+});
+
+test("Command+C handles a Korean key layout and native copy, leaves Ctrl+C alone",async () => {
+  const {bindTerminalCopy} = await import("./terminal-prompt.js");
+  const element = new EventTarget(), textarea = new EventTarget();
+  textarea.ownerDocument = {activeElement:textarea};
+  const writes = [];
+  let selected = true;
+  const release = bindTerminalCopy({element,textarea,hasSelection:()=>true,getSelection:()=>"한글"},()=>selected,()=>false,s=>writes.push(s));
+  const key = metaKey => element.dispatchEvent(Object.assign(new Event("keydown",{cancelable:true}),
+    {code:"KeyC",key:"ㅊ",metaKey,ctrlKey:!metaKey}));
+  assert.equal(key(true),false);
+  assert.equal(key(false),true);
+  textarea.dispatchEvent(Object.assign(new Event("copy"),{clipboardData:{setData:(_,s)=>writes.push(s)}}));
+  selected=false;
+  assert.equal(key(true),true);
+  release();
+  assert.deepEqual(writes,["한글","한글"]);
+});
+
+test("a wide Korean glyph wrapping before the Codex margin is not a newline", async () => {
+  const { promptCopyText } = await import("./terminal-prompt.js");
+  const term = new xterm.Terminal({cols:14,rows:10});
+  await new Promise(done => term.write("\x1b[?1049h\x1b[?1002h\x1b[4;1H\x1b[1m›\x1b[0m \x1b[7m12345678한\x1b[5;3H글\x1b[6;3H새 줄\x1b[0m", done));
+  assert.equal(promptCopyText(term), "12345678한글\n새 줄");
+  term.dispose();
+});

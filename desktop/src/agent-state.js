@@ -1,6 +1,11 @@
 const startupRequests = new Set(["startup/trust", "startup/hooks", "startup/update"]);
 
-export function createCodexStatus() {
+export function createCodexStatus(onTask = () => {}) {
+  let working = false;
+  function finish(reason) {
+    if (working) onTask(reason);
+    working = false;
+  }
   const records = new Map();
   let sequence = 0;
   let awaitingRepaint = false;
@@ -49,6 +54,10 @@ export function createCodexStatus() {
           endRequest(id);
           return;
         }
+        if (state === "working") {
+          if (!working) onTask("start");
+          working = true;
+        } else finish(state === "done" ? "done" : "interrupted");
         if (state !== "working") {
           for (const key of records.keys()) endRequest(key);
         } else endRequest("");
@@ -72,7 +81,7 @@ export function createCodexStatus() {
       }
       return status && screen.state !== "blocked" ? status : screen;
     },
-    reset() { records.clear(); awaitingRepaint = false; },
+    reset() { finish("interrupted"); records.clear(); awaitingRepaint = false; },
   };
 }
 

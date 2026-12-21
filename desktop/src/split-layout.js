@@ -59,27 +59,51 @@ export function dismiss(tree, workspace) {
   if (tree.zoomed === slot || !tree.root?.axis) delete tree.zoomed;
 }
 
-export function show(tree, workspace, side) {
-  const existing = leaves(tree.root).find(p => p.workspace === workspace);
+export function show(tree, workspace, side, beside) {
+  const slots = leaves(tree.root);
+  const existing = slots.find(p => p.workspace === workspace);
+  // A drop names a specific workspace. Never redirect a stale drop to the focused slot.
+  const target = beside ? slots.find(p => p.workspace === beside) : tree.focus;
+  if (beside && (!target || existing || tree.zoomed || !["left","right","top","bottom"].includes(side))) {
+    return false;
+  }
   if (tree.zoomed && tree.zoomed !== existing) delete tree.zoomed;
   if (existing) tree.focus = existing;
   else if (!tree.root) tree.root = tree.focus = {workspace};
-  else if (side && tree.focus.workspace) {
+  else if (side && target.workspace) {
     const next = {workspace};
-    split(tree, tree.focus, side, next);
+    split(tree, target, side, next);
     tree.focus = next;
   } else tree.focus.workspace = workspace;
+  return true;
 }
 
 export function owner(tree, item) {
   return leaves(tree.root).find(p => p.items.includes(item));
 }
 
+// Keep the same objects (including live processes and editor buffers) and
+// preserve relative order within both groups.
+export function pinsFirst(items) {
+  return items.sort((a,b) => Number(!!b.pinned) - Number(!!a.pinned));
+}
+
+export function togglePin(tree, item) {
+  const pane = owner(tree, item);
+  if (!pane) return false;
+  item.pinned = !item.pinned;
+  pinsFirst(pane.items);
+  return true;
+}
+
 export function put(tree, item, destination = tree.focus, activate = true) {
   const previous = owner(tree, item);
   const target = previous ?? destination;
   if (!leaves(tree.root).includes(target)) return false;
-  if (!previous) target.items.push(item);
+  if (!previous) {
+    target.items.push(item);
+    if (item.pinned) pinsFirst(target.items);
+  }
   if (activate || !target.active) target.active = item;
   if (activate) {
     if (tree.zoomed !== target) delete tree.zoomed;
@@ -92,6 +116,7 @@ export function merge(tree, source) {
   const target = neighbor(tree.root, source);
   if (!target) return false;
   target.items.push(...source.items);
+  pinsFirst(target.items);
   if (tree.focus === source) {
     tree.focus = target;
     if (source.active) target.active = source.active;
@@ -111,7 +136,7 @@ export function remove(tree, item) {
   return true;
 }
 
-export function move(tree, item, target, side) {
+export function move(tree, item, target, side, {fromTree = false} = {}) {
   const source = owner(tree, item);
   if (!source || !leaves(tree.root).includes(target) || (!side && source === target)) return false;
   if (side) {
@@ -119,7 +144,14 @@ export function move(tree, item, target, side) {
     const next = pane();
     split(tree, target, side, next);
     tree.focus = next;
-    if (source === target && source.items.length === 1) return true;
+    if (source === target && source.items.length === 1) {
+      // Tab splitting leaves a new empty pane. An explicit file drop names
+      // the pane that must contain the file, even when it was the only tab.
+      if (!fromTree) return true;
+      source.items.pop();
+      source.active = undefined;
+      return put(tree, item, next);
+    }
     target = next;
   }
   remove(tree, item);
