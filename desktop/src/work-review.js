@@ -1,3 +1,4 @@
+import { fileTool } from "./controls.js";
 import { bindMessage, t } from "./i18n.js";
 
 // One row per aligned pair. Separate hunks must never be paired together.
@@ -85,16 +86,21 @@ export function createWorkReview(workspace, invoke, show, jump, openCurrent) {
   const runs=[], active=new Map();
   let sequence=0, chosen, tab, disposed=false;
   const manual=Symbol();
-  const box=node("div",null,"review-control");
-  const start=button("start",()=>signal(manual,active.has(manual)?"done":"start"));
-  const open=button("open",()=>display(runs.at(-1)));
-  box.append(start,open);
-  workspace.tree.prepend(box);
+  const start=node("button"), open=node("button");
+  start.onclick=()=>signal(manual,active.has(manual)?"done":"start");
+  open.onclick=()=>display(runs.at(-1));
+  fileTool(open,"history",()=>t("review.open"));
+  function updateControls() {
+    const run=active.get(manual);
+    const icon=run?.starting ? "pending" : run ? "finish" : "start";
+    start.disabled=!!run?.starting;
+    start.setAttribute("aria-busy",String(start.disabled));
+    fileTool(start,icon,()=>t("review."+icon));
+    open.disabled=!runs.length;
+  }
   function render() {
     if (disposed) return;
-    start.disabled = !!active.get(manual)?.starting;
-    bindMessage(start,active.has(manual)?"review.finish":"review.start");
-    open.disabled=!runs.length;
+    updateControls();
     if (!tab || !chosen) return;
     const run=chosen;
     const {panel}=tab;
@@ -172,8 +178,8 @@ export function createWorkReview(workspace, invoke, show, jump, openCurrent) {
     }).finally(()=>{
       if (action==="start") run.starting=false;
       if (revision===run.revision) run.pending=false;
-      start.disabled = !!active.get(manual)?.starting;
       if (chosen===run) render();
+      else if (!disposed) updateControls();
     });
     if (chosen===run) render();
   }
@@ -202,12 +208,8 @@ export function createWorkReview(workspace, invoke, show, jump, openCurrent) {
     }
     if (source===manual && event!=="start") display(run);
     else if (!chosen || chosen===run) render();
-    else {
-      start.disabled = !!active.get(manual)?.starting;
-      bindMessage(start,active.has(manual)?"review.finish":"review.start");
-      open.disabled=false;
-    }
+    else updateControls();
   }
   render();
-  return {signal, gap(){for(const r of active.values())r.gap=true;},dispose(){disposed=true;active.clear();runs.length=0;}};
+  return {controls:[start,open],signal, gap(){for(const r of active.values())r.gap=true;},dispose(){disposed=true;active.clear();runs.length=0;}};
 }

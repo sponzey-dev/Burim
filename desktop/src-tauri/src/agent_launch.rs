@@ -1020,6 +1020,11 @@ fn claude_hook() {
     // Serialize switches in one terminal. A late Stop/SessionEnd must not
     // promote the conversation that was active before a /resume.
     let target = live_hook_target();
+    // A delayed hook can outlive its tracked foreground process. Do not
+    // treat it as an untracked launch and overwrite a newer conversation.
+    if target.is_none() && env::var_os(CLAUDE_OWNER).is_some() {
+        return;
+    }
     let _guard = target
         .as_ref()
         .and_then(|(path, _)| lock_history(path).ok());

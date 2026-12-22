@@ -26,15 +26,15 @@ import { createQuickOpen } from "./quick-open.js";
 import { createConversationQuickOpen } from "./conversation-quick-open.js";
 import { setupSidebar } from "./sidebar-layout.js";
 import { workspacePanes, surface, directionButtons, fits, revealPane, adjacentPane, bindWorkspaceDrag } from "./split-view.js";
-import { closeSavedFiles, otherSavedFiles } from "./tab-strip.js";
+import { bindMiddleClickClose, closeSavedFiles, otherSavedFiles } from "./tab-strip.js";
 import { createWorkReview } from "./work-review.js";
 import { ClosedFiles, Locations } from "./navigation.js";
 import { layout, move, put, remove, owner, togglePin, leaves, show, dismiss, displayRoot, equalize, toggleZoom } from "./split-layout.js";
 import { captureWorkspaces, restoreWorkspaces } from "./workspace-session.js";
 import { destination as recoveryDestination } from "./recovery.js";
-import { bindMessage, bindText, renderMessage, setLocale, t } from "./i18n.js";
+import { bindMessage, bindText, renderMessage, setLocale, t, translateTree } from "./i18n.js";
 import {
-  addActionGroup, closeActionMenu, createActionMenu, decorateButton, describeButton, installIconHints,
+  addActionGroup, closeActionMenu, createActionMenu, decorateButton, describeButton, fileTool, fitFileTools, installIconHints,
 } from "./controls.js";
 
 const element = (id) => document.getElementById(id);
@@ -52,8 +52,6 @@ for (const [id, icon, key, shortcut] of [
   ["open", "add", "ui.open_folder", "⌘O"],
   ["open-empty", "folder", "ui.open_folder", "⌘O"],
   ["new-terminal", "add", "ui.new_terminal"],
-  ["refresh-workspace-files", "refresh", "editor.files_refresh"],
-  ["search-workspace-files", "search", "file_search.open"],
   ["recent-toggle", "recent", "ui.recent_folders"],
   ["recent-cancel", "close", "ui.close_recent"],
 ]) {
@@ -77,8 +75,15 @@ const quickOpen = createQuickOpen(element("quick-open"), invoke, openQuickOpenPa
 const workspaceFilesToggle = document.querySelector('[aria-controls="trees"]');
 const workspaceSearchToggle = element("search-workspace-files");
 const gitToggle = element("git-toggle");
-bindMessage(gitToggle, "git.open", {}, "title");
-bindMessage(gitToggle, "git.open", {}, "aria-label");
+for (const [id, icon, key] of [
+  ["new-file", "file", "tree.file"],
+  ["new-folder", "folder", "tree.folder"],
+  ["refresh-workspace-files", "refresh", "editor.files_refresh"],
+  ["collapse-files", "collapse", "nav.collapse"],
+  ["search-workspace-files", "search", "file_search.open"],
+  ["git-toggle", "branch", "git.open"],
+]) fileTool(element(id), icon, () => t(key));
+fitFileTools(workspaceFilesToggle, element("review-tools"), element("file-tools"), () => t("editor.more_files"));
 const gitReview = setupGitReview({
   toggle: gitToggle, list: element("git-changes"), tree: element("trees"), invoke,
   current: () => selected, openLine: openGitLine,
@@ -102,7 +107,10 @@ gitToggle.onclick = () => {
 function closeWorkspaceSearch() {
   workspaceSearch.close();
   workspaceSearchToggle.setAttribute("aria-pressed", "false");
-  element("trees").hidden = workspaceFilesToggle.getAttribute("aria-expanded") === "false";
+  const trees = element("trees");
+  const wasHidden = trees.hidden;
+  trees.hidden = workspaceFilesToggle.getAttribute("aria-expanded") === "false";
+  if (wasHidden && !trees.hidden) gitReview.changed();
 }
 for (const header of document.querySelectorAll(".side-section button[aria-controls][aria-expanded]")) {
   const content = element(header.getAttribute("aria-controls"));
@@ -138,12 +146,22 @@ element("refresh-workspace-files").onclick = () => {
     if (ok && selected === workspace && watched.size < fileWatchTargets.length) updateFileWatch(true);
   });
 };
-function workspaceRootMenu(event) {
-  if (event.type === "keydown" && event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
-  if (!selected || event.isComposing || !canOpenFolder()) return;
+function showFileTree() {
   workspaceFilesToggle.setAttribute("aria-expanded", "true");
   gitReview.close();
   closeWorkspaceSearch();
+}
+for (const id of ["new-file", "new-folder"]) {
+  element(id).onclick = () => {
+    if (!selected || composing || !canOpenFolder()) return;
+    showFileTree();
+    selected.explorer.create(id === "new-folder");
+  };
+}
+function workspaceRootMenu(event) {
+  if (event.type === "keydown" && event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+  if (!selected || event.isComposing || !canOpenFolder()) return;
+  showFileTree();
   selected.explorer.rootMenu(event);
 }
 workspaceFilesToggle.addEventListener("contextmenu", workspaceRootMenu);
@@ -318,7 +336,8 @@ async function readActivity() {
           if (agent?.save?.canAssign && item.agent.probe?.revision !== agent.save.revision) {
             void probeAfterResume(workspace, item).catch(() => {});
           }
-          if (item.recovery && item.agent?.conversation?.id === item.recovery) {
+          if (item.recovery && (item.agent?.conversation?.id === item.recovery ||
+              (item.agent?.save?.state === "failed" && item.agent.save.id === item.recovery))) {
             delete item.recovery;
             item.launchError.hidden = true;
           }
@@ -384,6 +403,9 @@ function select(workspace, target = workspace?.active, focus = true) {
   const switched = selected !== workspace;
   selected = workspace;
   if (switched) {
+    const tools = element("review-tools");
+    tools.replaceChildren(...(workspace?.review.controls ?? []));
+    translateTree(tools);
     gitReview.refresh();
     workspace?.explorer.renderRecent();
     if (workspace && fileWatchTargets.includes(workspace)) void workspace.explorer.changed([], true);
@@ -533,6 +555,7 @@ function mountTab(item, onSelect, onClose) {
   Object.assign(item, { row, tab, label, remove });
   tab.onclick = () => onSelect();
   remove.onclick = () => onClose();
+  bindMiddleClickClose(row, onClose);
   row.append(tab, remove);
   updateTab(item);
 }
@@ -1896,8 +1919,8 @@ function createWorkspace(folder) {
   workspace.explorer = createExplorer(tree, folder.id, path => {
     const active = () => selected === workspace && canOpenFolder() && !workspace.tree.hidden;
     if (active()) void openFile(workspace, path, undefined, active);
-  }, workspace.recent, (path, row) => {
-    if (canOpenFolder()) gitReview.compare(workspace, path, row);
+  }, workspace.recent, (path, row, badge) => {
+    if (canOpenFolder()) gitReview.compare(workspace, path, row, badge);
   }, {
     bindFile(button, path) {
       workspace.panes.bindFile(button,(pane,side,valid) => {
@@ -2363,6 +2386,11 @@ async function closeItem(workspace, item) {
 async function quitRisks(candidates) {
   const items = candidates.flatMap(w => w.items);
   await refreshExternalActivity(true);
+  // A resumed process can finish reading its history between scheduled probes.
+  // Join any active check before deciding which tabs still need a warning.
+  await Promise.allSettled(candidates.flatMap(workspace => workspace.items
+    .filter(item => liveAgent(workspace, item) && item.agent.save?.canAssign)
+    .map(item => probeCodex(workspace, item, true))));
   const names = items.map(item => item.agent?.nameRequest).filter(Boolean);
   if (names.length) await Promise.allSettled(names);
   return candidates.flatMap(w => w.items.flatMap(item => {

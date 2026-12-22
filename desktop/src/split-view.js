@@ -1,4 +1,4 @@
-import { adjacent, bounds, displayRoot, dropSide, equalize, leaves, merge, minimum, move, owner, toggleZoom } from "./split-layout.js";
+import { adjacent, bounds, displayRoot, dropSide, equalize, leaves, merge, minimum, move, owner, reorderTab, toggleZoom } from "./split-layout.js";
 import { addActionGroup, createActionMenu, decorateButton } from "./controls.js";
 import { bindMessage, bindText, t } from "./i18n.js";
 import { bindNewTerminalGesture, bindPaneZoom } from "./tab-strip.js";
@@ -237,6 +237,23 @@ export function bindWorkspaceDrag(workspace, slots, frameSize, allowed, drop) {
 const paneWidth = 280;
 const paneHeight = 170;
 
+// A peer is crossed at its midpoint. Rows stay in place until release.
+export function tabInsertion(items, item, x) {
+  const from = items.indexOf(item);
+  if (from < 0) return;
+  let insertion;
+  for (const [i,target] of items.entries()) {
+    if (i === from || !!target.pinned !== !!item.pinned) continue;
+    const {left,width} = target.row.getBoundingClientRect();
+    if (x < left + width / 2) {
+      if (i < from) return {target,edge:"before"};
+      break;
+    }
+    if (i > from) insertion = {target,edge:"after"};
+  }
+  return insertion;
+}
+
 export function workspacePanes(workspace, {focus, create, selected, setTab, allowed, reopen}) {
   const tree = workspace.layout;
   const view = surface(workspace.panel,tree,paneWidth,paneHeight,"split.resize");
@@ -354,24 +371,50 @@ export function workspacePanes(workspace, {focus, create, selected, setTab, allo
     tab.onpointerdown = e => {
       if (e.button !== 0 || e.ctrlKey || !allowed()) return;
       if (open) e.preventDefault();
-      let preview, dragging = false;
+      let preview, marker, scrollFrame, dragging = false;
       const hit = ev => {
         const el = document.elementFromPoint(ev.clientX,ev.clientY);
         const box = el?.closest(".work-pane");
         const pane = panes.get(box);
         if (!pane || !leaves(tree.root).includes(pane)) return;
+        if (item && pane.items.includes(item) && el.closest(".pane-tabs, .pane-gap")) {
+          return {pane, tabs:item.row.parentElement, insertion:tabInsertion(pane.items,item,ev.clientX)};
+        }
         const rect = box.getBoundingClientRect();
         const side = el.closest(".pane-bar") ? undefined :
           dropSide((ev.clientX-rect.left)/rect.width,(ev.clientY-rect.top)/rect.height);
         if (side ? !fits(box,side,paneWidth,paneHeight) : pane.items.includes(item)) return;
         return {box,pane,side};
       };
+      function clearPreview() {
+        cancelAnimationFrame(scrollFrame);
+        if (preview) delete preview.dataset.drop;
+        if (marker) delete marker.dataset.insert;
+        preview = marker = undefined;
+      }
+      function previewOrder({tabs,insertion},ev) {
+        if (insertion) {
+          marker = insertion.target.row;
+          marker.dataset.insert = insertion.edge;
+        }
+        if (tabs.scrollWidth <= tabs.clientWidth) return;
+        const {left,right} = tabs.getBoundingClientRect();
+        const step = ev.clientX < left+24 ? -8 : ev.clientX > right-24 ? 8 : 0;
+        if (!step) return;
+        scrollFrame = requestAnimationFrame(() => {
+          if (!tab.isConnected || !allowed()) return clearPreview();
+          const previous = tabs.scrollLeft;
+          tabs.scrollLeft += step;
+          if (tabs.scrollLeft !== previous) track(ev);
+        });
+      }
       function track(ev) {
         if (ev.pointerId !== e.pointerId) return;
         if (!dragging && Math.hypot(ev.clientX-e.clientX,ev.clientY-e.clientY) < dragDistance) return;
         dragging = true;
-        if (preview) delete preview.dataset.drop;
+        clearPreview();
         const dest = hit(ev);
+        if (dest?.tabs) return previewOrder(dest,ev);
         preview = dest?.box;
         if (preview) preview.dataset.drop = dest.side ?? "center";
       }
@@ -382,13 +425,20 @@ export function workspacePanes(workspace, {focus, create, selected, setTab, allo
         window.removeEventListener("pointercancel",finish);
         window.removeEventListener("blur",finish);
         window.removeEventListener("keydown",cancel,true);
-        if (preview) delete preview.dataset.drop;
+        clearPreview();
         if (!dragging) return;
         const suppress = ev => {ev.stopImmediatePropagation(); ev.preventDefault();};
         tab.addEventListener("click",suppress,{capture:true,once:true});
         setTimeout(() => tab.removeEventListener("click",suppress,true),0);
         const dest = ev.type === "pointerup" && hit(ev);
         if (!dest || !allowed()) return;
+        if (dest.tabs) {
+          if (dest.insertion && reorderTab(dest.pane,item,dest.insertion.target)) {
+            render();
+            item.row.scrollIntoView({block:"nearest",inline:"nearest"});
+          }
+          return;
+        }
         if (open) open(dest.pane, dest.side, () =>
           tab.isConnected && leaves(tree.root).includes(dest.pane) &&
           (!dest.side || fits(dest.box,dest.side,paneWidth,paneHeight)));

@@ -354,12 +354,26 @@ impl Owner {
         if !session_id(id) || !session_id(process.strip_prefix(&format!("pid:{pid}:"))?) {
             return None;
         }
-        // Even a successful history read can refer to a previous conversation.
-        // Require one unarchived thread in this directory, active since launch.
+        // A read from this process and an explicit resume must agree. Other
+        // threads in the directory don't disqualify that exact active ID.
+        if let Some((arg, _)) = watch::codex_resume_args(pid) {
+            if arg != id {
+                return None;
+            }
+            let dir = cwd.to_str()?.replace('\'', "''");
+            let active = metadata_row(
+                &home,
+                "state_5.sqlite",
+                format!(
+                    "SELECT id FROM threads WHERE id='{id}' AND archived=0 AND cwd='{dir}' LIMIT 2"
+                ),
+            )?;
+            return (active == id).then_some(active);
+        }
+        // A bare invocation can have opened a picker. Require one active
+        // thread updated since launch before inferring its identity.
         let (live, updated) = only_thread(&home, cwd)?;
-        let exact_resume = watch::codex_resume_args(pid).is_some_and(|(arg, _)| arg == id);
-        (live == id && (exact_resume || updated >= sec * 1000 + micros / 1000))
-            .then(|| id.to_owned())
+        (live == id && updated >= sec * 1000 + micros / 1000).then(|| id.to_owned())
     }
 
     pub(super) fn started_at(&self) -> u64 {

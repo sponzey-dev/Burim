@@ -1,11 +1,53 @@
 import { bindMessage, t } from "./i18n.js";
+import { createGitDiff, lineTotals } from "./git-diff.js";
+import { sideBySide } from "./work-review.js";
+
+// The DOM keeps Git's removal-then-addition order. In split mode the two
+// arrays use matching grid row numbers, including unpaired additions/deletions.
+export function gitBlocks(lines) {
+  const blocks = [];
+  if (lines[0]?.old > 1 || lines[0]?.new > 1) blocks.push({gap:true});
+  for (const pair of sideBySide(lines)) {
+    if (pair.gap) blocks.push({gap:true});
+    else if (!pair.changed) blocks.push({line:pair.before});
+    else {
+      if (pair.first) blocks.push({changed:true, before:[], after:[]});
+      const block = blocks.at(-1);
+      if (pair.before) block.before.push(pair.before);
+      if (pair.after) block.after.push(pair.after);
+    }
+  }
+  return blocks;
+}
 
 export function sameChange(a, b) {
   return a?.path === b.path && a.staged === b.staged;
 }
 
-export function changesForPath(entries, path) {
-  return entries.filter(entry => entry.path === path || entry.previous === path);
+export function fileNeighbors(entries, key) {
+  const group = entries.filter(entry => entry.staged === key.staged);
+  const index = group.findIndex(entry => sameChange(entry,key));
+  if (index < 0) return [undefined,undefined];
+  return [group[index - 1],group[index + 1]];
+}
+
+export function changesForPath(entries, path, {fromTree = false} = {}) {
+  const direct = entries.filter(entry => entry.path === path);
+  // Only a historical entry without a current counterpart can follow a rename.
+  return direct.length || fromTree ? direct : entries.filter(entry => entry.previous === path);
+}
+
+// Only the current path owns a tree badge. A rename source can be a new file.
+export function treeStatus(result) {
+  const paths = new Map();
+  if (!result || result.failed) return {kind: result ? "failed" : "none", paths};
+  for (const entry of result.entries) {
+    const changes = paths.get(entry.path) ?? [];
+    if (entry.staged) changes.unshift(entry);
+    else changes.push(entry);
+    paths.set(entry.path, changes);
+  }
+  return {kind:"repo", paths};
 }
 
 export function lineRange(source, base, dirty, line) {
@@ -89,7 +131,7 @@ function paintList(list, entries, selected, choose) {
   restore?.focus({ preventScroll: true });
 }
 
-function diffTab(project) {
+function diffTab(project, navigate) {
   const panel = node("section");
   panel.className = "git-panel";
   const heading = node("div");
@@ -99,9 +141,10 @@ function diffTab(project) {
   const body = node("div");
   body.className = "git-lines";
   body.tabIndex = 0;
-  panel.append(heading, note, body);
+  const view = createGitDiff(panel, body, direction => navigate(tab,direction));
+  panel.append(heading, view.tools, note, body);
   const tab = {
-    kind: "git", panel, heading, note, body, project,
+    kind: "git", panel, heading, note, body, project, view, dispose: view.dispose,
     name: () => t("git.tab", { name: tab.key.path.split("/").at(-1) }),
     focus: () => body.focus({ preventScroll: true }),
   };
@@ -109,16 +152,28 @@ function diffTab(project) {
 }
 
 function paintDiff(tab, result, jump) {
-  const { body, note, heading, key } = tab;
+  const { note, heading, key } = tab;
   const entry = result?.entries?.find(e => sameChange(key, e));
+  tab.neighbors = fileNeighbors(result?.entries ?? [],key);
+  tab.view.enableFiles(tab.neighbors);
   const comparison = result?.comparison;
   const data = comparison?.Ok;
   const caption = entry?.status === "untracked" ? "newBase" : key.staged ? "indexBase" : "diskBase";
   const location = node("div");
   const project = node("small", tab.project);
   project.title = tab.project;
-  location.append(project, node("strong", fileLabel(entry ?? key)));
+  const path = node("strong", fileLabel(entry ?? key));
+  path.title = path.textContent;
+  location.append(project, path);
   heading.replaceChildren(location, message(caption, "span"));
+  const totals = lineTotals(data);
+  if (totals) {
+    const stats = node("output");
+    stats.className = "git-stats";
+    bindMessage(stats, "git.totals", totals, "aria-label");
+    stats.append(node("span", "+" + totals.added), node("span", "−" + totals.removed));
+    heading.append(stats);
+  }
   let notice = null;
   if (result?.failed) notice = "failed";
   else if (!entry) notice = "gone";
@@ -129,38 +184,19 @@ function paintDiff(tab, result, jump) {
   // Status events from unrelated paths must not disrupt a keyboard selection.
   const previous = tab.display;
   tab.display = data;
-  if (data && previous && data.base === previous.base && data.lines.length === previous.lines.length &&
+  const previousPath = tab.oldPath;
+  tab.oldPath = entry?.previous;
+  if (data && previous && tab.oldPath === previousPath &&
+      data.sources?.[0] === previous.sources?.[0] && data.sources?.[1] === previous.sources?.[1] &&
+      data.base === previous.base && data.lines.length === previous.lines.length &&
       data.lines.every((line, i) => {
         const old = previous.lines[i];
         return line.old === old.old && line.new === old.new && line.text === old.text && line.ending === old.ending;
       })) return;
-  const top = body.scrollTop, left = body.scrollLeft;
-  const fragment = document.createDocumentFragment();
-  let lastOld = 0, lastNew = 0;
-  for (const line of data?.lines ?? []) {
-    if ((line.new && line.new > lastNew + 1) || (line.old && line.old > lastOld + 1)) {
-      const gap = node("div", "⋯");
-      gap.className = "git-gap";
-      fragment.append(gap);
-    }
-    if (line.new) lastNew = line.new;
-    if (line.old) lastOld = line.old;
-    const action = line.new && data.base;
-    const row = node(action ? "button" : "div");
-    row.className = "git-line " + (!line.new ? "removed" : !line.old ? "added" : "");
-    row.append(node("span", line.old ?? ""), node("span", line.new ?? ""),
-      node("b", !line.new ? "−" : !line.old ? "+" : " "), node("span", line.text));
-    if (line.ending === "none") row.append(message("noNewline", "small"));
-    else if (line.ending === "CRLF") row.append(node("small", "CRLF"));
-    if (action) {
-      bindMessage(row, "git.jump", { number: line.new }, "title");
-      row.onclick = () => jump({ ...key, number: line.new, base: data.base, text: line.text });
-    }
-    fragment.append(row);
-  }
-  body.replaceChildren(fragment);
-  body.scrollTop = top;
-  body.scrollLeft = left;
+  const openLine = data?.base ? line => jump({
+    ...key, number: line.new, base: data.base, text: line.text,
+  }) : null;
+  tab.view.render(gitBlocks(data?.lines ?? []), openLine, data?.sources, entry);
 }
 
 export function setupGitReview({ toggle, list, tree, invoke, current, showTab, openLine }) {
@@ -168,7 +204,7 @@ export function setupGitReview({ toggle, list, tree, invoke, current, showTab, o
   let timer;
   let recentNote;
   const tabFor = w => w?.items.find(item => item.kind === "git");
-  const visible = () => !list.hidden || Boolean(tabFor(owner));
+  const visible = () => !tree.hidden || !list.hidden || Boolean(tabFor(owner));
   function close() {
     if (list.hidden) return;
     toggle.setAttribute("aria-pressed", "false");
@@ -182,6 +218,8 @@ export function setupGitReview({ toggle, list, tree, invoke, current, showTab, o
       if (workspace !== current() || workspace !== owner || document.hidden) return;
       toggle.hidden = result === null;
       if (!result) close();
+      // A successful probe has no entries, even in a dirty repository.
+      if (!probe || !result || result.failed) workspace.explorer.setGitStatus(treeStatus(result));
       if (probe) return;
       if (!list.hidden) {
         if (result?.failed) list.replaceChildren(message("failed"));
@@ -212,26 +250,40 @@ export function setupGitReview({ toggle, list, tree, invoke, current, showTab, o
     const tab = tabFor(workspace);
     request({ workspace, tab, key: tab?.key ?? null, probe: !visible() });
   }
+  function navigate(tab, direction) {
+    if (owner !== current() || tab !== tabFor(owner) || owner.active !== tab) return;
+    const target = tab.neighbors[direction];
+    if (target) choose(target);
+  }
   function choose(entry) {
-    if (owner !== current()) return;
-    const tab = tabFor(owner) ?? diffTab(owner.path);
+    if (!owner || owner !== current()) return;
+    const tab = tabFor(owner) ?? diffTab(owner.path, navigate);
     tab.key = { path: entry.path, staged: entry.staged };
+    tab.neighbors = [];
+    tab.view.enableFiles(tab.neighbors);
+    if (!list.hidden) {
+      for (const button of list.querySelectorAll("button")) {
+        const active = sameChange(button.change, entry);
+        button.setAttribute("aria-current", String(active));
+        if (active) button.scrollIntoView({block:"nearest"});
+      }
+    }
     tab.heading.textContent = fileLabel(entry);
     tab.display = undefined;
-    tab.body.replaceChildren();
+    tab.view.render([]);
     bindMessage(tab.note, "git.loading");
     showTab(owner, tab);
     refresh();
   }
   const lookup = reviewQueue(
     ({ workspace }) => invoke("git_review", { id: workspace.id, selected: null, probe: false }),
-    ({ workspace, path, note, tab }, result) => {
-      const active = () => owner === workspace && current() === workspace &&
+    ({ workspace, path, note, tab, trigger, fromTree }, result) => {
+      const active = () => owner === workspace && current() === workspace && workspace.active === tab &&
         recentNote === note && note.getClientRects().length && !document.hidden;
-      if (!active() || workspace.active !== tab) return note.remove();
-      const matches = changesForPath(result?.entries ?? [], path);
+      if (!active()) return note.remove();
+      const matches = changesForPath(result?.entries ?? [], path, {fromTree});
       function openMatch(entry) {
-        if (!active()) return;
+        if (!active()) return note.remove();
         note.remove();
         recentNote = undefined;
         choose(entry);
@@ -239,6 +291,7 @@ export function setupGitReview({ toggle, list, tree, invoke, current, showTab, o
       if (!matches.length) {
         const key = !result ? "recent_files.no_repo" : result.failed ? "git.failed" : "recent_files.no_diff";
         bindMessage(note, key);
+        if (document.activeElement === trigger) note.focus();
       } else if (matches.length === 1) openMatch(matches[0]);
       else {
         note.replaceChildren(...matches.map(entry => {
@@ -247,17 +300,29 @@ export function setupGitReview({ toggle, list, tree, invoke, current, showTab, o
           button.onclick = () => openMatch(entry);
           return button;
         }));
+        if (document.activeElement === trigger) note.children[0].focus();
       }
     });
-  function compare(workspace, path, row) {
+  function compare(workspace, path, row, badge) {
     if (owner !== workspace || workspace !== current()) return;
     recentNote?.remove();
     const note = recentNote = node("div");
     note.className = "recent-comparison";
     note.setAttribute("role", "status");
+    note.tabIndex = -1;
+    const trigger = badge ?? row.querySelector(".recent-diff");
+    note.onkeydown = event => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      note.remove();
+      if (recentNote === note) recentNote = undefined;
+      const target = trigger?.getClientRects().length ? trigger : row.querySelector(".tree-row");
+      target?.focus();
+    };
     note.append(message("loading", "span"));
     row.append(note);
-    lookup({ workspace, path, note, tab: workspace.active });
+    lookup({ workspace, path, note, tab: workspace.active, trigger, fromTree: Boolean(badge) });
   }
   function open() {
     list.hidden = false;

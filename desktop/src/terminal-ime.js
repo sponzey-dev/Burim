@@ -64,6 +64,12 @@ export function bindTerminalIme(terminal, preview, selectAll = () => {}) {
       return;
     }
     if (mac && event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+      if ((event.code === "KeyX" || (!event.code && event.key?.toLowerCase() === "x")) &&
+          (composing || draft || event.isComposing)) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       if (event.code === "KeyA" || (!event.code && event.key?.toLowerCase() === "a")) {
         onSelectAll(event);
         return;
@@ -137,11 +143,13 @@ export function bindTerminalIme(terminal, preview, selectAll = () => {}) {
   }
   document?.addEventListener("pointerdown", beforeSwitch, true);
   document?.addEventListener("burim-language-changed", preserveComposition);
-  return () => {
+  const dispose = () => {
     document?.removeEventListener("pointerdown", beforeSwitch, true);
     document?.removeEventListener("burim-language-changed", preserveComposition);
     for (const [type, listener] of listeners) element.removeEventListener(type, listener, true);
   };
+  dispose.hasPendingInput = () => Boolean(composing || draft || settling);
+  return dispose;
 }
 
 export function attachTerminalIme(terminal, selectAll) {
@@ -168,9 +176,12 @@ export function attachTerminalIme(terminal, selectAll) {
     draft.hidden = !text;
     place();
   }, selectAll);
-  return () => {
-    unbind();
-    subscription.dispose();
-    draft.remove();
+  return {
+    hasPendingInput: unbind.hasPendingInput,
+    dispose() {
+      unbind();
+      subscription.dispose();
+      draft.remove();
+    },
   };
 }

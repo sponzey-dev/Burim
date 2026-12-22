@@ -96,6 +96,16 @@ export function togglePin(tree, item) {
   return true;
 }
 
+// Move to the target's original index without closing or activating any tab.
+export function reorderTab(pane, item, target) {
+  const from = pane.items.indexOf(item);
+  const to = pane.items.indexOf(target);
+  if (from < 0 || to < 0 || from === to || !!item.pinned !== !!target.pinned) return false;
+  pane.items.splice(from,1);
+  pane.items.splice(to,0,item);
+  return true;
+}
+
 export function put(tree, item, destination = tree.focus, activate = true) {
   const previous = owner(tree, item);
   const target = previous ?? destination;

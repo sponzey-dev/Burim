@@ -159,3 +159,17 @@ test("pane navigation commits a pending Hangul replacement once before changing 
   assert.equal(draft(), "");
   assert.deepEqual(sent, ["한"]);
 });
+
+test("Command+X cannot flush or delete an unfinished Korean replacement", () => {
+  const {emit,draft,sent,dispose}=fixture();
+  emit("input",{inputType:"insertText",data:"ㅎ"});
+  assert.equal(dispose.hasPendingInput(),true);
+  assert.ok(emit("keydown",{code:"KeyX",key:"ㅌ",metaKey:true,preventDefault(){}}));
+  assert.equal(draft(),"ㅎ");
+  assert.deepEqual(sent,[]);
+  emit("input",{inputType:"insertReplacementText",data:"한"});
+  emit("burim-pane-leave");
+  assert.equal(dispose.hasPendingInput(),false);
+  assert.deepEqual(sent,["한"]);
+  dispose();
+});

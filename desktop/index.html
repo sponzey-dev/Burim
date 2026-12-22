@@ -19,11 +19,16 @@
         <div class="sidebar-divider" role="separator" aria-orientation="horizontal" tabindex="0" hidden></div>
         <section id="explorer" class="side-section" data-sidebar-pane="2" data-resize-label="sidebar.resize_files" hidden>
           <div class="side-section-header">
-            <button aria-expanded="true" aria-controls="trees" data-i18n="editor.workspace_files">Workspace files</button>
-            <button id="git-toggle" type="button" aria-pressed="false" hidden>Git</button>
-            <button id="collapse-files" type="button" data-i18n-title="nav.collapse" data-i18n-aria="nav.collapse">⊟</button>
-            <button id="refresh-workspace-files" type="button" aria-label="Refresh workspace files"></button>
-            <button id="search-workspace-files" type="button" aria-pressed="false" aria-label="Search workspace files"></button>
+            <button aria-expanded="true" aria-controls="trees" data-i18n-title="editor.workspace_files"><span data-i18n="editor.workspace_files">Workspace files</span></button>
+            <div id="review-tools" class="file-tools"></div>
+            <div id="file-tools" class="file-tools">
+              <button id="new-file" type="button"></button>
+              <button id="new-folder" type="button"></button>
+              <button id="refresh-workspace-files" type="button"></button>
+              <button id="collapse-files" type="button"></button>
+              <button id="search-workspace-files" type="button" aria-pressed="false"></button>
+              <button id="git-toggle" type="button" aria-pressed="false" hidden></button>
+            </div>
           </div>
           <section id="file-search" role="search" data-i18n-aria="file_search.open" hidden>
             <div class="file-search-input">

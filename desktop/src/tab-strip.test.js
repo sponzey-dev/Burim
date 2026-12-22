@@ -2,6 +2,36 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { bindNewTerminalGesture } from "./tab-strip.js";
 
+test("middle-click requests one close on the clicked tab without taking focus", async () => {
+  const { bindMiddleClickClose } = await import("./tab-strip.js");
+  for (const supportsAuxClick of [true, false]) {
+    const rows = [new EventTarget(), new EventTarget()];
+    const closed = [];
+    rows.forEach((row, index) => {
+      if (supportsAuxClick) row.onauxclick = null;
+      bindMiddleClickClose(row, () => closed.push(index));
+    });
+    const send = (row, type, button) => rows[row].dispatchEvent(
+      Object.assign(new Event(type, { cancelable: true }), { button }),
+    );
+    for (const button of [0, 2, 3]) {
+      for (const type of ["mousedown", "mouseup", "auxclick"]) {
+        assert.equal(send(0, type, button), true);
+      }
+    }
+    send(0, "mousedown", 1);
+    send(0, "mouseleave", 0);
+    send(1, "mouseup", 1);
+    send(0, "mouseup", 1);
+    assert.deepEqual(closed, []);
+    assert.equal(send(1, "mousedown", 1), false);
+    assert.deepEqual(closed, []);
+    send(1, "mouseup", 1);
+    if (supportsAuxClick) assert.equal(send(1, "auxclick", 1), false);
+    assert.deepEqual(closed, [1]);
+  }
+});
+
 test("opens once for a primary double-click on either blank part of the tab strip", () => {
   const listeners = new Map();
   const bar = { addEventListener: (name, handler) => listeners.set(name, handler) };

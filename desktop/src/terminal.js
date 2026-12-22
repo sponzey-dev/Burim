@@ -5,7 +5,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { attachTerminalIme } from "./terminal-ime.js";
 import { bindTerminalLinks, terminalTarget } from "./terminal-links.js";
 import { bindTerminalFind } from "./terminal-find.js";
-import { bindCodexPromptSelection, bindTerminalCopy } from "./terminal-prompt.js";
+import { bindCodexPromptSelection, bindTerminalCopy, bindTerminalCut } from "./terminal-prompt.js";
 import { bindMessage, bindText, renderMessage, t } from "./i18n.js";
 import { createCodexStatus } from "./agent-state.js";
 import { confirmCodexRetry } from "./file-dialogs.js";
@@ -215,13 +215,17 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
       });
       const inPrompt = () => visible() && canInput() && run?.live && isCodexPrompt();
       const prompt = bindCodexPromptSelection(terminal, inPrompt);
+      const writeClipboard = text => invoke("copy_terminal_selection", { text });
       const unbindCopy = bindTerminalCopy(terminal, () => visible() && canInput(), inPrompt,
-        text => invoke("copy_terminal_selection", { text }).catch(report));
+        text => writeClipboard(text).catch(report));
       const ime = attachTerminalIme(terminal, prompt.selectAll);
+      const unbindCut = bindTerminalCut(terminal,
+        () => prompt.canEdit() && !ime.hasPendingInput() && item.agent, writeClipboard, report);
       cleanup = () => {
+        unbindCut();
         unbindCopy();
         unbindLinks();
-        ime();
+        ime.dispose();
         prompt.dispose();
       };
       observer.observe(host);

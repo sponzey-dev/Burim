@@ -1,5 +1,41 @@
 import { bindText } from "./i18n.js";
 
+const fileIcons = {
+  up: "M5 15L12 8L19 15",
+  down: "M5 9L12 16L19 9",
+  previousFile: "M8 7L3 12L8 17M3 12H15M10 8V3H16L21 8V21H10V16M16 3V8H21",
+  nextFile: "M16 7L21 12L16 17M21 12H9M14 8L9 3H3V21H14V16M9 3V8H14",
+  auto: "M3 8V4H7M17 4H21V8M21 16V20H17M7 20H3V16M8 17L12 7L16 17M10 14H14",
+  unified: "M3 4H21V20H3ZM7 9H17M7 15H17",
+  split: "M3 4H21V20H3ZM12 4V20",
+  file: "M13 21H4V3H13L19 9V12M13 3V9H19M15 17H23M19 13V21",
+  folder: "M12 20H2V5H10L12 8H22V12M15 17H23M19 13V21",
+  refresh: "M20 4V10H14M20 10A8.5 8.5 0 1 0 20 15",
+  collapse: "M4 16V4H16M8 8H21V21H8ZM11 14.5H18",
+  search: "M17 10A7 7 0 1 1 3 10A7 7 0 1 1 17 10M15 15L21 21",
+  branch: "M6 3V15M9 18A3 3 0 1 1 3 18A3 3 0 1 1 9 18M21 6A3 3 0 1 1 15 6A3 3 0 1 1 21 6M18 9C18 16 9 12 8 16",
+  start: "M7 4 20 12 7 20Z",
+  finish: "M5 5H19V19H5Z",
+  pending: "M6 3H18M6 21H18M7 3V7L17 17V21M17 3V7L7 17V21",
+  diff: "M8 17H4V3H14V6M9 7H20V21H9ZM12 12H17M14.5 9.5V14.5M12 17H17",
+  history: "M3 5V10H8M3 10A9 9 0 1 1 4 16M12 7V12L16 14",
+};
+
+export function fileTool(button, icon, label) {
+  if (button.dataset.icon === icon) return;
+  button.dataset.icon = icon;
+  button.classList.add("icon-only", "file-tool");
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", fileIcons[icon]);
+  svg.append(path);
+  button.replaceChildren(svg);
+  describeButton(button, label);
+}
+
 const icons = {
   split: "◫", zoom: "⛶", restore: "❐", balance: "⊞",
   add: "+", close: "×", refresh: "↻", more: "⋯", terminal: "›_", codex: "",
@@ -33,6 +69,57 @@ export function describeButton(button, label, shortcut = "") {
   }
 }
 
+export function visibleFileTools(available, size, count) {
+  const slots = Math.floor(available / size);
+  return slots >= count ? count : Math.max(0, slots - 1);
+}
+
+// Move the original buttons so shortcuts, pressed state and focus targets stay unique.
+export function fitFileTools(title, pinned, tools, more) {
+  const buttons = [...tools.children];
+  const menu = createActionMenu(more, { icon: "more" });
+  // WebKit restores focus on close. Restoring an old tree row would reselect it.
+  menu.trigger.addEventListener("click", () => menu.trigger.focus(), true);
+  const group = document.createElement("div");
+  group.className = "action-group";
+  menu.popover.append(group);
+  tools.append(menu.container);
+  const header = title.parentElement;
+  const label = title.firstElementChild;
+  function arrange() {
+    if (!pinned.offsetWidth) return;
+    const titleWidth = Math.ceil(label.getBoundingClientRect().width);
+    const available = header.clientWidth - pinned.offsetWidth - titleWidth;
+    const count = buttons.filter(button => !button.hidden).length;
+    const limit = visibleFileTools(available, pinned.firstChild.offsetWidth, count);
+    const focus = document.activeElement;
+    let inlineNext = menu.container;
+    let menuNext = null;
+    for (let index = buttons.length - 1; index >= 0; index--) {
+      const button = buttons[index];
+      const inline = index < limit || button.hidden;
+      button.classList.toggle("icon-only", inline);
+      const parent = inline ? tools : group;
+      const next = inline ? inlineNext : menuNext;
+      if (button.parentNode !== parent) parent.insertBefore(button, next);
+      if (inline) inlineNext = button;
+      else menuNext = button;
+    }
+    menu.container.hidden = limit === count;
+    if (menu.container.hidden && menu.popover.matches(":popover-open")) menu.popover.hidePopover();
+    if (menu.container.hidden && focus === menu.trigger) buttons.find(b => !b.hidden)?.focus();
+    else if (buttons.includes(focus) && focus !== document.activeElement) {
+      (focus.getClientRects().length ? focus : menu.trigger).focus();
+    }
+  }
+  const observer = new ResizeObserver(arrange);
+  observer.observe(header);
+  observer.observe(pinned);
+  document.addEventListener("burim-language-changed", arrange);
+  const visibility = new MutationObserver(arrange);
+  for (const button of buttons) visibility.observe(button, {attributes:true, attributeFilter:["hidden"]});
+}
+
 export function installIconHints() {
   const tip = document.createElement("div");
   tip.className = "icon-hint";
@@ -42,7 +129,7 @@ export function installIconHints() {
   let button;
   let title;
   function hide() {
-    if (button && title) button.title = title;
+    if (button && title && !button.title) button.title = title;
     button = undefined;
     tip.hidden = true;
   }
@@ -62,6 +149,7 @@ export function installIconHints() {
     const y = below + tip.offsetHeight < innerHeight ? below : rect.top - tip.offsetHeight - 5;
     tip.style.inset = `${Math.max(6, y)}px auto auto ${x}px`;
   }
+  document.addEventListener("burim-language-changed", hide);
   document.addEventListener("pointerover", show);
   document.addEventListener("focusin", show);
   document.addEventListener("pointerout", (event) => {

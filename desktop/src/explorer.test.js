@@ -65,3 +65,44 @@ test("folder and empty space commands stay in their original workspace", () => {
   rows.set("src", { ...row });
   assert.equal(currentContext(folder, 7, true, row, rows), false);
 });
+
+test("recent file and diff commands use the same full path but only their own action", async t => {
+  const {recentRow} = await import("./explorer.js");
+  const element = () => ({
+    dataset: {}, classList: { add(){} }, setAttribute(key,value){this[key]=value;},
+    append(...children){this.children=children;}, replaceChildren(){},
+  });
+  globalThis.document={createElement:element,createElementNS:element};
+  t.after(()=>{delete globalThis.document;});
+  const actions=[];
+  for (const path of ["one/test.txt","두 번째 폴더/test.txt"]) {
+    const row=recentRow(path, p=>actions.push(["open",p]), (p,line)=>actions.push(["git",p,line.dataset.path]));
+    const [file,,diff]=row.children;
+    assert.ok(diff["aria-label"].includes(path));
+    assert.equal(diff.dataset.icon,"diff");
+    file.onclick();
+    diff.onclick();
+    assert.deepEqual(actions.splice(0),[["open",path],["git",path,path]]);
+  }
+});
+
+test("new and previously expanded files follow current Git state, independent of recent history", async () => {
+  const {fileDecoration} = await import("./explorer.js");
+  const {treeStatus} = await import("./git-review.js");
+  const path = "src/한글 이름.ts";
+  const added = {path, staged:true, status:"added"};
+  const modified = {path, staged:false, status:"modified"};
+  const current = treeStatus({entries:[added,modified]});
+  assert.equal(fileDecoration(current,path).code,"AM");
+  assert.equal(fileDecoration(current,"other/한글 이름.ts",false).recent,false);
+  assert.equal(fileDecoration(treeStatus({entries:[]}),path,false).code,"");
+  assert.equal(fileDecoration(treeStatus({entries:[]}),path,false).recent,false);
+  assert.equal(fileDecoration(treeStatus(null),path,false).recent,true);
+  assert.equal(fileDecoration(treeStatus(null),path,true).recent,false);
+  assert.equal(fileDecoration(treeStatus({failed:true}),path,false).recent,false);
+  for (const [status, code] of Object.entries({
+    modified:"M",added:"A",untracked:"U",renamed:"R",conflict:"!",unreadable:"?",
+  })) {
+    assert.equal(fileDecoration(treeStatus({entries:[{path,status}]}),path).code,code);
+  }
+});

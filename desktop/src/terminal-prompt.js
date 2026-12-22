@@ -46,6 +46,7 @@ export function bindCodexPromptSelection(terminal, canSelect) {
   }
   for (const type of ["keydown", "paste", "blur"]) textarea.addEventListener(type, cancel, true);
   return {
+    canEdit: () => sgrMouse && cursorVisible && canSelect(),
     selectAll(flushedComposition) {
       terminal.clearSelection();
       cancel();
@@ -66,6 +67,10 @@ export function bindCodexPromptSelection(terminal, canSelect) {
 // Codex paints its own selection (SGR 7) when it owns mouse reporting.
 // Read only the contiguous highlighted run touching the live composer cursor.
 export function promptCopyText(terminal) {
+  return promptSelection(terminal)?.text;
+}
+
+function promptSelection(terminal, cutting = false) {
   const {buffer:{active}, cols, rows} = terminal;
   if (!codexPromptSelection(terminal)) return;
   const {baseY, cursorX, cursorY} = active;
@@ -80,13 +85,17 @@ export function promptCopyText(terminal) {
     }
   }
   if (start == null) return;
-  let text = "", touches = false, lastRow = -1, lastColumn;
+  let text = "", touches = false, lastRow = -1, lastColumn, first;
   for (let y = top; y < rows-2; y++) {
     const line = active.getLine(baseY+y);
     if (!line || (y > top && line.translateToString(true,0,start).trim())) break;
+    // A paste or attachment chip stands in for a larger payload. Cutting
+    // its screen label would lose the actual content.
+    if (cutting && /\[(?:Pasted Content\b|Image #\d+)/i.test(line.translateToString(true))) return;
     for (let x = start; x < cols; x++) {
       const glyph = line.getCell(x,cell);
       if (!glyph?.getWidth() || !glyph.isInverse() || !glyph.getChars()) continue;
+      first ??= [y,x];
       if (lastRow !== -1 && (y === lastRow ? lastColumn !== x : x !== start)) return;
       if (y === cursorY && (x === cursorX || x+glyph.getWidth() === cursorX)) touches = true;
       if (lastRow !== -1 && y !== lastRow) {
@@ -100,7 +109,69 @@ export function promptCopyText(terminal) {
       lastColumn = x+glyph.getWidth();
     }
   }
-  if (touches && text) return text;
+  if (touches && text) return {text, position:[top,...first,lastRow,lastColumn,cursorX,cursorY].join(",")};
+}
+
+// Codex owns its selection. A single Backspace replaces that selection.
+// Never turn a terminal scrollback selection into a destructive PTY input.
+export function bindTerminalCut(terminal, currentSession, write, report) {
+  const {element,textarea} = terminal;
+  const doc = textarea.ownerDocument;
+  let revision = 0, busy = false, disposed = false, deleted;
+  const invalidate = () => { revision++; };
+  function selected() {
+    if (disposed || doc.activeElement !== textarea || !doc.hasFocus() || terminal.hasSelection()) return;
+    const session = currentSession();
+    if (!session) return;
+    const range = promptSelection(terminal,true);
+    if (range) return {...range,session};
+  }
+  const same = (a,b) => a && b && a.session === b.session && a.position === b.position && a.text === b.text;
+  async function cut(event) {
+    const range = selected();
+    if (!range) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (busy || event.repeat || same(range,deleted)) return;
+    const start = revision;
+    busy = true;
+    try {
+      await write(range.text);
+      if (start !== revision || !same(range,selected())) return;
+      deleted = range;
+      terminal.input("\x7f",true);
+    } catch (error) {
+      if (!disposed && currentSession() === range.session) report(error);
+    } finally {
+      busy = false;
+    }
+  }
+  const key = event => {
+    if (event.metaKey && !event.altKey && !event.ctrlKey && !event.shiftKey &&
+        !event.isComposing && event.keyCode !== 229 &&
+        (event.code ? event.code === "KeyX" : event.key?.toLowerCase() === "x")) {
+      void cut(event);
+    }
+  };
+  const before = event => { if (selected()) event.preventDefault(); };
+  const listeners = [
+    [element,"keydown",key], [element,"pointerdown",invalidate],
+    [textarea,"beforecut",before], [textarea,"cut",cut],
+    ...["blur","compositionstart","input","paste"].map(type => [textarea,type,invalidate]),
+  ];
+  const subscriptions = [
+    terminal.onData(invalidate), terminal.onResize(invalidate), terminal.onSelectionChange(invalidate),
+    terminal.onWriteParsed(() => {
+      if (deleted && !same(deleted,selected())) deleted = undefined;
+    }),
+  ];
+  for (const [target,type,fn] of listeners) target.addEventListener(type,fn,true);
+  return () => {
+    disposed = true;
+    invalidate();
+    for (const sub of subscriptions) sub.dispose();
+    for (const [target,type,fn] of listeners) target.removeEventListener(type,fn,true);
+  };
 }
 
 export function bindTerminalCopy(terminal, selected, canCopyPrompt, write) {

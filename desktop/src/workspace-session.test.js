@@ -197,3 +197,30 @@ test("pin keys in a saved pane cannot shift onto neighbors after a missing file 
   const legacy = await reopen(structuredClone(session),"missing.txt");
   assert.equal(legacy.current.layout.focus.items.some(i=>i.pinned),false);
 });
+
+test("reordering tabs preserves the active session, pin groups and order on restore", async () => {
+  const { reorderTab } = await import("./split-layout.js");
+  const w = {path:"/tabs",layout:layout(),items:[
+    {kind:"terminal",number:1,pinned:true}, {kind:"editor",path:"pin.md",pinned:true},
+    {kind:"editor",path:"a.md"}, {kind:"terminal",number:2}, {kind:"viewer",path:"b.png"},
+  ]};
+  const [p,q,a,b,c] = w.items;
+  for (const item of w.items) put(w.layout,item);
+  put(w.layout,b);
+  const pane = w.layout.focus;
+  w.active = pane.active;
+  assert.ok(reorderTab(pane,a,c));
+  assert.deepEqual(pane.items,[p,q,b,c,a]);
+  assert.ok(reorderTab(pane,c,b));
+  assert.ok(reorderTab(pane,q,p));
+  assert.equal(reorderTab(pane,p,c),false);
+  assert.equal(reorderTab(pane,c,c),false);
+  assert.equal(reorderTab(pane,{},a),false);
+  assert.equal(reorderTab(pane,a,{}),false);
+  assert.deepEqual(pane.items,[q,p,c,b,a]);
+  assert.equal(pane.active,b);
+  const {current} = await reopen(captureWorkspaces([w],w));
+  assert.deepEqual(current.layout.focus.items.map(t=>t.path??t.number),["pin.md",1,"b.png",2,"a.md"]);
+  assert.deepEqual(current.layout.focus.items.map(t=>!!t.pinned),[true,true,false,false,false]);
+  assert.equal(current.layout.focus.active.number,2);
+});

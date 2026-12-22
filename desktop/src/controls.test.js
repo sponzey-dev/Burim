@@ -14,3 +14,13 @@ test("context menus stay in the viewport when neither side can fit the whole men
   assert.equal(contextMenuOffset(0, 177, 620), 8);
   assert.equal(contextMenuOffset(210, 404, 420), 8);
 });
+
+test("file tools reserve the last slot for overflow only until all commands fit", async () => {
+  const {visibleFileTools} = await import("./controls.js");
+  assert.equal(visibleFileTools(0, 23, 6), 0);
+  assert.equal(visibleFileTools(24, 23, 6), 0);
+  assert.equal(visibleFileTools(46, 23, 6), 1);
+  assert.equal(visibleFileTools(137.9, 23, 6), 4);
+  assert.equal(visibleFileTools(138, 23, 6), 6);
+  assert.equal(visibleFileTools(115, 23, 5), 5);
+});

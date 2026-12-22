@@ -6,7 +6,7 @@ Sponzey Burim is a macOS workspace for developers who use AI coding agents acros
 
 ## Install on macOS
 
-**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.1.6_macos_arm64.dmg` and `SHA256SUMS` from the [v0.1.6 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.6).
+**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.1.7_macos_arm64.dmg` and `SHA256SUMS` from the [v0.1.7 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.7).
 
 This release uses an ad hoc signature and has no Apple notarization or verified Developer ID. macOS may block the first launch. Managed Macs can prohibit an exception.
 
@@ -18,9 +18,9 @@ This release uses an ad hoc signature and has no Apple notarization or verified 
 ## Workspaces, terminals, and files
 
 1. Press **⌘O** to open a folder and start its first terminal. Select projects under **Workspaces** on the left. Each project starts with a single tab row. Use the top-row **+** to add a terminal, or open a project’s right-click or **⋯** menu and choose **New terminal**. Switch shells using their numbered tabs.
-2. Expand folders under **Workspace files** to open files. The visible tree for the selected local project updates when files are added, moved, renamed, or removed. Open files also update when an agent or another editor changes them. Burim keeps unsaved edits and lets you compare both versions when you save. Use **Refresh workspace files** to check the tree and open files on demand. Switch between **Source** and **Preview** for Markdown. Press **⌘S** to save the active file. A dot marks unsaved edits. Switching projects preserves tabs and drafts. Use **Recent folders** in the sidebar to reopen a project.
+2. Expand folders under **Workspace files** to open files. The visible tree for the selected local project updates when files are added, moved, renamed, or removed. Open files also update when an agent or another editor changes them. Burim keeps unsaved edits and lets you compare both versions when you save. Use the refresh icon in the heading or **⋯** menu to check the tree and open files on demand. Switch between **Source** and **Preview** for Markdown. Press **⌘S** to save the active file. A dot marks unsaved edits. Switching projects preserves tabs and drafts. Use **Recent folders** in the sidebar to reopen a project.
 3. Install and sign in to Codex CLI or Claude Code separately. Run `codex` or `claude` in a workspace terminal and answer questions and approvals there. **Agents** groups sessions by project across open workspaces. Select an entry to jump to its terminal. Continue external CLI sessions in their original terminals.
-4. Right-click a project or choose **⋯ → Project skills…**. The separate window stays with that project. The × on a tab closes that item. To close the whole project, use the × next to **⋯** on its workspace row or choose **⋯ → Close workspace**.
+4. Right-click a project or choose **⋯ → Project skills…**. The separate window stays with that project. To close a tab, click its **×** or middle-click anywhere on the tab. To close the whole project, use the × next to **⋯** on its workspace row or choose **⋯ → Close workspace**.
 
 If both versions changed, press **⌘S** and use **Previous change** and **Next change** to review the edits. The preview combines changes on separate lines. For each overlap, choose **Use my edits**, **Use disk**, or **Edit manually**, then **Save merged file**. If the file changes again, expand the previous result to copy any edits you want to keep. If a restored draft has no verified original or the comparison exceeds the merge limit, review and choose between the two full versions.
 
@@ -28,13 +28,14 @@ If both versions changed, press **⌘S** and use **Previous change** and **Next 
 
 Burim temporarily stores unsaved text and selections in a folder restricted to your Mac user account. These copies can include sensitive files such as `.env`. Changes made since the last successful copy may be missing. Saving or discarding an edit clears its copy. On a normal quit you can still choose which drafts to keep.
 
-**Copy prompt text.** Press **⌘C** to copy a terminal selection. In the Codex prompt, drag to select text or use **⌘A** before copying. Burim skips Codex drafts that scroll beyond the visible input area. **Ctrl+C** still goes to the CLI.
+**Copy and cut prompt text.** Press **⌘C** to copy a terminal selection. In the Codex prompt, drag to select text or use **⌘A** to select the entire draft, then press **⌘X** to cut. If you switch tabs or change the selection while copying, Burim leaves the draft intact. Burim skips drafts that scroll beyond the visible input area. Cut is unavailable for collapsed pastes, image attachments, unfinished input compositions and terminal output. **Ctrl+C** and **Ctrl+X** still go to the CLI.
 
 **Open terminal links.** Click a link or a path such as `src/app.py:12:3` in agent output to open the file at that line and column. Relative paths start at the workspace root. Use quotes, backticks or a Markdown link for paths with spaces. Image and PDF links reuse the matching viewer tab. HTTP and HTTPS links open in your default browser. For absolute paths and `~/` files outside the workspace, confirm the full path to reveal the file in Finder.
 
 ### Split workspaces and tabs
 
 - **Show projects side by side.** Drag an open project that is off screen from the sidebar to an edge of the project you want to split. The highlighted half shows where it will appear. Drop in the center or press Esc to cancel. Restore a maximized workspace first. Alternatively, in the **⋯** menu of the project currently out of view, choose **Open workspace to the right** or another direction. Clicking a project already on screen focuses its pane. Clicking a hidden project replaces only the focused pane.
+- **Reorder tabs.** Drag a tab label left or right along its row and release at the mint line. Hold near either end to scroll. Pinned tabs move within the leading group and other tabs move behind them. Press Esc to cancel.
 - **Split within a project.** Choose a direction from **◫** in the tab bar or drag a tab to a pane edge. Splitting a lone tab creates an empty pane. Drag tabs between groups in the same project or choose **◫ → Merge this group**.
 - **Maximize and restore.** Double-click a tab label or choose **◫ → Maximize this pane** to fill just its workspace. Double-click again or use **❐** to return. Use **⛶** in the split header to maximize a whole workspace. You can restore the two levels independently.
 - **Move between panes.** Hold **⌘⌥** and press an arrow key to focus a neighboring pane. The file tree follows you across projects. Navigation skips panes hidden by a maximized view.
@@ -49,9 +50,11 @@ Burim temporarily stores unsaved text and selections in a folder restricted to y
 
 ### Open files and search
 
-Press **⌘P** to open a file in the selected project by its name or relative path. Use **Search workspace files** next to **Workspace files** to search saved text and jump to a matching line. Use **⌘F** in an editor tab to find and replace text in the current file, including unsaved edits. In a terminal or agent tab, **⌘F** searches the current screen and scrollback. Move with **Enter** or **Shift+Enter**, then press **Esc** to return to the terminal.
+Press **⌘P** to open a file in the selected project by its name or relative path. Use the search icon in the **Workspace files** heading or **⋯** menu to search saved text and jump to a matching line. Use **⌘F** in an editor tab to find and replace text in the current file, including unsaved edits. In a terminal or agent tab, **⌘F** searches the current screen and scrollback. Move with **Enter** or **Shift+Enter**, then press **Esc** to return to the terminal.
 
 In the source editor, press **⌃G** or choose **Go to Line** and enter a line number. Press Enter to jump or Esc to cancel. Use the arrows beside line numbers to fold code. Searching or jumping to a hidden line reveals it. Tab and Shift+Tab change the indentation of the current or selected lines. Enter indents the new line. Press Esc in the editor to focus the toolbar and Esc again to return.
+
+Use the file-plus and folder-plus icons beside **Workspace files** to create an item in the selected folder, beside the selected file, or at the project root when nothing is selected. In a narrow sidebar, open **⋯** for the remaining tools. Hover over an icon or focus it with Tab to see its name.
 
 Right-click or Control-click an item under **Workspace files**, or focus it and press Shift+F10.
 
@@ -72,19 +75,33 @@ When you open a script without a file extension, Burim checks its first line for
 
 **Preview documents.** Read-only tabs support PNG, JPEG, GIF and WebP up to 8 MiB and unencrypted PDF up to 32 MiB. Zoom, return to 100%, fit to the pane or turn PDF pages. Use **Preview** in SVG, CSV and JSON editors to view unsaved changes. SVG previews block scripts and external references.
 
-**Review work.** Burim starts comparisons automatically when Codex reports explicit task boundaries. To choose your own interval, click **Compare from now**, wait for the button to become available and begin work. Click **Finish comparison** to compare the two versions on disk side by side. Use **Review changes during work** to switch between intervals and files. Concurrent edits by other tools are included. Line totals exclude files with missing baselines, binary content or exceeded limits. Closing the workspace clears its comparisons.
+**Review work.** Burim starts comparisons automatically when Codex reports explicit task boundaries. To choose your own interval, click ▶ (Compare from now) beside **Workspace files**. Begin work once the hourglass becomes a square. Click ■ (Finish comparison) to compare the two versions on disk side by side. Use the clock icon (Review changes during work) to switch between intervals and files. Concurrent edits by other tools are included. Line totals exclude files with missing baselines, binary content or exceeded limits. Closing the workspace clears its comparisons.
 
-Expand **Workspace files → Recent changes** to see up to 100 paths in the current project, most recently detected first. A mint dot marks these files in the tree. Click a path to open its source or **Diff** to review its current Git changes. You can review a deleted file if Git still has a comparison for it.
+Expand **Workspace files → Recent changes** to see up to 100 paths in the current project, most recently detected first. In projects without Git, a mint dot marks these files in the tree. Click a path to open its source or the two-document icon on the right to review its current Git changes. You can review a deleted file if Git still has a comparison for it.
 
 Burim watches open local workspaces even while hidden. Reverted files can stay in the list. File events cannot identify which agent made a change. Closing a workspace clears its list. Quitting Burim clears all lists.
 
-For a local Git project, click **Git** beside **Workspace files** to review changes. A file can appear under both **Staged** (last commit to index) and **Unstaged** (index to disk). Select a file to compare it. Click a current line to open its source when the versions match. Unsaved drafts stay in the editor. Changes refresh automatically on watched folders, or use **Refresh workspace files**. This view is read-only.
+In Git projects, **M** means modified, **A** added, **U** untracked, **R** renamed, **!** conflicted, and **?** unreadable. **MM** means you staged an edit and then modified the file again on disk. Click the letters to compare changes. If there are two versions, choose one or press Esc to return. Click the filename to open the source.
+
+When you revert all Git changes, the marker disappears even if the file remains in Recent changes. The dot on the editor tab tracks unsaved edits separately. If staging changes outside the open folder go undetected, for example in a repository subfolder, return to the Burim window or refresh the file tree.
+
+For a local Git project, click the branch icon beside **Workspace files** or in **⋯** to review changes. A file can appear under both **Staged** (last commit to index) and **Unstaged** (index to disk). Select a file to compare it. Click a current line to open its source when the versions match. Unsaved drafts stay in the editor. Changes refresh automatically on watched folders, or use **Refresh workspace files**. This view is read-only.
+
+The **Git diff tab** shows the old version on the left and the new version on the right in wide panes. Narrow panes show removals (−) and additions (+) in one column. Use the layout icons to choose a unified or side-by-side view for this tab. Select **A** to switch automatically with the pane width again.
+
+Underlined highlights show the words or characters that changed within matching lines. Supported languages use the editor’s syntax colors. Long lines and large edits may show only whole-line changes. **+12 −5** means this comparison adds 12 lines and removes 5. Replacing one line counts as one addition and one removal.
+
+Use the up and down arrow buttons to move between changes in this file. **2/5** means the second of five changes. Consecutive removals and additions count as one change. Switching views keeps your place. Deleted lines and staged versions that differ from disk have no source jump.
+
+Use the **page icons with left and right arrows** to move between files in the same Staged or Unstaged group. Navigation follows the Git list even when you start from the tree or Recent changes. The same tab keeps your layout and shows the first change in each file. You can move on even when a file’s comparison is unavailable.
 
 Open the terminal tab’s **⋯** menu to name it. The name returns with the tab after a normal restart. A saved conversation name appears on its agent tab and in **Agents**. For a new built-in agent, use the pencil even before your first message. While **Name pending** is shown, the name appears on the tab and in Agents. Burim saves it once the CLI confirms the new conversation after your first message. Exiting the agent before confirmation discards the pending name. Rename external agents’ conversations in the terminals where they are running.
 
 **Agents** automatically shows whether Burim saved a link to each built-in conversation. **Pending** usually clears after the first message. If saving fails, check folder access and choose **Retry save** on that row. For an unverified conversation, choose **Find chat** to search that project. When you quit, Burim warns about unsaved links and names. An empty new conversation with no name is excluded. The CLI keeps the conversation itself.
 
 When you switch conversations with `/resume` in Codex, Burim checks the active ID against the local conversation and retries if the first entry is delayed. **Find chat** on the agent row can recreate a missing Burim record in the same tab. If the ID is missing, Burim checks the foreground Codex process’s local history reads against the project’s active conversations. It retries when you save a name. If that check is inconclusive, choose **Save for this tab** on the matching conversation. Burim checks the project directory and Codex profile and excludes empty conversations. If the pending name needs confirmation, compare the names and choose **Apply name** or **Cancel**. Cancelling keeps the link. Burim keeps pending names as drafts when you quit normally with the tab open.
+
+Reopen a confirmed conversation from **Recent conversations**. Even with several Codex conversations in one folder, Burim can reconnect each tab when the requested ID matches that process’s history read, profile, and local record. Burim checks pending connections again before a normal quit. If Burim lost the record for an open Codex or Claude Code conversation, select it in **Find missing conversations**. Once Burim verifies the running conversation, it restores the record and focuses the existing tab.
 
 For an older saved tab with a pending name but no ID, Burim can restore the existing link if the workspace has one terminal, the name matches the latest saved Codex conversation and that conversation is the only unarchived one in the directory. The profile, executable and local source must also match. Recovery uses read-only metadata from supported Codex versions.
 
@@ -108,6 +125,14 @@ Run `codex` or `claude` without arguments in Burim’s built-in zsh to continue 
 
 ## Release history
 
+### [v0.1.7](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.7)
+
+- Drag tab labels left or right to reorder them. Hold near either end to scroll, or middle-click anywhere on a tab to close it. Pinned tabs stay at the front.
+- Cut selected text in a Codex prompt with **⌘X**. Burim keeps your input if copying fails or the selection changes. Collapsed pastes, attachments and terminal output are excluded.
+- Open Git comparisons from the file tree’s status letters or **Recent changes**. Switch between unified and side-by-side views, see syntax colors, inline changes and line counts, and jump between changes or files in the same group.
+- Use the icons beside **Workspace files** to create files and folders, start or finish a comparison and review changes. Narrow sidebars put additional tools in **⋯**.
+- Burim reconnects verified Codex conversations more reliably when several tabs share a folder. Selecting a confirmed open Codex or Claude Code conversation in **Find missing conversations** restores its record and focuses the existing tab.
+
 ### [v0.1.6](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.6)
 
 - After an unexpected quit, recover unsaved files and cursor positions from **Recover unsaved changes**. Temporary copies are local to your Mac user account and can include sensitive text such as `.env`. Changes since the last successful copy may be missing.
@@ -126,7 +151,7 @@ Run `codex` or `claude` without arguments in Burim’s built-in zsh to continue 
 ### [v0.1.4](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.4)
 
 - View projects side by side and split terminals and files within each project. Double-click a tab to maximize its pane, move between panes with **⌘⌥ + arrow keys**, or distribute space evenly. Burim restores both levels of the layout after a normal restart.
-- Expand **Workspace files → Recent changes** to find up to 100 paths per open local project, including changes made while the project was hidden. Use **Diff** to compare staged and unstaged changes separately. Closing the project clears its list.
+- Expand **Workspace files → Recent changes** to find up to 100 paths per open local project, including changes made while the project was hidden. Use the diff icon on the right to compare staged and unstaged changes separately. Closing the project clears its list.
 - Open files refresh when they change on disk. Unsaved edits stay in the editor so you can compare versions when saving. Right-click a file to reveal it in Finder.
 - Navigate code with line numbers, **⌃G**, folding, and syntax highlighting for Python, shell scripts, and other languages. Burim also recognizes Python and shell scripts without extensions from their first line.
 - Find missing Codex and Claude Code conversations in local history. Check the link status in **Agents** and reconnect a resumed Codex conversation to its tab. Identifiable Codex questions and permission requests now have distinct labels.

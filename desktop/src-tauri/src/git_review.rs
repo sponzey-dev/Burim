@@ -33,6 +33,8 @@ struct Line {
 struct Comparison {
     lines: Vec<Line>,
     base: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sources: Option<[String; 2]>,
 }
 
 #[derive(Default, Serialize)]
@@ -233,7 +235,16 @@ fn compare(
     // A line number in the index is not necessarily a disk line number.
     let current = !deleted && (!staged || disk(root, path).is_ok_and(|d| d == after));
     let base = current.then(|| editor::digest(new_text));
-    compare_buffers(&before, &after, base)
+    let mut comparison = compare_buffers(&before, &after, base)?;
+    // Only the selected Git file needs parser context outside patch hunks.
+    // Reuse the exact validated buffers, including the index when disk differs.
+    if !comparison.lines.is_empty() {
+        comparison.sources = Some([
+            String::from_utf8(before).map_err(|_| "encoding")?,
+            String::from_utf8(after).map_err(|_| "encoding")?,
+        ]);
+    }
+    Ok(comparison)
 }
 
 fn compare_buffers(before: &[u8], after: &[u8], base: Option<String>) -> ReadResult<Comparison> {
@@ -272,7 +283,11 @@ fn compare_buffers(before: &[u8], after: &[u8], base: Option<String>) -> ReadRes
             });
         }
     }
-    Ok(Comparison { lines, base })
+    Ok(Comparison {
+        lines,
+        base,
+        sources: None,
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -383,6 +398,9 @@ mod tests {
             let lines: Vec<_> = cmp.lines.iter().map(|l| l.text.as_str()).collect();
             assert_eq!(lines, if staged { ["A", "B"] } else { ["B", "A"] });
             assert_eq!(cmp.base.is_some(), !staged);
+            let [old, new] = cmp.sources.unwrap();
+            assert_eq!(old, if staged { "A\n" } else { "B\n" });
+            assert_eq!(new, if staged { "B\n" } else { "A\n" });
             let args = if staged {
                 vec![
                     "diff",

@@ -934,6 +934,66 @@ impl Shell {
         (Some((kind, cwd, id)), save)
     }
 
+    fn remember_open(
+        &self,
+        root: &Path,
+        terminal: u32,
+        runtime: &agent_launch::Runtime,
+        selected: agent_launch::Conversation,
+    ) -> Result<(), Text> {
+        use agent_launch::{Agent, Conversation, SaveTime};
+        let changed = || Message::new("agent_menu.conversation_changed");
+        let time = SaveTime::now();
+        let (marker, result) = match selected {
+            Conversation::Codex(request) => {
+                // A shell awaiting confirmation of an updated CLI is not live.
+                let Some(live) = self.resume.reported(self.pty.as_ref()) else {
+                    return Ok(());
+                };
+                if live.id != request.id
+                    || live.cwd() != request.cwd()
+                    || self.resume.candidate(self.pty.as_ref(), root).is_none()
+                {
+                    return Err(changed().into());
+                }
+                let owner = self.resume.owner().ok_or_else(changed)?;
+                let id = live.id.as_deref().ok_or_else(changed)?;
+                let marker = runtime.failure(root, Agent::Codex, terminal, owner, live.cwd(), id);
+                (
+                    marker,
+                    agent_launch::remember_codex(root, live.clone(), time),
+                )
+            }
+            Conversation::Claude(session) => {
+                let _guard = runtime
+                    .lock_live(terminal, self.pty.as_ref())
+                    .ok_or_else(changed)?;
+                let live = runtime
+                    .live_claude(terminal, self.pty.as_ref())
+                    .ok_or_else(changed)?;
+                if live.session_id != session.session_id
+                    || live.cwd != session.cwd
+                    || live.transcript_path != session.transcript_path
+                {
+                    return Err(changed().into());
+                }
+                let marker = runtime.failure(
+                    root,
+                    Agent::Claude,
+                    terminal,
+                    &live.owner,
+                    &live.cwd,
+                    &live.session_id,
+                );
+                let result = agent_launch::remember_claude(root, session, time)
+                    .map_err(|_| Text::from(Message::new("agent_menu.history_save_failed")));
+                (marker, result)
+            }
+        };
+        agent_launch::mark_save_result(&marker, result.is_err(), time.at);
+        result
+    }
+
     fn current_conversation(
         &self,
         terminal: u32,
@@ -1030,6 +1090,7 @@ fn project_conversation(
         .collect();
     let folder = workspaces.folder_mut(id)?;
     let target = cwd.as_deref().unwrap_or(&folder.path);
+    let from_local = source.is_some() && conversation_id.is_some();
     let conversation = match (conversation_id, source) {
         (Some(id), Some(source)) => {
             conversation_recovery::selected(&folder.path, &paths, agent, target, &id, &source)?
@@ -1048,6 +1109,15 @@ fn project_conversation(
     let id = conversation.id().to_owned();
     let cwd = conversation.cwd().to_owned();
     let terminal = folder.conversation_tab(agent, &id, &cwd, runtime.as_ref(), &snapshot)?;
+    // Selecting a missing record can focus an existing tab. In that case
+    // there is no new launch event to recreate the history entry.
+    if from_local
+        && let (Some(terminal), Some(runtime)) = (terminal, runtime.as_ref())
+        && agent_launch::Conversation::label(&folder.path, &cwd, agent, &id, &Default::default())
+            .is_none()
+    {
+        folder.shells[&terminal].remember_open(&folder.path, terminal, runtime, conversation)?;
+    }
     Ok(ProjectConversation { terminal, id, cwd })
 }
 
@@ -1731,10 +1801,26 @@ fn check_codex(
     {
         return Err(changed().into());
     }
+    let persist = |shell: &Shell, resume: codex_resume::Resume| -> Result<(), Text> {
+        let owner = shell.resume.owner().ok_or_else(changed)?;
+        let runtime = desktop.agent_launch.lock().map_err(message)?;
+        let marker = runtime
+            .as_ref()
+            .map(|r| r.failure(&root, Agent::Codex, terminal, owner, &cwd, &key));
+        let time = SaveTime::now();
+        let result = agent_launch::remember_codex(&root, resume, time);
+        if let Some(marker) = marker {
+            agent_launch::mark_save_result(&marker, result.is_err(), time.at);
+        }
+        result
+    };
+    // A bare launch relies on the absence of competing tabs. An explicit
+    // resume has already been matched to this foreground process's own read.
+    let inferred = selection.as_ref().is_some_and(|s| {
+        s.recovered && !watch::codex_resume_args(s.pid).is_some_and(|(arg, _)| arg == key)
+    });
     for (&other, shell) in &folder.shells {
-        if other != terminal
-            && selection.as_ref().is_some_and(|s| s.recovered)
-            && shell.agent.as_ref().is_some_and(|a| a.name == "Codex")
+        if other != terminal && inferred && shell.agent.as_ref().is_some_and(|a| a.name == "Codex")
         {
             return Ok(None);
         }
@@ -1754,7 +1840,7 @@ fn check_codex(
                 )
                 .is_none()
                 {
-                    agent_launch::remember_codex(&root, live.clone(), SaveTime::now())?;
+                    persist(shell, live.clone())?;
                 }
                 return Ok(Some(other));
             }
@@ -1779,11 +1865,16 @@ fn check_codex(
         {
             return Err(changed().into());
         }
-        agent_launch::remember_codex(&root, resume.clone(), SaveTime::now())?;
-        if !shell.resume.assign(owner, resume, revision, s.recovered) {
+        // Keep the validated live identity on write failure so the same
+        // foreground owner can retry without another manual selection.
+        if !shell
+            .resume
+            .assign(owner, resume.clone(), revision, s.recovered)
+        {
             return Err(changed().into());
         }
         shell.pending_codex = None;
+        persist(shell, resume)?;
         return Ok(Some(terminal));
     }
     let resume = shell
@@ -1792,27 +1883,11 @@ fn check_codex(
         .filter(|r| r.cwd() == cwd && r.id.as_ref() == Some(&key))
         .ok_or_else(unknown)?
         .clone();
-    let runtime = desktop.agent_launch.lock().map_err(message)?;
-    let marker = runtime.as_ref().and_then(|r| {
-        Some(r.failure(
-            &root,
-            Agent::Codex,
-            terminal,
-            shell.resume.owner()?,
-            &cwd,
-            &key,
-        ))
-    });
     if !shell.resume.confirm(revision) {
         return Err(changed().into());
     }
     shell.pending_codex = None;
-    let time = SaveTime::now();
-    let result = agent_launch::remember_codex(&root, resume, time);
-    if let Some(marker) = marker {
-        agent_launch::mark_save_result(&marker, result.is_err(), time.at);
-    }
-    result?;
+    persist(shell, resume)?;
     Ok(Some(terminal))
 }
 
@@ -1998,21 +2073,21 @@ fn manual_codex_link_requires_the_same_tab_profile_and_local_source() {
             root.display()
         ),
     );
-    let event = |process: i32, sec: i64| {
+    let event = |process: i32, sec: i64, thread: &str| {
         format!(
-            "INSERT INTO logs VALUES({sec},999999999,'pid:{process}:{key}','codex_tui::app::history_pagination','{key}');"
+            "INSERT INTO logs VALUES({sec},999999999,'pid:{process}:{key}','codex_tui::app::history_pagination','{thread}');"
         )
     };
     db(
         "logs_2.sqlite",
         format!(
             "CREATE TABLE logs(ts INT,ts_nanos INT,process_uuid TEXT,target TEXT,thread_id TEXT); {} {}",
-            event(pid + 1, now / 1000),
-            event(pid, now / 1000 - 60)
+            event(pid + 1, now / 1000, key),
+            event(pid, now / 1000 - 60, key)
         ),
     );
     assert!(!retry(), "another PID or prior process lifetime");
-    db("logs_2.sqlite", event(pid, now / 1000));
+    db("logs_2.sqlite", event(pid, now / 1000, key));
     db(
         "state_5.sqlite",
         format!(
@@ -2073,51 +2148,141 @@ fn manual_codex_link_requires_the_same_tab_profile_and_local_source() {
     // history without writing any new messages or changing updated_at_ms.
     let resumed: codex_resume::Resume =
         serde_json::from_value(saved["workspaces"][0]["tabs"][0]["codex"].clone()).unwrap();
-    let pair = native_pty_system().openpty(PtySize::default()).unwrap();
-    let child = pair
-        .slave
-        .spawn_command(resumed.command(&root).unwrap())
-        .unwrap();
-    drop(pair.slave);
-    let pid = child.process_id().unwrap() as i32;
-    let mut next = Shell {
-        submitted: None,
-        agent: None,
-        resume: Default::default(),
-        pending_codex: None,
-        pty: pair.master,
-        child,
-        input: sync_channel(1).0,
-        exit: ShellExit::Agent,
-        launched_agent: Some(Agent::Codex),
+    let launch = |terminal, thread: &str| {
+        let mut request = resumed.clone();
+        request.id = Some(thread.into());
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let child = pair
+            .slave
+            .spawn_command(request.command(&root).unwrap())
+            .unwrap();
+        drop(pair.slave);
+        let pid = child.process_id().unwrap() as i32;
+        let mut next = Shell {
+            submitted: None,
+            agent: None,
+            resume: Default::default(),
+            pending_codex: None,
+            pty: pair.master,
+            child,
+            input: sync_channel(1).0,
+            exit: ShellExit::Agent,
+            launched_agent: Some(Agent::Codex),
+        };
+        let save = (0..100)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                let (_, save) =
+                    next.save_observation(terminal, pid, Agent::Codex, Some(&runtime), &root);
+                save.can_assign.then_some(save)
+            })
+            .expect("resume invocation recognized");
+        assert!(next.resume.current(next.pty.as_ref(), &root).is_none());
+        next.agent = Some(TerminalAgent {
+            pid,
+            started: "restart".into(),
+            name: "Codex",
+            save,
+            conversation: None,
+            history_modified: None,
+        });
+        desktop
+            .workspaces
+            .lock()
+            .unwrap()
+            .folder_mut(id)
+            .unwrap()
+            .shells
+            .insert(terminal, next);
+        pid
     };
-    let save = (0..100)
-        .find_map(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            let (_, save) = next.save_observation(1, pid, Agent::Codex, Some(&runtime), &root);
-            save.can_assign.then_some(save)
-        })
-        .expect("resume invocation recognized");
-    assert!(next.resume.current(next.pty.as_ref(), &root).is_none());
-    next.agent = Some(TerminalAgent {
-        pid,
-        started: "restart".into(),
-        name: "Codex",
-        save,
-        conversation: None,
-        history_modified: None,
-    });
-    desktop
-        .workspaces
-        .lock()
-        .unwrap()
-        .folder_mut(id)
-        .unwrap()
-        .shells
-        .insert(1, next);
+    let pid = launch(1, key);
     assert!(!recover_from_process(&desktop, id, 1, 0, pid, "restart".into()).unwrap());
-    db("logs_2.sqlite", event(pid, chrono::Utc::now().timestamp()));
-    assert!(recover_from_process(&desktop, id, 1, 0, pid, "restart".into()).unwrap());
+    db(
+        "logs_2.sqlite",
+        event(pid, chrono::Utc::now().timestamp(), key),
+    );
+    let other = "019b1c60-8fb6-7520-8f49-5a970cebce52";
+    let retry = || recover_from_process(&desktop, id, 1, 0, pid, "restart".into()).unwrap();
+    db(
+        "state_5.sqlite",
+        format!(
+            "UPDATE threads SET archived=1 WHERE id='{key}';
+         INSERT INTO threads VALUES('{other}','{}',0,{now});",
+            root.display()
+        ),
+    );
+    assert!(!retry(), "archived target");
+    db(
+        "state_5.sqlite",
+        format!("UPDATE threads SET archived=0 WHERE id='{key}';"),
+    );
+    db(
+        "logs_2.sqlite",
+        event(pid, chrono::Utc::now().timestamp(), other),
+    );
+    assert!(!retry(), "mixed history reads from the same process");
+    db(
+        "logs_2.sqlite",
+        format!("DELETE FROM logs WHERE thread_id='{other}';"),
+    );
+    let second = launch(2, other);
+    let other_source = dir.join(format!("rollout-sample-{other}.jsonl"));
+    std::fs::write(
+        &other_source,
+        format!("{header}\n{{}}\n").replace(key, other),
+    )
+    .unwrap();
+    db(
+        "logs_2.sqlite",
+        event(second, chrono::Utc::now().timestamp(), other),
+    );
+    assert!(retry(), "a simultaneous resume of Y should not block X");
+    assert!(!retry(), "a stale recovery must not be applied twice");
+    *desktop.agent_launch.lock().unwrap() = Some(runtime);
+    let lock = history.with_extension("lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    assert!(recover_from_process(&desktop, id, 2, 0, second, "restart".into()).is_err());
+    assert_eq!(Conversation::latest(&root, Agent::Codex).unwrap().id(), key);
+    let status = || {
+        let mut w = desktop.workspaces.lock().unwrap();
+        let shell = w.shell_mut(id, 2).unwrap();
+        let runtime = desktop.agent_launch.lock().unwrap();
+        let (target, save) =
+            shell.save_observation(2, second, Agent::Codex, runtime.as_ref(), &root);
+        assert_eq!(target.unwrap().2, other);
+        save
+    };
+    let failed = status();
+    assert_eq!(failed.state, "failed");
+    assert!(failed.retry.is_some());
+    std::fs::remove_dir(&lock).unwrap();
+    assert_eq!(
+        check_codex(&desktop, id, 2, failed.revision, None).unwrap(),
+        Some(2)
+    );
+    assert!(status().failed_at.is_none());
+    assert_eq!(
+        Conversation::latest(&root, Agent::Codex).unwrap().id(),
+        other
+    );
+    let mut session: workspace_session::Session = serde_json::from_value(serde_json::json!({
+        "version":1,"selected":root,"workspaces":[{"path":root,"active":0,
+        "tabs":[{"kind":"terminal","number":1,"terminal":1},
+                {"kind":"terminal","number":2,"terminal":2}]}]
+    }))
+    .unwrap();
+    session.capture_codex(&desktop.workspaces.lock().unwrap());
+    let tabs = &serde_json::to_value(session).unwrap()["workspaces"][0]["tabs"];
+    assert_eq!(tabs[0]["codex"]["id"], key);
+    assert_eq!(tabs[1]["codex"]["id"], other);
+    assert_eq!(
+        Conversation::recent(&root, &Default::default())
+            .entries
+            .len(),
+        2
+    );
 }
 
 #[tauri::command]

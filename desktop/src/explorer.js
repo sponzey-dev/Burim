@@ -1,7 +1,7 @@
 import { navigateTree } from "./navigation.js";
 import { invoke } from "@tauri-apps/api/core";
 import { bindMessage, bindText, renderMessage, t } from "./i18n.js";
-import { addActionGroup, createActionMenu } from "./controls.js";
+import { addActionGroup, createActionMenu, describeButton, fileTool } from "./controls.js";
 
 export function fileIcon(name) {
   const dot = name.lastIndexOf(".");
@@ -40,6 +40,28 @@ export function currentContext(context, id, visible, button, rows) {
     button.getClientRects().length > 0;
 }
 
+const gitCodes = {
+  modified:"M", added:"A", untracked:"U", renamed:"R", conflict:"!", unreadable:"?", deleted:"D",
+};
+
+export function fileDecoration(state, path, deleted) {
+  const changes = state?.paths.get(path) ?? [];
+  return {
+    recent: state?.kind === "none" && deleted === false,
+    code: changes.map(entry => gitCodes[entry.status]).join(""),
+    changes,
+  };
+}
+
+function gitDescription(path, changes) {
+  const details = changes.map(entry => {
+    const base = entry.status === "untracked" ? "newBase" : entry.staged ? "indexBase" : "diskBase";
+    const source = entry.previous ? " (" + entry.previous + ")" : "";
+    return t("git." + entry.status) + source + " · " + t("git." + base);
+  });
+  return [t("recent_files.compare_path", {path}), ...details].join(" · ");
+}
+
 export function markRecentFile(button, deleted) {
   const active = deleted === false;
   button.toggleAttribute("data-recent", active);
@@ -48,6 +70,22 @@ export function markRecentFile(button, deleted) {
     bindText(button, "", "aria-label");
     button.removeAttribute("aria-label");
   }
+}
+
+export function recentRow(path, open, compare) {
+  const line = document.createElement("div");
+  line.dataset.path = path;
+  const file = document.createElement("button");
+  file.textContent = file.title = path;
+  file.onclick = () => open(path);
+  const removed = document.createElement("small");
+  bindMessage(removed, "git.deleted");
+  const diff = document.createElement("button");
+  diff.className = "recent-diff";
+  fileTool(diff, "diff", () => t("recent_files.compare_path", { path }));
+  diff.onclick = () => compare(path, line);
+  line.append(file, removed, diff);
+  return line;
 }
 
 function recentList(root, recent, open, compare) {
@@ -87,19 +125,7 @@ function recentList(root, recent, open, compare) {
     for (const [path, deleted] of [...recent.entries].reverse()) {
       let line = lines.get(path);
       if (!line) {
-        line = document.createElement("div");
-        line.dataset.path = path;
-        const file = document.createElement("button");
-        file.textContent = file.title = path;
-        file.onclick = () => open(path);
-        const removed = document.createElement("small");
-        bindMessage(removed, "git.deleted");
-        const diff = document.createElement("button");
-        diff.className = "recent-diff";
-        bindMessage(diff, "recent_files.compare");
-        bindMessage(diff, "recent_files.compare_path", { path }, "aria-label");
-        diff.onclick = () => compare(path, line);
-        line.append(file, removed, diff);
+        line = recentRow(path, open, compare);
         lines.set(path, line);
       }
       line.firstChild.disabled = deleted;
@@ -116,25 +142,60 @@ function recentList(root, recent, open, compare) {
 
 export function createExplorer(root, id, open, recent, compare, actions) {
   let selected;
+  let lastRevealed;
+  let commandRevision = 0;
   let refreshing;
   let changing;
   let rescan = false;
   const changedFolders = new Set();
   const rows = new Map();
   const renderList = recentList(root, recent, open, compare);
+  let gitStatus;
+  const gitError = document.createElement("p");
+  gitError.setAttribute("role", "status");
+  gitError.hidden = true;
+  bindMessage(gitError, "git.failed");
+  root.append(gitError);
+  function decorateFile(button) {
+    const path = button.dataset.path;
+    const {code, changes, recent: dot} = fileDecoration(gitStatus, path, recent.entries.get(path));
+    if (button.hasAttribute("data-recent") !== dot) markRecentFile(button, !dot);
+    const line = button.parentElement;
+    let badge = line.querySelector(".tree-git");
+    if (!code) {
+      if (badge === document.activeElement) button.focus({preventScroll:true});
+      badge?.remove();
+      return;
+    }
+    if (!badge) {
+      badge = document.createElement("button");
+      badge.className = "tree-git icon-only";
+      badge.onclick = () => compare(path, line, badge);
+      button.after(badge);
+    }
+    badge.dataset.status = changes[0].status;
+    badge.textContent = code;
+    describeButton(badge, () => gitDescription(path, changes));
+  }
+  function setGitStatus(state) {
+    const previous = gitStatus;
+    gitStatus = state;
+    gitError.hidden = state.kind !== "failed";
+    for (const [path, button] of rows) {
+      if (button.hasAttribute("aria-expanded")) continue;
+      if (state.paths.has(path) || previous?.paths.has(path) ||
+          button.hasAttribute("data-recent") || recent.entries.has(path)) decorateFile(button);
+    }
+  }
   let marked = new Set();
   function renderRecent(changes) {
     renderList(changes);
-    const next = new Set();
-    for (const [path, deleted] of recent.entries) {
-      if (deleted) continue;
-      next.add(path);
-      const button = rows.get(path);
-      if (!marked.has(path) && button && !button.hasAttribute("aria-expanded")) markRecentFile(button, false);
-    }
-    for (const path of marked) {
-      const button = rows.get(path);
-      if (!next.has(path) && button?.hasAttribute("data-recent")) markRecentFile(button, true);
+    const next = new Set(recent.entries.keys());
+    if (gitStatus?.kind === "none") {
+      for (const path of new Set([...marked, ...next])) {
+        const button = rows.get(path);
+        if (button && !button.hasAttribute("aria-expanded")) decorateFile(button);
+      }
     }
     marked = next;
   }
@@ -147,6 +208,7 @@ export function createExplorer(root, id, open, recent, compare, actions) {
   const interrupt = () => { revealRevision++; };
   function collapse() {
     interrupt();
+    if (selected?.includes("/")) mark(selected.split("/")[0]);
     for (const button of rows.values()) {
       if (button.getAttribute("aria-expanded") === "true") {
         button.setAttribute("aria-expanded", "false");
@@ -156,7 +218,10 @@ export function createExplorer(root, id, open, recent, compare, actions) {
   }
   async function reveal(path, focus = false) {
     const revision = ++revealRevision;
-    if (!focus) mark(path);
+    if (!focus && path && path !== lastRevealed) {
+      lastRevealed = path;
+      mark(path);
+    }
     const current = () => revision === revealRevision && !root.hidden && !top.disposed;
     if (!path) {
       if (focus) { root.scrollTop = 0; tree.focus({preventScroll:true}); }
@@ -176,7 +241,6 @@ export function createExplorer(root, id, open, recent, compare, actions) {
   }
 
   function mark(path) {
-    if (!path) return;
     rows.get(selected)?.removeAttribute("aria-current");
     selected = path;
     rows.get(path)?.setAttribute("aria-current", "true");
@@ -223,7 +287,7 @@ export function createExplorer(root, id, open, recent, compare, actions) {
         for (const entry of entries.sort((a, b) => Number(b.directory) - Number(a.directory))) {
           const node = children.get(entry.path) ?? row(entry, depth);
           next.set(entry.path, node);
-          for (const item of [node.button, node.folder?.parent].filter(Boolean)) {
+          for (const item of [node.line ?? node.button, node.folder?.parent].filter(Boolean)) {
             if (item !== position) parent.insertBefore(item, position);
             position = item.nextSibling;
           }
@@ -315,45 +379,71 @@ export function createExplorer(root, id, open, recent, compare, actions) {
     rows.get(path)?.focus();
   }
 
-  function showFileMenu(button, path, directory, event) {
-    if (!actions.active() || editing?.busy) return;
+  function fileCommands(button, path, directory) {
     editing?.cancel();
+    const revision = ++commandRevision;
     const context = menuContext(id, path, directory);
-    const valid = () => !top.disposed &&
+    const valid = () => revision === commandRevision && !top.disposed &&
       currentContext(context, actions.selectedId(), actions.active(), button, rows);
     const snapshot = invoke("tree_target", { id, path, directory }).then(
       target => ({ target }), error => ({ error }));
+    async function execute(run) {
+      status.hidden = true;
+      try {
+        const { target, error } = await snapshot;
+        if (!valid()) return;
+        if (error) throw error;
+        await run(target);
+      } catch (detail) {
+        if (top.disposed || revision !== commandRevision) return;
+        reportCommandError(path, detail);
+      }
+    }
+    function create(isDir) {
+      return execute(async target => {
+        const parent = await destination(context.dir);
+        if (!valid()) return;
+        editName(parent, isDir ? "tree.folder" : "tree.file", "", isDir, async name => {
+          if (!valid()) throw { key: "tree.changed" };
+          const result = await invoke("tree_create", { target, name, directory: isDir });
+          await revealResult(result, [context.dir]);
+          if (!isDir && actions.active()) open(result);
+        });
+      });
+    }
+    return { context, execute, create };
+  }
+
+  function reportCommandError(path, detail) {
+    bindMessage(status, "tree.error", { path: path || ".", detail });
+    status.hidden = false;
+    status.scrollIntoView({ block: "nearest" });
+  }
+
+  function create(isDir) {
+    if (!actions.active() || editing?.busy) return;
+    const button = selected ? rows.get(selected) : tree;
+    if (!button?.getClientRects().length) return reportCommandError(selected, { key: "tree.changed" });
+    const directory = !selected || button.hasAttribute("aria-expanded");
+    return fileCommands(button, selected || "", directory).create(isDir);
+  }
+
+  function showFileMenu(button, path, directory, event) {
+    if (!actions.active() || editing?.busy) return;
+    const commands = fileCommands(button, path, directory);
+    const { context } = commands;
     const menu = createActionMenu(() => t("editor.workspace_files"), {
       contextTarget: button, dismissOnOutsidePointerDown: true,
     });
-    function command(key, run) {
+    function entry(key, run) {
       const action = document.createElement("button");
       bindMessage(action, key);
-      action.onclick = async () => {
-        status.hidden = true;
-        try {
-          const { target, error } = await snapshot;
-          if (!valid()) return;
-          if (error) throw error;
-          await run(target);
-        } catch (detail) {
-          if (top.disposed) return;
-          bindMessage(status, "tree.error", { path: path || ".", detail });
-          status.hidden = false;
-          status.scrollIntoView({ block: "nearest" });
-        }
-      };
+      action.onclick = run;
       return action;
     }
-    const create = (key, isDir) => command(key, async target => {
-      const parent = await destination(context.dir);
-      editName(parent, key, "", isDir, async name => {
-        const result = await invoke("tree_create", { target, name, directory: isDir });
-        await revealResult(result, [context.dir]);
-        if (!isDir && actions.active()) open(result);
-      });
-    });
-    addActionGroup(menu.popover, null, create("tree.file", false), create("tree.folder", true));
+    const command = (key, run) => entry(key, () => commands.execute(run));
+    const createEntry = (key, isDir) => entry(key, () => commands.create(isDir));
+    addActionGroup(menu.popover, null, createEntry("tree.file", false), createEntry("tree.folder", true));
     const location = action => target => invoke("tree_location", { target, action });
     addActionGroup(menu.popover, null, command("editor.reveal_file", location("reveal")),
       command("tree.terminal", actions.terminal));
@@ -442,13 +532,17 @@ export function createExplorer(root, id, open, recent, compare, actions) {
     button.title = entry.path;
     button.dataset.path = entry.path;
     rows.set(entry.path, button);
+    button.onfocus = () => mark(entry.path);
+    if (selected === entry.path) mark(selected);
     button.oncontextmenu = button.onkeydown = event => menuEvent(event, button, entry.path, entry.directory);
     if (!entry.directory) {
-      if (recent.entries.get(entry.path) === false) markRecentFile(button, false);
+      const line = document.createElement("div");
+      line.className = "tree-file";
+      line.append(button);
+      decorateFile(button);
       actions.bindFile?.(button, entry.path);
-      button.onclick = () => open(entry.path);
-      if (selected === entry.path) mark(selected);
-      return { button };
+      button.onclick = () => { mark(entry.path); open(entry.path); };
+      return { button, line };
     }
     const group = document.createElement("div");
     group.className = "tree-group";
@@ -458,6 +552,8 @@ export function createExplorer(root, id, open, recent, compare, actions) {
     button.setAttribute("aria-expanded", "false");
     button.onclick = () => {
       interrupt();
+      button.focus({ preventScroll: true });
+      mark(entry.path);
       group.hidden = !group.hidden;
       button.setAttribute("aria-expanded", String(!group.hidden));
       if (!group.hidden) void refreshVisible(folder, false);
@@ -468,7 +564,7 @@ export function createExplorer(root, id, open, recent, compare, actions) {
   function remove(node) {
     if (fileMenu?.trigger === node.button) fileMenu.popover.hidePopover();
     rows.delete(node.button.dataset.path);
-    node.button.remove();
+    (node.line ?? node.button).remove();
     if (node.folder) {
       disposeBranch(node.folder);
       node.folder.parent.remove();
@@ -513,6 +609,9 @@ export function createExplorer(root, id, open, recent, compare, actions) {
   root.append(status, tree);
   const top = branch(tree, "", 0);
   tree.tabIndex = 0;
+  root.onclick = event => {
+    if (event.target === root || event.target === tree) mark(undefined);
+  };
   root.oncontextmenu = event => {
     if (event.target === root || (tree.contains(event.target) && !event.target.closest("input,button"))) {
       menuEvent(event, tree);
@@ -578,7 +677,7 @@ export function createExplorer(root, id, open, recent, compare, actions) {
   tree.onkeydown = event => {
     const current = event.target;
     if (current === tree) menuEvent(event, tree);
-    const visible = Array.from(tree.querySelectorAll("button")).filter(row => row.clientHeight);
+    const visible = Array.from(tree.querySelectorAll(".tree-row, .tree-retry")).filter(row => row.clientHeight);
     const index = visible.indexOf(current);
     if (index < 0 || event.isComposing) return;
     const expanded = current.getAttribute("aria-expanded");
@@ -592,7 +691,7 @@ export function createExplorer(root, id, open, recent, compare, actions) {
         break;
       case "ArrowLeft":
         if (expanded === "true") current.click();
-        else if (current.parentElement !== tree) next = current.parentElement.previousElementSibling;
+        else next = current.closest(".tree-group")?.previousElementSibling;
         break;
       case "Home": next = visible[0]; break;
       case "End": next = visible.at(-1); break;
@@ -602,8 +701,8 @@ export function createExplorer(root, id, open, recent, compare, actions) {
     next?.focus();
   };
   void load(top);
-  return { mark, reveal, collapse, interrupt, refresh, changed, renderRecent,
-    cancelEdit: () => editing?.cancel(),
+  return { mark, reveal, collapse, interrupt, refresh, changed, renderRecent, setGitStatus, create,
+    cancelEdit() { commandRevision++; editing?.cancel(); },
     rootMenu: event => menuEvent(event, event.currentTarget),
     dispose() {
       fileMenu?.popover.hidePopover();

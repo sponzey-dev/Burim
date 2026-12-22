@@ -23,3 +23,18 @@ test("workspace edges use viewport coordinates and outer frame minimums", () => 
   frame.clientHeight--;
   assert.equal(side(560,96),undefined);
 });
+
+test("tab insertion follows scrolled midpoints and stays inside the pin group", async () => {
+  const { tabInsertion } = await import("./split-view.js");
+  const items = [-80,0,80,160,240].map((left,i) => ({
+    pinned:i<2, row:{getBoundingClientRect:()=>({left,width:80})},
+  }));
+  const [p,q,a,b,c] = items;
+  assert.equal(tabInsertion(items,a,199),undefined);
+  assert.deepEqual(tabInsertion(items,a,201),{target:b,edge:"after"});
+  assert.deepEqual(tabInsertion(items,a,480),{target:c,edge:"after"});
+  assert.deepEqual(tabInsertion(items,c,25),{target:a,edge:"before"});
+  assert.deepEqual(tabInsertion(items,p,280),{target:q,edge:"after"});
+  assert.equal(tabInsertion(items,q,280),undefined);
+  assert.equal(tabInsertion(items,{},0),undefined);
+});

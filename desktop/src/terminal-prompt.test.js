@@ -77,3 +77,82 @@ test("a wide Korean glyph wrapping before the Codex margin is not a newline", as
   assert.equal(promptCopyText(term), "12345678한글\n새 줄");
   term.dispose();
 });
+
+async function cutFixture(t) {
+  const {bindTerminalCut} = await import("./terminal-prompt.js");
+  const term = new xterm.Terminal({cols:44,rows:10,allowProposedApi:true});
+  const element = new EventTarget(), textarea = new EventTarget();
+  textarea.ownerDocument = {activeElement:textarea,hasFocus:()=>true};
+  Object.defineProperties(term,{textarea:{value:textarea},element:{value:element}});
+  const sent=[], writes=[], failures=[];
+  term.onData(s=>sent.push(s));
+  let session={};
+  const release=bindTerminalCut(term,()=>session,text=>{
+    const job=Promise.withResolvers();
+    writes.push({...job,text});
+    return job.promise;
+  },error=>failures.push(error));
+  t.after(()=>{release();term.dispose();});
+  const draw = s=>new Promise(done=>term.write(s,done));
+  const paint = text=>draw("\x1b[2J\x1b[5;1H\x1b[1m›\x1b[0m left \x1b[7m"+text+"\x1b[0m");
+  await draw("\x1b[?1049h\x1b[?1002h\x1b[?1006h");
+  await paint("한글");
+  const key=(options={})=>element.dispatchEvent(Object.assign(new Event("keydown",{cancelable:true}),
+    {code:"KeyX",key:"ㅌ",metaKey:true,...options}));
+  return {key,term,paint,textarea,sent,writes,failures,release,setSession(s){session=s;}};
+}
+
+test("Command+X waits for successful clipboard write and deletes once per Codex selection",async t=>{
+  const {key,sent,writes,paint,textarea}=await cutFixture(t);
+  assert.equal(key(),false);
+  key({repeat:true});
+  key();
+  assert.deepEqual(writes.map(w=>w.text),["한글"]);
+  assert.deepEqual(sent,[]);
+  writes[0].resolve();
+  await new Promise(setImmediate);
+  assert.deepEqual(sent,["\x7f"]);
+  key();
+  assert.equal(writes.length,1);
+  await paint("hello\x1b[6;3H다음 줄");
+  assert.equal(textarea.dispatchEvent(new Event("beforecut",{cancelable:true})),false);
+  assert.equal(textarea.dispatchEvent(new Event("cut",{cancelable:true})),false);
+  assert.equal(writes[1].text,"hello\n다음 줄");
+  writes[1].resolve();
+  await new Promise(setImmediate);
+  assert.deepEqual(sent,["\x7f","\x7f"]);
+});
+
+test("cut ignores terminal output, hidden payloads, IME, unsupported sessions and control keys",async t=>{
+  const {key,paint,term,writes,sent,setSession}=await cutFixture(t);
+  for(const options of [{ctrlKey:true,metaKey:false},{altKey:true},{isComposing:true},{keyCode:229},{repeat:true}]) key(options);
+  // The headless xterm has no DOM selection service.
+  term.hasSelection=()=>true;
+  key();
+  term.hasSelection=()=>false;
+  for(const text of ["","[Pasted Content 1506 chars]","[Image #1]","one\x1b[5;20Htwo"]){
+    await paint(text); key();
+  }
+  await paint("safe");
+  setSession(null);
+  key();
+  assert.deepEqual(writes,[]);
+  assert.deepEqual(sent,[]);
+});
+
+test("cut preserves input on clipboard failure, focus or selection changes, new input, replacement and disposal",async t=>{
+  const {key,paint,term,textarea,writes,sent,failures,release,setSession}=await cutFixture(t);
+  key();writes[0].reject(new Error("clipboard"));
+  await new Promise(setImmediate);
+  assert.equal(failures.length,1);
+  for(const interrupt of [()=>textarea.dispatchEvent(new Event("blur")),
+    ()=>paint("changed"),()=>term.input("x",true),()=>setSession({}),()=>release()]) {
+    const count=writes.length;
+    key();
+    assert.equal(writes.length,count+1);
+    await interrupt();
+    writes.at(-1).resolve();
+    await new Promise(setImmediate);
+  }
+  assert.deepEqual(sent,["x"]);
+});
