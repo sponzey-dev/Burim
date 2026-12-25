@@ -156,3 +156,49 @@ test("cut preserves input on clipboard failure, focus or selection changes, new 
   }
   assert.deepEqual(sent,["x"]);
 });
+
+test("a menu cut cannot follow a different Codex selection or switch sessions", async t => {
+  const {release,paint,writes,sent,textarea,setSession} = await cutFixture(t);
+  const old = release.prepare();
+  await paint("changed");
+  await old();
+  assert.equal(writes.length,0);
+  const replaced = release.prepare();
+  setSession({});
+  await replaced();
+  assert.equal(writes.length,0);
+  const current = release.prepare();
+  textarea.dispatchEvent(new Event("blur")); // menu, then back to the same field
+  const pending = current();
+  assert.equal(writes[0].text,"changed");
+  writes[0].resolve();
+  await pending;
+  assert.deepEqual(sent,["\x7f"]);
+});
+
+test("menu paste checks the session again and never submits raw line breaks", async () => {
+  const {pasteTerminalText} = await import("./terminal-menu.js");
+  const values = [];
+  const term = {modes:{bracketedPasteMode:false},paste:text=>values.push(text)};
+  let active = true;
+  const paste = text=>pasteTerminalText(term,()=>active,async()=>text);
+  await paste("한글");
+  await assert.rejects(paste("cmd\n"));
+  term.modes.bracketedPasteMode=true;
+  await paste("draft\nline");
+  const stale = paste("wrong");
+  active=false;
+  await stale;
+  assert.deepEqual(values,["한글","draft\nline"]);
+});
+
+test("a compact Codex composer can end on the penultimate row with no footer", async () => {
+  const {promptCopyText} = await import("./terminal-prompt.js");
+  const term = new xterm.Terminal({cols:32,rows:10});
+  const draw = s => new Promise(done => term.write(s,done));
+  await draw("\x1b[?1049h\x1b[?1002h\x1b[9;1H\x1b[1m›\x1b[0m \x1b[7mtest 한글\x1b[0m");
+  assert.equal(promptCopyText(term),"test 한글");
+  await draw("\x1b[10;1Hfooter\x1b[9;12H");
+  assert.equal(promptCopyText(term),undefined);
+  term.dispose();
+});

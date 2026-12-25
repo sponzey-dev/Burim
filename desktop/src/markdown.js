@@ -37,9 +37,10 @@ function slug(text) {
   return text.toLowerCase().trim().replace(/[^\p{L}\p{M}\p{N}\s_-]/gu, "").replace(/\s+/g, "-");
 }
 
-export function renderMarkdown(root, source, { path, openLink, loadImage }) {
+export function renderMarkdown(root, source, { path, openLink, loadImage, images = new Map() }) {
   // Use the lexer only. Document-provided markup is never passed to an HTML parser.
   const headings = new Map();
+  const pictures = new Map();
   const make = tag => root.ownerDocument.createElement(tag);
   const headingId = text => {
     const base = slug(text) || "section";
@@ -125,10 +126,8 @@ export function renderMarkdown(root, source, { path, openLink, loadImage }) {
           }
           const image = append("img");
           image.alt = token.text;
-          void loadImage(target.path).then(url => {
-            if (url) image.src = url;
-            else image.replaceWith(token.text);
-          }, () => image.replaceWith(token.text));
+          if (!pictures.has(target.path)) pictures.set(target.path, []);
+          pictures.get(target.path).push(image);
           break;
         }
         case "space": case "def": break;
@@ -139,5 +138,19 @@ export function renderMarkdown(root, source, { path, openLink, loadImage }) {
     }
   };
   render(root, marked.lexer(source, { gfm: true }));
+  for (const [target, nodes] of pictures) {
+    let revision = 0;
+    const refresh = async () => {
+      const request = ++revision;
+      const url = await loadImage(target).catch(() => null);
+      if (request !== revision || images.get(target) !== refresh) return;
+      for (const image of nodes) {
+        if (url) image.src = url;
+        else image.removeAttribute("src"); // Keep the alt text and retry on recreation.
+      }
+    };
+    images.set(target, refresh);
+    void refresh();
+  }
   return headings;
 }

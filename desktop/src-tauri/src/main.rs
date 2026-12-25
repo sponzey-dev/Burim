@@ -190,6 +190,25 @@ async fn copy_terminal_selection(window: tauri::Window, text: String) -> Result<
         .map_err(message)
 }
 
+#[tauri::command]
+async fn terminal_paste_text(window: tauri::Window) -> Result<String, Text> {
+    if window.label() != "main" || !window.is_focused().map_err(message)? {
+        return Ok(String::new());
+    }
+    tauri::async_runtime::spawn_blocking(|| {
+        let output = std::process::Command::new("/usr/bin/pbpaste")
+            .env("LC_ALL", "en_US.UTF-8")
+            .output()
+            .map_err(message)?;
+        if !output.status.success() {
+            return Err(Message::new("terminal.paste_failed").into());
+        }
+        String::from_utf8(output.stdout).map_err(|_| Message::new("terminal.paste_failed").into())
+    })
+    .await
+    .map_err(message)?
+}
+
 fn message(error: impl std::fmt::Display) -> Text {
     error.to_string().into()
 }
@@ -2555,6 +2574,7 @@ fn main() {
             close_terminal,
             write_terminal,
             copy_terminal_selection,
+            terminal_paste_text,
             resize_terminal,
             terminal_running,
             close_workspace,

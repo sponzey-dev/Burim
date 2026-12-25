@@ -5,6 +5,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { attachTerminalIme } from "./terminal-ime.js";
 import { bindTerminalLinks, terminalTarget } from "./terminal-links.js";
 import { bindTerminalFind } from "./terminal-find.js";
+import { bindTerminalMenu } from "./terminal-menu.js";
 import { bindCodexPromptSelection, bindTerminalCopy, bindTerminalCut } from "./terminal-prompt.js";
 import { bindMessage, bindText, renderMessage, t } from "./i18n.js";
 import { createCodexStatus } from "./agent-state.js";
@@ -129,7 +130,7 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
       notice(null);
       resize();
       if (cols !== terminal.cols || rows !== terminal.rows) syncSize(terminal);
-      if (canInput()) focus();
+      if (canInput() && (document.activeElement === document.body || status.contains(document.activeElement))) focus();
     } catch (detail) {
       current.ended = true;
       if (projectAgent || location) {
@@ -221,7 +222,12 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
       const ime = attachTerminalIme(terminal, prompt.selectAll);
       const unbindCut = bindTerminalCut(terminal,
         () => prompt.canEdit() && !ime.hasPendingInput() && item.agent, writeClipboard, report);
+      const unbindMenu = bindTerminalMenu(host, terminal, {
+        session: () => visible() && canInput() && run, prompt, ime,
+        cut: unbindCut, copy: unbindCopy, read: () => invoke("terminal_paste_text"), report,
+      });
       cleanup = () => {
+        unbindMenu();
         unbindCut();
         unbindCopy();
         unbindLinks();
@@ -229,6 +235,7 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
         prompt.dispose();
       };
       observer.observe(host);
+      if (canInput()) focus();
       return start(codex, false, null, projectAgent, location);
     },
     close() {

@@ -101,6 +101,8 @@ button:disabled { opacity: .55; cursor: default; }
 }
 .action-group button:not(:disabled):hover, .action-group button:focus-visible { background: #334852; }
 .action-group button.menu-danger { color: #ffc7ab; }
+.terminal-menu .action-group button { display: flex; justify-content: space-between; gap: 28px; }
+.terminal-menu kbd { font: inherit; opacity: .75; }
 .primary { color: #0c2623; background: #85e2ca; border-color: #85e2ca; font-weight: 650; }
 .primary:hover { background: #a9ecda; }
 .danger { color: #fff2ed; background: #813e39; border-color: #ab5750; }
@@ -214,7 +216,7 @@ body:has(#workspaces .workspace[data-dragging]) * { cursor: grabbing; user-selec
   #explorer button[aria-controls=trees] span { padding-inline:15px 1px; }
   .file-tools { --tool-width:20px; }
 }
-#explorer .file-tools .icon-only, #trees .recent-files button.file-tool {
+#explorer .file-tools .icon-only, #trees .recent-files button.file-tool, .editor-toolbar .document-refresh {
   display:inline-flex; align-items:center; justify-content:center; flex:none;
   width:var(--tool-width, 23px); height:24px; padding:0; background:transparent; border:none;
   border-radius:4px; color:#bccbd0;
@@ -225,7 +227,7 @@ body:has(#workspaces .workspace[data-dragging]) * { cursor: grabbing; user-selec
 }
 #explorer .file-tools [data-icon=finish] { color:#ffb493; }
 .file-tool[data-icon=finish] svg { fill:currentColor; }
-#explorer .file-tools .icon-only:enabled:hover, #trees .recent-files button.file-tool:hover {
+#explorer .file-tools .icon-only:enabled:hover, #trees .recent-files button.file-tool:hover, .editor-toolbar .document-refresh:hover {
   color:#9be4d1; background:#ffffff14;
 }
 #file-tools .action-group button { display:flex; align-items:center; gap:8px; }

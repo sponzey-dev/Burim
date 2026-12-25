@@ -15,7 +15,8 @@ size_t burim_pdf_page(const uint8_t *bytes, size_t length, uint32_t number,
         size_t size = 0;
         if (!CGPDFDocumentIsEncrypted(doc)) {
             *count = (uint32_t)CGPDFDocumentGetNumberOfPages(doc);
-            CGPDFPageRef page = number && number <= *count ? CGPDFDocumentGetPage(doc, number) : NULL;
+            // A replacement can be shorter than the page currently on screen.
+            CGPDFPageRef page = number && *count ? CGPDFDocumentGetPage(doc, MIN(number, *count)) : NULL;
             if (page) {
                 CGRect box = CGPDFPageGetBoxRect(page, kCGPDFCropBox);
                 CGFloat w = box.size.width, h = box.size.height;

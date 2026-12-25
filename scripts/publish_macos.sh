@@ -60,6 +60,17 @@ fi
 if [[ "$release" == null ]]; then
     gh release create "$tag" --repo "$repo" --verify-tag --draft --title "Burim $tag" --notes-file "$directory/notes.md"
     release=$(lookup_release)
+    # A successful create can precede visibility in the paginated release list.
+    # Retry only the read, never creation, upload or publication.
+    for delay in 1 2 4; do
+        [[ "$release" == null ]] || break
+        sleep "$delay"
+        release=$(lookup_release)
+    done
+    if [[ "$release" == null ]]; then
+        echo "Created draft for $tag is still missing from the release list." >&2
+        exit 1
+    fi
 fi
 jq -e --arg marker "$marker" '.draft and (.body | contains($marker))' <<<"$release" >/dev/null
 if [[ "$(jq -r '.body' <<<"$release")" != "$(cat "$directory/notes.md")" ]]; then

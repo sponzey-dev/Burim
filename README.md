@@ -6,7 +6,7 @@ Sponzey Burim is a macOS workspace for developers who use AI coding agents acros
 
 ## Install on macOS
 
-**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.1.7_macos_arm64.dmg` and `SHA256SUMS` from the [v0.1.7 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.7).
+**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.1.8_macos_arm64.dmg` and `SHA256SUMS` from the [v0.1.8 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.8).
 
 This release uses an ad hoc signature and has no Apple notarization or verified Developer ID. macOS may block the first launch. Managed Macs can prohibit an exception.
 
@@ -28,7 +28,11 @@ If both versions changed, press **⌘S** and use **Previous change** and **Next 
 
 Burim temporarily stores unsaved text and selections in a folder restricted to your Mac user account. These copies can include sensitive files such as `.env`. Changes made since the last successful copy may be missing. Saving or discarding an edit clears its copy. On a normal quit you can still choose which drafts to keep.
 
+**Refresh a document.** Click the refresh icon in a file’s toolbar to check just that tab. Local pictures in a Markdown preview update even if the text stays the same. Return to a hidden workspace to see changes made while it was out of view. A replaced PDF keeps your page and zoom. If the new document is shorter, Burim shows its last available page. Refreshing preserves unsaved edits.
+
 **Copy and cut prompt text.** Press **⌘C** to copy a terminal selection. In the Codex prompt, drag to select text or use **⌘A** to select the entire draft, then press **⌘X** to cut. If you switch tabs or change the selection while copying, Burim leaves the draft intact. Burim skips drafts that scroll beyond the visible input area. Cut is unavailable for collapsed pastes, image attachments, unfinished input compositions and terminal output. **Ctrl+C** and **Ctrl+X** still go to the CLI.
+
+**Terminal edit menu.** Right-click the terminal to see available commands and shortcuts. Selected output can only be copied. Use ↑ and ↓ to choose a command, Enter to run it, or Esc to return to the input. The menu blocks multiline pastes when the terminal would interpret a line break as Enter.
 
 **Open terminal links.** Click a link or a path such as `src/app.py:12:3` in agent output to open the file at that line and column. Relative paths start at the workspace root. Use quotes, backticks or a Markdown link for paths with spaces. Image and PDF links reuse the matching viewer tab. HTTP and HTTPS links open in your default browser. For absolute paths and `~/` files outside the workspace, confirm the full path to reveal the file in Finder.
 
@@ -124,6 +128,13 @@ Run `codex` or `claude` without arguments in Burim’s built-in zsh to continue 
 **Profiles and plugins.** Personal and Work keep separate repositories, recent folders, and plugin settings. Use **Plugins** to register a trusted local package such as the [project tags example](plugins/project-tags/README.md).
 
 ## Release history
+
+### [v0.1.8](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.8)
+
+- Markdown previews now refresh when a local picture changes, even if the document text stays the same. Returning to a hidden workspace also refreshes open files without overwriting your edits.
+- Use **Refresh current file** in the document toolbar to recheck one tab. Images and PDFs update in place. If a replacement PDF has fewer pages, the viewer moves to the last available page when needed.
+- Right-click the terminal to see available editing commands and shortcuts. Use the arrow keys and Enter to choose a command or Esc to return to the input. Codex selections work in narrow panes with a hidden footer.
+- Type immediately after switching tabs or panes. A delayed focus change no longer interrupts a search you just started.
 
 ### [v0.1.7](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.7)
 

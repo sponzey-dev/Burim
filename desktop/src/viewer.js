@@ -3,6 +3,7 @@ import { bindMessage } from "./i18n.js";
 import { fileView } from "./document-preview.js";
 import { affectsDocument } from "./editor-refresh.js";
 import { breadcrumbs } from "./breadcrumbs.js";
+import { addDocumentRefresh } from "./controls.js";
 
 export async function createViewer(workspace, path) {
   const panel = document.createElement("section");
@@ -20,6 +21,7 @@ export async function createViewer(workspace, path) {
   const output = pages.querySelector("output");
   const title = panel.querySelector(".editor-path");
   let page = 1, count = 1, scale, image, generation = 0, locked, disposed;
+  let loading, pending, turningTo;
   const label = (button, key) => {
     for (const attr of ["title", "aria-label"]) bindMessage(button, key, {}, attr);
   };
@@ -46,9 +48,31 @@ export async function createViewer(workspace, path) {
   prev.onclick = () => load(page - 1);
   next.onclick = () => load(page + 1);
 
-  async function load(number, initial = false, refresh = false) {
+  function load(number, initial = false, refresh = false) {
     if (disposed || locked) return;
-    const ticket = ++generation;
+    // Follow a page turn already in flight. Collapse a burst to its last read.
+    if (refresh && pending) return loading;
+    if (refresh && turningTo != null) {
+      number = turningTo;
+      refresh = false;
+    }
+    pending = { number, initial, refresh, ticket: ++generation };
+    return loading ??= drain();
+  }
+  async function drain() {
+    try {
+      while (pending && !disposed && !locked) {
+        const request = pending;
+        pending = undefined;
+        turningTo = request.refresh ? undefined : request.number;
+        await renderPage(request);
+        turningTo = undefined;
+      }
+    } finally {
+      loading = undefined;
+    }
+  }
+  async function renderPage({ number, initial, refresh, ticket }) {
     const kind = fileView(path);
     pages.hidden = kind !== "pdf";
     prev.disabled = next.disabled = true;
@@ -65,7 +89,7 @@ export async function createViewer(workspace, path) {
       await decoded.decode();
       if (ticket !== generation) return;
       image = decoded;
-      page = number;
+      page = Math.min(number, total);
       count = total;
       output.textContent = page + " / " + count;
       surface.replaceChildren(image);
@@ -82,13 +106,14 @@ export async function createViewer(workspace, path) {
       output.textContent = "—";
     } finally {
       if (ticket === generation) {
-        prev.disabled = page <= 1;
-        next.disabled = page >= count;
+        prev.disabled = !image || page <= 1;
+        next.disabled = !image || page >= count;
       }
     }
   }
   breadcrumbs(title, workspace, path);
   await load(1, true);
+  addDocumentRefresh(panel.querySelector(".editor-toolbar"), () => load(page, false, true));
   return {
     kind: "viewer", panel, get path() { return path; },
     name() {
@@ -97,7 +122,11 @@ export async function createViewer(workspace, path) {
     },
     dirty: () => false, busy: () => Boolean(locked),
     focus: () => surface.focus({preventScroll: true}),
-    lockPath(value) { locked = value; if (locked) generation++; else void load(page); },
+    lockPath(value) {
+      locked = value;
+      if (locked) { generation++; pending = turningTo = undefined; }
+      else void load(page, false, true);
+    },
     moved(next) { path = next; breadcrumbs(title, workspace, path); },
     refreshDisk(paths) {
       if (!paths || affectsDocument([path], paths)) return load(page, false, true);

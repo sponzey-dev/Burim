@@ -4,7 +4,9 @@ export function codexPromptSelection(terminal) {
   const { buffer: { active }, cols, rows, modes } = terminal;
   if (active.type !== "alternate" || !["drag", "any"].includes(modes.mouseTrackingMode)) return;
   const { baseY, cursorX, cursorY } = active;
-  if (cursorY >= rows - 2) return;
+  // Narrow split panes can hide the footer, leaving only one blank row.
+  if (cursorY >= rows - 1 || (cursorY === rows - 2 &&
+      active.getLine(baseY + rows - 1)?.translateToString(true).trim())) return;
   const cell = active.getNullCell();
   for (let row = cursorY; row >= 0; row--) {
     const line = active.getLine(baseY + row);
@@ -86,7 +88,8 @@ function promptSelection(terminal, cutting = false) {
   }
   if (start == null) return;
   let text = "", touches = false, lastRow = -1, lastColumn, first;
-  for (let y = top; y < rows-2; y++) {
+  const end = Math.max(rows - 2, cursorY + 1);
+  for (let y = top; y < end; y++) {
     const line = active.getLine(baseY+y);
     if (!line || (y > top && line.translateToString(true,0,start).trim())) break;
     // A paste or attachment chip stands in for a larger payload. Cutting
@@ -130,9 +133,9 @@ export function bindTerminalCut(terminal, currentSession, write, report) {
   async function cut(event) {
     const range = selected();
     if (!range) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    if (busy || event.repeat || same(range,deleted)) return;
+    event?.preventDefault();
+    event?.stopImmediatePropagation();
+    if (busy || event?.repeat || same(range,deleted)) return;
     const start = revision;
     busy = true;
     try {
@@ -166,12 +169,18 @@ export function bindTerminalCut(terminal, currentSession, write, report) {
     }),
   ];
   for (const [target,type,fn] of listeners) target.addEventListener(type,fn,true);
-  return () => {
+  const dispose = () => {
     disposed = true;
     invalidate();
     for (const sub of subscriptions) sub.dispose();
     for (const [target,type,fn] of listeners) target.removeEventListener(type,fn,true);
   };
+  dispose.prepare = () => {
+    const range = selected();
+    if (!range || busy || same(range, deleted)) return;
+    return () => same(range, selected()) && cut();
+  };
+  return dispose;
 }
 
 export function bindTerminalCopy(terminal, selected, canCopyPrompt, write) {
@@ -201,9 +210,14 @@ export function bindTerminalCopy(terminal, selected, canCopyPrompt, write) {
   textarea.addEventListener("beforecopy",before,true);
   textarea.addEventListener("copy",copy,true);
   terminal.element.addEventListener("keydown",key,true);
-  return () => {
+  const dispose = () => {
     textarea.removeEventListener("beforecopy",before,true);
     textarea.removeEventListener("copy",copy,true);
     terminal.element.removeEventListener("keydown",key,true);
   };
+  dispose.prepare = () => {
+    const text = selection();
+    if (text) return () => selection() === text && write(text);
+  };
+  return dispose;
 }

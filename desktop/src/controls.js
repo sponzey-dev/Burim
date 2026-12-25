@@ -1,4 +1,4 @@
-import { bindText } from "./i18n.js";
+import { bindText, t } from "./i18n.js";
 
 const fileIcons = {
   up: "M5 15L12 8L19 15",
@@ -20,6 +20,25 @@ const fileIcons = {
   diff: "M8 17H4V3H14V6M9 7H20V21H9ZM12 12H17M14.5 9.5V14.5M12 17H17",
   history: "M3 5V10H8M3 10A9 9 0 1 1 4 16M12 7V12L16 14",
 };
+
+// Activate once, including in WebKit when Return would otherwise reach the PTY.
+export function activateOnEnter(event) {
+  if (event.key !== "Enter" || event.isComposing || event.keyCode === 229 ||
+      event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (!event.repeat) event.currentTarget.click();
+}
+
+export function addDocumentRefresh(toolbar, refresh) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "document-refresh";
+  fileTool(button, "refresh", () => t("editor.refresh_document"));
+  button.onclick = () => refresh();
+  button.onkeydown = activateOnEnter;
+  toolbar.append(button);
+}
 
 export function fileTool(button, icon, label) {
   if (button.dataset.icon === icon) return;

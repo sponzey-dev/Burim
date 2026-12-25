@@ -11,6 +11,7 @@ import "@xterm/xterm/css/xterm.css";
 import { setupGitReview } from "./git-review.js";
 import { createViewer } from "./viewer.js";
 import { fileView } from "./document-preview.js";
+import { affectsDocument } from "./editor-refresh.js";
 import { createEditor } from "./editor.js";
 import { createEditorFontSettings } from "./editor-font.js";
 import { confirmDocument, confirmTrash } from "./file-dialogs.js";
@@ -370,6 +371,8 @@ function focusTerminal(workspace) {
 
 function paintBoard() {
   const visible = new Set(leaves(displayRoot(slots)).map(slot => slot.workspace));
+  // The split renderer changes frame.hidden itself. Capture transitions first.
+  const revealed = [...visible].filter(item => item.frame.hidden);
   outer.render(slot => slot.workspace.frame);
   for (const item of workspaces.values()) {
     item.cancelDrag();
@@ -377,9 +380,7 @@ function paintBoard() {
     item.tree.hidden = !current;
     item.button.setAttribute("aria-current", String(current));
     item.button.toggleAttribute("data-visible", visible.has(item));
-    const revealed = item.frame.hidden && visible.has(item);
     item.frame.hidden = !visible.has(item);
-    if (revealed) refreshOpenDocuments(item);
     item.frame.toggleAttribute("data-current", current);
     item.frame.firstChild.hidden = !slots.root?.axis;
     item.balance.disabled = Boolean(slots.zoomed);
@@ -387,6 +388,7 @@ function paintBoard() {
     item.restore.hidden = !slots.zoomed;
     if (!item.frame.hidden && !current) item.panes.render();
   }
+  for (const item of revealed) refreshOpenDocuments(item);
 }
 
 function select(workspace, target = workspace?.active, focus = true) {
@@ -528,9 +530,14 @@ function activate(workspace, item, focus = true) {
   if (!watched.has(workspace.id)) item.refreshDisk?.();
   if (isCurrentAgent(item) && updateAgentState(workspace, item, true)) renderAgents();
   if (!focus) return;
+  // Route the next keystroke immediately. A later frame may reveal the pane
+  // but must not take focus back from a search box, menu or another input.
+  const ready = canInput() && (!item.terminal || item.terminal.textarea);
+  if (ready) item.focus?.();
   requestAnimationFrame(() => {
     if (workspace === selected && workspace.active === item && !updateTabActive() && canInput() && globalSkillsView.hidden) {
-      item.focus?.();
+      // Closing the old tab temporarily disables input. Only fill an empty focus.
+      if (!ready && document.activeElement === document.body) item.focus?.();
       revealPane(workspace.panes.element(workspace.layout.focus));
       revealPane(workspace.frame);
     }
@@ -1296,7 +1303,7 @@ async function openFile(workspace, path, savedTab, active, onError = report, dro
     if (!savedTab) select(workspace, previous);
     return previous;
   }
-  workspace.opening.add(path);
+  workspace.opening.set(path, false);
   const destination = drop?.pane ?? workspace.layout.focus;
   const request = ++workspace.lastOpen;
   try {
@@ -1319,7 +1326,7 @@ async function openFile(workspace, path, savedTab, active, onError = report, dro
       select(workspace,item);
     } else addItem(workspace, item, !savedTab && workspace === selected && request === workspace.lastOpen && globalSkillsView.hidden, destination);
     if (!workspace.frame.hidden) {
-      if (!viewer && watched.has(workspace.id)) item.refreshDisk();
+      if (workspace.opening.get(path) || (!viewer && watched.has(workspace.id))) item.refreshDisk();
       updateFileWatch();
     }
     return item;
@@ -1856,7 +1863,7 @@ function createWorkspace(folder) {
   const workspace = {
     ...folder, name, menu, button, sidebarPath, badge, frame, panel, tree, agents, launchError, zoom, restore, balance,
     items: [], layout: layout(), get active() { return this.layout.focus.active; },
-    sequence: 0, opening: new Set(), lastOpen: 0, startingAgents: new Set(),
+    sequence: 0, opening: new Map(), lastOpen: 0, startingAgents: new Set(),
   };
   workspace.cancelDrag = bindWorkspaceDrag(workspace, slots, frameSize,
     () => !slots.zoomed && !board.hidden && !composing && canInput() && !removingRecentFolder &&
@@ -2584,6 +2591,10 @@ let fileWatchRevision = 0;
 let watched = new Set();
 function refreshOpenDocuments(workspace, paths) {
   if (!workspace || workspace.frame.hidden || document.hidden) return;
+  // A viewer is registered only after its first image has decoded.
+  for (const path of workspace.opening.keys()) {
+    if (!paths || affectsDocument([path], paths)) workspace.opening.set(path, true);
+  }
   for (const item of workspace.items) item.refreshDisk?.(paths);
 }
 function updateFileWatch(retry = false) {

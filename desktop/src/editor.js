@@ -1,4 +1,5 @@
 import { breadcrumbs } from "./breadcrumbs.js";
+import { addDocumentRefresh } from "./controls.js";
 import { hasPreview, renderDocument } from "./document-preview.js";
 import { invoke } from "@tauri-apps/api/core";
 import { saveWorkspaceFile } from "./file-dialogs.js";
@@ -140,9 +141,18 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
   }
   let renderedText;
   let headings = new Map();
+  const images = new Map();
+  const pendingImages = new Set();
+  function refreshImages() {
+    if (busy || composing || preview.hidden || !isVisible()) return;
+    for (const target of pendingImages) void images.get(target)?.();
+    pendingImages.clear();
+  }
   modeButton.hidden = !isMarkdown(path) && !hasPreview(path);
   function updatePreview() {
-    if (renderedText === code.value) return;
+    if (renderedText === code.value) return refreshImages();
+    images.clear();
+    pendingImages.clear();
     preview.replaceChildren();
     if (hasPreview(path)) {
       headings.clear();
@@ -152,7 +162,7 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
     }
     try {
       headings = renderMarkdown(preview, code.value, {
-        path,
+        path, images,
         loadImage: target => invoke("editor_preview_image", { id: workspace.id, path: target }),
         openLink: async target => {
           try {
@@ -350,6 +360,7 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
     composing = false;
     checkpoint.change();
     disk.resume();
+    refreshImages();
   });
   function onInput() {
     checkpoint.change();
@@ -360,7 +371,7 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
   }
   render();
   if (isMarkdown(path)) showPreview();
-  return {
+  const item = {
     kind: "editor", panel, get path() { return path; }, fullPath, dirty, focus, save, showPreview,
     busy: () => busy || composing,
     lockPath(value) {
@@ -395,10 +406,17 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
       revealRange({ start, end: start });
     },
     refreshDisk(paths) {
-      if (!paths || affectsDocument(watchedPaths, paths)) return disk.check();
+      for (const target of images.keys()) {
+        if (!paths || affectsDocument([target], paths)) pendingImages.add(target);
+      }
+      if (!paths || affectsDocument(watchedPaths, paths)) {
+        // A changed source builds a new set of pictures during the disk check.
+        return disk.check()?.then(refreshImages);
+      }
+      refreshImages();
     },
     flushRecovery: checkpoint.flush, recover, retireKept,
-    dispose() { checkpoint.dispose(); disk.dispose(); code.destroy(); },
+    dispose() { images.clear(); pendingImages.clear(); checkpoint.dispose(); disk.dispose(); code.destroy(); },
     async close() {
       busy = true;
       render();
@@ -417,4 +435,6 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
     name: () => workspace.items.some(i => i.path !== path && i.path?.split("/").at(-1) === base)
       ? path : base,
   };
+  addDocumentRefresh(panel.querySelector(".editor-toolbar"), item.refreshDisk);
+  return item;
 }

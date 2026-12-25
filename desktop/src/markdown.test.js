@@ -23,7 +23,7 @@ test("renders document structure while raw HTML and remote images remain inert",
       tag, children: [], ownerDocument: document,
       append(...children) { this.children.push(...children); },
       setAttribute() {},
-      replaceWith() {},
+      removeAttribute(key) { delete this[key]; },
     }),
   };
   const root = document.createElement("article");
@@ -44,4 +44,42 @@ test("renders document structure while raw HTML and remote images remain inert",
   assert.ok(result.includes("table") && result.includes("pre") && result.includes("img"));
   assert.ok(!result.includes("script") && !result.includes("a"));
   assert.deepEqual(images, ["docs/image.png"]);
+});
+
+test("a referenced picture refreshes independently, survives removal and ignores obsolete reads", async () => {
+  const images = new Map();
+  const document = { createElement: tag => ({
+    tag, ownerDocument: document, children: [], append(child) { this.children.push(child); },
+    removeAttribute(key) { delete this[key]; },
+  }) };
+  const root = document.createElement("article");
+  const reads = [];
+  renderMarkdown(root, "![result](img/test.png) ![copy](img/test.png) ![web](https://example.org/image.png)", {
+    path: "docs/link.md", images, loadImage: path => new Promise(resolve => reads.push({ path, resolve })),
+  });
+  const refresh = images.get("docs/img/test.png");
+  assert.equal(typeof refresh, "function");
+  assert.equal(images.size, 1);
+  const [first, second] = root.children[0].children.filter(child => child.tag === "img");
+  assert.equal(reads.length, 1);
+  const next = refresh();
+  reads[1].resolve("new");
+  await next;
+  reads[0].resolve("old");
+  await Promise.resolve();
+  assert.equal(first.src, "new");
+  assert.equal(second.src, "new");
+  const missing = refresh();
+  reads[2].resolve(null);
+  await missing;
+  assert.equal(first.src, undefined);
+  const restored = refresh();
+  reads[3].resolve("restored");
+  await restored;
+  assert.equal(first.src, "restored");
+  const obsolete = refresh();
+  images.clear();
+  reads[4].resolve("other");
+  await obsolete;
+  assert.equal(first.src, "restored");
 });
