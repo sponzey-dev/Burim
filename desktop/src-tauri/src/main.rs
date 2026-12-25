@@ -15,6 +15,7 @@ use tauri::{AppHandle, Emitter, Manager, State, ipc::Channel};
 mod about;
 mod agent_launch;
 mod codex;
+mod codex_history;
 mod codex_resume;
 mod codex_title;
 mod conversation_recovery;
@@ -1078,7 +1079,10 @@ struct ProjectAgentRequest {
     #[serde(default)]
     from_recent: bool,
     cwd: Option<PathBuf>,
-    source: Option<PathBuf>,
+    source: Option<codex_history::Source>,
+    file_key: Option<String>,
+    #[serde(default)]
+    automatic: bool,
 }
 
 #[derive(Serialize)]
@@ -1088,15 +1092,86 @@ struct ProjectConversation {
     id: String,
 }
 
-#[tauri::command]
+// Do not hold the workspace lock across filesystem scans or SQLite queries.
+fn local_selection(
+    desktop: &Desktop,
+    id: u32,
+    request: &ProjectAgentRequest,
+) -> Result<agent_launch::Conversation, Text> {
+    let (root, paths) = {
+        let workspaces = desktop.workspaces.lock().map_err(message)?;
+        let root = workspaces
+            .folders
+            .get(&id)
+            .ok_or_else(|| Message::new("error.workspace_closed"))?
+            .path
+            .clone();
+        (
+            root,
+            workspaces
+                .folders
+                .values()
+                .map(|f| f.path.clone())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let missing = || Message::new("agent_menu.conversation_missing");
+    conversation_recovery::selected(
+        &root,
+        &paths,
+        request.kind,
+        request.cwd.as_deref().unwrap_or(&root),
+        request.resume.as_deref().ok_or_else(missing)?,
+        request.source.as_ref().ok_or_else(missing)?,
+        request.file_key.as_deref(),
+        request.automatic,
+    )
+}
+
+fn accept_local(
+    root: &Path,
+    paths: &[PathBuf],
+    request: &ProjectAgentRequest,
+    runtime: Option<&agent_launch::Runtime>,
+    conversation: agent_launch::Conversation,
+) -> Result<agent_launch::Conversation, Text> {
+    let changed = || Message::new("agent_menu.conversation_changed");
+    if !conversation_recovery::belongs(root, conversation.cwd(), paths)
+        || request.source.as_ref().ok_or_else(changed)?.stamp().ok() != request.file_key
+        || (request.automatic
+            && (!agent_launch::Conversation::no_saved_codex(root)
+                || runtime.is_none_or(|r| r.latest_failed(root, request.kind))))
+    {
+        return Err(changed().into());
+    }
+    Ok(conversation)
+}
+
+#[tauri::command(async)]
 fn project_conversation(
     desktop: State<'_, Desktop>,
     id: u32,
     agent: agent_launch::Agent,
     conversation_id: Option<String>,
     cwd: Option<PathBuf>,
-    source: Option<PathBuf>,
+    source: Option<codex_history::Source>,
+    file_key: Option<String>,
+    automatic: Option<bool>,
 ) -> Result<ProjectConversation, Text> {
+    let request = ProjectAgentRequest {
+        kind: agent,
+        resume: conversation_id,
+        cwd,
+        source,
+        file_key,
+        automatic: automatic.unwrap_or(false),
+        from_recent: false,
+    };
+    let local = request
+        .source
+        .as_ref()
+        .map(|_| local_selection(&desktop, id, &request))
+        .transpose()?;
     let snapshot = watch::snapshot().map_err(|_| {
         Message::new("agent_menu.conversation_unverified").with("agent", agent.label())
     })?;
@@ -1108,13 +1183,13 @@ fn project_conversation(
         .map(|f| f.path.clone())
         .collect();
     let folder = workspaces.folder_mut(id)?;
-    let target = cwd.as_deref().unwrap_or(&folder.path);
-    let from_local = source.is_some() && conversation_id.is_some();
-    let conversation = match (conversation_id, source) {
-        (Some(id), Some(source)) => {
-            conversation_recovery::selected(&folder.path, &paths, agent, target, &id, &source)?
+    let target = request.cwd.as_deref().unwrap_or(&folder.path);
+    let from_local = local.is_some();
+    let conversation = match (request.resume.as_deref(), local) {
+        (Some(_), Some(found)) => {
+            accept_local(&folder.path, &paths, &request, runtime.as_ref(), found)?
         }
-        (Some(id), None) => agent_launch::Conversation::selected(&folder.path, target, agent, &id)?,
+        (Some(id), None) => agent_launch::Conversation::selected(&folder.path, target, agent, id)?,
         (None, _) => {
             if runtime
                 .as_ref()
@@ -1144,6 +1219,7 @@ fn project_conversation(
 async fn find_missing_conversations(
     desktop: State<'_, Desktop>,
     id: u32,
+    codex_only: Option<bool>,
 ) -> Result<conversation_recovery::Results, Text> {
     let (root, paths) = {
         let mut workspaces = desktop.workspaces.lock().map_err(message)?;
@@ -1156,9 +1232,11 @@ async fn find_missing_conversations(
                 .collect::<Vec<_>>(),
         )
     };
-    tauri::async_runtime::spawn_blocking(move || conversation_recovery::find(&root, &paths))
-        .await
-        .map_err(message)
+    tauri::async_runtime::spawn_blocking(move || {
+        conversation_recovery::find(&root, &paths, codex_only.unwrap_or(false))
+    })
+    .await
+    .map_err(message)
 }
 
 #[tauri::command]
@@ -1245,7 +1323,7 @@ async fn retry_conversation_save(
         Some(
             tauri::async_runtime::spawn_blocking(move || {
                 let path = conversation_recovery::codex_source(&cwd, &key)?;
-                let stamp = conversation_recovery::file_key(&path).ok()?;
+                let stamp = path.stamp().ok()?;
                 Some((path, stamp))
             })
             .await
@@ -1276,7 +1354,7 @@ async fn retry_conversation_save(
             .resume
             .candidate(shell.pty.as_ref(), &folder.path)
             .ok_or_else(changed)?;
-        if conversation_recovery::file_key(&source).ok().as_ref() != Some(&stamp) {
+        if source.stamp().ok().as_ref() != Some(&stamp) {
             return Err(missing().into());
         }
         agent_launch::remember_codex(&folder.path, resume.clone(), time)?;
@@ -1447,7 +1525,7 @@ fn codex_retry_candidate(
         .ok_or_else(|| Message::new("workspace_restore.codex_not_found").into())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn start_terminal(
     window: tauri::Window,
     location: Option<tree::Target>,
@@ -1463,6 +1541,11 @@ fn start_terminal(
     project_agent: Option<ProjectAgentRequest>,
 ) -> Result<TerminalStart, Text> {
     use agent_launch::{Agent, Conversation};
+    let local = project_agent
+        .as_ref()
+        .filter(|r| r.source.is_some())
+        .map(|request| local_selection(&desktop, id, request))
+        .transpose()?;
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let paths = workspaces
         .folders
@@ -1480,19 +1563,12 @@ fn start_terminal(
         if runtime.is_none() {
             return Err(Message::new("agent_menu.start_unavailable").into());
         }
-        if let Some(expected) = request.resume {
+        if let Some(expected) = request.resume.as_deref() {
             let target = request.cwd.as_deref().unwrap_or(&path);
-            let conversation = if let Some(source) = request.source {
-                conversation_recovery::selected(
-                    &path,
-                    &paths,
-                    request.kind,
-                    target,
-                    &expected,
-                    &source,
-                )?
+            let conversation = if let Some(found) = local {
+                accept_local(&path, &paths, &request, runtime.as_ref(), found)?
             } else if request.from_recent {
-                Conversation::selected(&path, target, request.kind, &expected)?
+                Conversation::selected(&path, target, request.kind, expected)?
             } else {
                 if runtime
                     .as_ref()
@@ -1510,7 +1586,7 @@ fn start_terminal(
                     .with("agent", request.kind.label())
             })?;
             if folder
-                .conversation_tab(request.kind, &expected, target, runtime.as_ref(), &snapshot)?
+                .conversation_tab(request.kind, expected, target, runtime.as_ref(), &snapshot)?
                 .is_some()
             {
                 return Err(Message::new("agent_menu.conversation_opened").into());
@@ -1651,7 +1727,7 @@ struct CodexSelection {
     recovered: bool,
     cwd: PathBuf,
     conversation_id: String,
-    source: Option<PathBuf>,
+    source: Option<codex_history::Source>,
     file_key: Option<String>,
 }
 
@@ -1799,7 +1875,7 @@ fn check_codex(
     let Some(source) = conversation_recovery::codex_source(&cwd, &key) else {
         return Ok(None);
     };
-    let source_key = conversation_recovery::file_key(&source).map_err(message)?;
+    let source_key = source.stamp().map_err(message)?;
     if let Some(s) = &selection
         && let Some(path) = &s.source
         && (path != &source || s.file_key.as_ref() != Some(&source_key))
@@ -1816,7 +1892,7 @@ fn check_codex(
     if folder.path != root
         || projects != paths
         || !folder.shells.get(&terminal).is_some_and(matches_tab)
-        || conversation_recovery::file_key(&source).ok().as_ref() != Some(&source_key)
+        || source.stamp().ok().as_ref() != Some(&source_key)
     {
         return Err(changed().into());
     }
@@ -1871,6 +1947,11 @@ fn check_codex(
     }
     let shell = folder.shells.get_mut(&terminal).ok_or_else(changed)?;
     if let Some(s) = selection.as_ref().filter(|s| s.assign) {
+        // Only the backend can attest to this foreground process reading
+        // a DB-only thread. A picker selection by itself cannot do that.
+        if !s.recovered && matches!(source, codex_history::Source::Database { .. }) {
+            return Err(unknown().into());
+        }
         let (owner, resume) = shell
             .resume
             .manual_candidate(s.pid, shell.pty.as_ref(), &root, &cwd, &key)
@@ -1880,7 +1961,8 @@ fn check_codex(
             .as_ref()
             .and_then(|a| a.save.assignment_owner.as_ref())
             != Some(&owner)
-            || !conversation_recovery::matches_source(&source, Agent::Codex, &cwd, &key)
+            || matches!(&source, codex_history::Source::File(path)
+                if !conversation_recovery::matches_source(path, Agent::Codex, &cwd, &key))
         {
             return Err(changed().into());
         }
@@ -2023,7 +2105,7 @@ fn manual_codex_link_requires_the_same_tab_profile_and_local_source() {
             started: "test".into(),
             cwd: root.clone(),
             conversation_id: key.into(),
-            source: Some(source.clone()),
+            source: Some(codex_history::Source::File(source.clone())),
             file_key: Some(stamp),
             assign,
             recovered: false,
@@ -2035,6 +2117,25 @@ fn manual_codex_link_requires_the_same_tab_profile_and_local_source() {
             .unwrap()
             .is_none()
     );
+    // An unreported bare process is not proof that a DB-only thread is active.
+    let profile = home.join(".codex");
+    for (file, sql) in [
+        ("state_5.sqlite", format!("CREATE TABLE threads(id,cwd,source,archived,history_mode,updated_at_ms,name);
+            INSERT INTO threads VALUES('{key}','{}','cli',0,'paginated',1,NULL)",root.display())),
+        ("thread_history_1.sqlite",format!("CREATE TABLE thread_turns(thread_id,first_user_item_id);
+            INSERT INTO thread_turns VALUES('{key}','a')")),
+    ] {
+        assert!(std::process::Command::new("/usr/bin/sqlite3")
+            .arg(profile.join(file)).arg(sql).status().unwrap().success());
+    }
+    let db = conversation_recovery::codex_source(&root, key).unwrap();
+    let mut selection = choose(true, db.stamp().unwrap()).unwrap();
+    selection.source = Some(db);
+    assert!(check_codex(&desktop, id, 1, 0, Some(selection)).is_err());
+    assert!(Conversation::latest(&root, Agent::Codex).is_err());
+    for file in ["state_5.sqlite", "thread_history_1.sqlite"] {
+        std::fs::remove_file(profile.join(file)).unwrap();
+    }
     std::fs::write(&source, format!("{header}\n{{}}\n")).unwrap();
     assert!(check_codex(&desktop, id, 1, 0, choose(false, stamp.clone())).is_err());
     assert!(check_codex(&desktop, id, 1, 0, choose(true, "stale".into())).is_err());

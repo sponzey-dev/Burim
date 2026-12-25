@@ -1,18 +1,44 @@
+import { additions } from "./conversation-discovery.js";
 import { bindMessage, bindText, renderMessage, t } from "./i18n.js";
 
 const searchKey = value => value.normalize("NFC").toLowerCase();
 const agentName = agent => agent === "codex" ? "Codex" : "Claude Code";
 
+const activity = entry => entry.modifiedAt ?? entry.confirmedAt ?? Number.MIN_SAFE_INTEGER;
+
+export async function loadQuickOpen(workspaces, listSaved, scanLocal, update) {
+  await Promise.all(workspaces.map(async workspace => {
+    const sources = [null, null];
+    let partial = false;
+    await Promise.all([listSaved, scanLocal].map(async (load, index) => {
+      try {
+        const result = await load(workspace);
+        sources[index] = result;
+        partial ||= !result || result.partial === true;
+      } catch {
+        partial = true;
+      }
+      const [saved, local] = sources;
+      const entries = additions([], [...(saved?.entries ?? []), ...(local?.entries ?? [])]);
+      update(workspace, entries.map(entry => {
+        if (entry.agent !== "codex" || entry.name || entry.source) return entry;
+        const title = local?.savedTitles?.[entry.id];
+        return title && title[0] === entry.cwd ? { ...entry, name: title[1] } : entry;
+      }), partial);
+    }));
+  }));
+}
+
 export function matchConversations(results, input) {
   const query = searchKey(input.trim());
   return results
-    .filter(({ workspace, entry }) => [entry.name ?? "", agentName(entry.agent), workspace.name, workspace.path, entry.cwd ?? ""]
+    .filter(({ workspace, entry }) => [entry.name ?? "", agentName(entry.agent), workspace.name, workspace.path, entry.cwd ?? "", entry.id.slice(-8)]
       .some(value => searchKey(value).includes(query)))
-    .sort((a, b) => Number(b.entry.pinned) - Number(a.entry.pinned) ||
-      (b.entry.confirmedAt ?? Number.MIN_SAFE_INTEGER) - (a.entry.confirmedAt ?? Number.MIN_SAFE_INTEGER));
+    .sort((a, b) => Number(!!b.entry.pinned) - Number(!!a.entry.pinned) ||
+      activity(b.entry) - activity(a.entry));
 }
 
-export function createConversationQuickOpen(dialog, { listConversations, isOpen, openConversation }) {
+export function createConversationQuickOpen(dialog, { listConversations, scanLocal, isOpen, openConversation }) {
   const input = dialog.querySelector("input");
   const list = dialog.querySelector("[role=listbox]");
   const status = dialog.querySelector("[role=status]");
@@ -54,6 +80,7 @@ export function createConversationQuickOpen(dialog, { listConversations, isOpen,
     try {
       await openConversation(result.workspace, result.entry.agent, true, {
         id: result.entry.id, cwd: result.entry.cwd,
+        source: result.entry.source, fileKey: result.entry.fileKey,
         active: () => active(current),
         close: () => dialog.close(),
         showError,
@@ -63,12 +90,16 @@ export function createConversationQuickOpen(dialog, { listConversations, isOpen,
     } finally {
       if (active(current)) {
         input.readOnly = current.opening = false;
-        bindMessage(status, null);
+        render(current);
       }
     }
   }
 
   function render(current) {
+    if (composing || current.opening) return;
+    const previous = current.query === input.value ? matches[selected] : null;
+    if (current.query !== input.value) current.lostSelection = false;
+    current.query = input.value;
     matches = matchConversations(current.results.filter(({ workspace }) => isOpen(workspace)), input.value);
     list.replaceChildren();
     selected = -1;
@@ -89,9 +120,12 @@ export function createConversationQuickOpen(dialog, { listConversations, isOpen,
       bindText(name, () => entry.name || t("conversation_quick_open.unnamed"));
       const detail = document.createElement("small");
       bindText(detail, () => {
-        const date = entry.confirmedAt == null ? t("agent_menu.history_legacy")
-          : new Date(entry.confirmedAt).toLocaleString(document.documentElement.lang);
+        const time = entry.modifiedAt ?? entry.confirmedAt;
+        const date = time == null ? t("agent_menu.history_legacy")
+          : new Date(time).toLocaleString(document.documentElement.lang);
         const fields = [agentName(entry.agent), date, entry.id.slice(-8)];
+        if (entry.source) fields.unshift(t(typeof entry.source === "object"
+          ? "agent_menu.history_record_only" : "agent_menu.history_local"));
         if (entry.open) fields.push(t("agent_menu.history_open"));
         if (entry.pinned) fields.push(t("conversation_quick_open.pinned"));
         return fields.join(" · ");
@@ -102,7 +136,18 @@ export function createConversationQuickOpen(dialog, { listConversations, isOpen,
       row.onclick = () => void choose(result, current);
       list.append(row);
     }
-    select(matches.length ? 0 : -1);
+    // Late results can move a row. Never transfer Enter to its former neighbour.
+    if (previous) {
+      const index = matches.findIndex(({ workspace, entry }) =>
+        workspace === previous.workspace && entry.agent === previous.entry.agent &&
+        entry.id === previous.entry.id && entry.cwd === previous.entry.cwd);
+      current.lostSelection = index < 0;
+      select(index, true);
+    } else {
+      const first = matches[0]?.entry;
+      const recordOnly = first?.source && typeof first.source === "object";
+      select(first && !recordOnly && !current.lostSelection ? 0 : -1);
+    }
   }
 
   function cancel() {
@@ -123,7 +168,7 @@ export function createConversationQuickOpen(dialog, { listConversations, isOpen,
     render(request);
   };
   input.onkeydown = event => {
-    if (!active(request) || composing || event.isComposing || event.keyCode === 229) return;
+    if (!active(request) || request.opening || composing || event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       event.preventDefault();
       cancel();
@@ -133,7 +178,8 @@ export function createConversationQuickOpen(dialog, { listConversations, isOpen,
     } else if (matches.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
       event.preventDefault();
       const direction = event.key === "ArrowDown" ? 1 : -1;
-      select((selected + direction + matches.length) % matches.length, true);
+      const start = selected < 0 && direction < 0 ? 0 : selected;
+      select((start + direction + matches.length) % matches.length, true);
     }
   };
   dialog.addEventListener("cancel", event => {
@@ -155,18 +201,14 @@ export function createConversationQuickOpen(dialog, { listConversations, isOpen,
     render(current);
     dialog.showModal();
     input.setAttribute("aria-expanded", "true");
-    const loads = await Promise.allSettled(workspaces.map(async workspace => listConversations(workspace)));
-    if (!active(current)) return;
-    loads.forEach((load, index) => {
-      const workspace = workspaces[index];
-      if (!isOpen(workspace)) return;
-      if (load.status === "fulfilled") {
-        if (load.value.partial) current.failures.push(workspace.path);
-        for (const entry of load.value.entries) current.results.push({ workspace, entry });
-      } else {
-        current.failures.push(workspace.path);
-      }
+    await loadQuickOpen(workspaces, listConversations, scanLocal, (workspace, entries, partial) => {
+      if (!active(current) || !isOpen(workspace)) return;
+      if (partial && !current.failures.includes(workspace.path)) current.failures.push(workspace.path);
+      current.results = current.results.filter(row => row.workspace !== workspace);
+      current.results.push(...entries.map(entry => ({ workspace, entry })));
+      render(current);
     });
+    if (!active(current)) return;
     current.loading = false;
     render(current);
   };

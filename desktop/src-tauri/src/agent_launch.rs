@@ -286,6 +286,11 @@ impl Conversation {
         }
     }
 
+    pub(super) fn no_saved_codex(root: &Path) -> bool {
+        let (records, partial) = Self::project_records(root, Agent::Codex);
+        !partial && records.is_empty()
+    }
+
     pub(super) fn latest(root: &Path, agent: Agent) -> Result<Self, Text> {
         let (records, partial) = Self::project_records(root, agent);
         if partial {

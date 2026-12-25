@@ -32,6 +32,7 @@ import { createWorkReview } from "./work-review.js";
 import { ClosedFiles, Locations } from "./navigation.js";
 import { layout, move, put, remove, owner, togglePin, leaves, show, dismiss, displayRoot, equalize, toggleZoom } from "./split-layout.js";
 import { captureWorkspaces, restoreWorkspaces } from "./workspace-session.js";
+import { discover, additions, uniqueCandidate, visibleForAssignment } from "./conversation-discovery.js";
 import { destination as recoveryDestination } from "./recovery.js";
 import { bindMessage, bindText, renderMessage, setLocale, t, translateTree } from "./i18n.js";
 import {
@@ -201,7 +202,15 @@ const globalSkills = createSkillsPanel(
 globalSkills.panel.hidden = false;
 globalSkillsView.append(globalSkills.panel);
 const workspaces = new Map();
+const scanCodex = workspace => discover(workspaces, workspace, () =>
+  invoke("find_missing_conversations", { id: workspace.id, codexOnly: true }));
+function prepareConversations(workspace) {
+  const scope = [...workspaces.keys()].join(",");
+  const promise = scanCodex(workspace).catch(() => null);
+  workspace.prefetch = { scope, promise };
+}
 const openConversationPicker = createConversationQuickOpen(element("conversation-quick-open"), {
+  scanLocal: scanCodex,
   listConversations: workspace => invoke("recent_project_conversations", { id: workspace.id }),
   isOpen: workspace => workspaces.get(workspace.id) === workspace,
   openConversation: openProjectAgent,
@@ -885,12 +894,14 @@ async function openProjectAgent(workspace, kind, resume, recent) {
   const destination = workspace.layout.focus;
   const origin = selected === workspace && !updateTabActive() && globalSkillsView.hidden
     && workspace.active?.kind === "terminal" ? workspace.active : undefined;
+  let chooseLocal = false;
   workspace.startingAgents.add(kind);
   workspace.launchError.hidden = true;
   if (origin) origin.launchError.hidden = true;
   try {
     const conversation = resume ? await invoke("project_conversation", {
       id: workspace.id, agent: kind, conversationId: recent?.id ?? null, cwd: recent?.cwd ?? null, source: recent?.source ?? null,
+      fileKey: recent?.fileKey ?? null, automatic: Boolean(recent?.automatic),
     }) : null;
     if (!(recent ? recent.active() : canOpenFolder())) return;
     if (workspaces.get(workspace.id) !== workspace) throw { key: "error.workspace_closed" };
@@ -906,20 +917,19 @@ async function openProjectAgent(workspace, kind, resume, recent) {
       const item = await newTerminal(workspace, undefined, {
         kind, resume: conversation?.id ?? null, fromRecent: Boolean(recent),
         cwd: conversation?.cwd ?? null, source: recent?.source ?? null,
+        fileKey: recent?.fileKey ?? null, automatic: Boolean(recent?.automatic),
       });
       if (recent?.active()) {
         if (!item) throw { key: "agent_menu.conversation_changed" };
-        if (recent.source && item.agent?.conversation?.id !== recent.id) {
-          item.recovery = recent.id;
-          bindMessage(item.launchError, "agent_menu.history_verifying");
-          item.launchError.hidden = false;
-        }
         recent.close();
         select(workspace, item);
       }
     }
   } catch (error) {
-    if (recent?.active()) recent.showError(error);
+    if (!recent && resume && kind === "codex" && error?.key === "agent_menu.no_conversation" &&
+        selected === source && source?.lastOpen === revision && workspace.layout.focus === destination &&
+        globalSkillsView.hidden === skillsHidden) chooseLocal = true;
+    else if (recent?.active()) recent.showError(error);
     else if (workspaces.get(workspace.id) === workspace) {
       const originVisible = origin && selected === workspace && workspace.active === origin &&
         globalSkillsView.hidden && !updateTabActive();
@@ -930,9 +940,10 @@ async function openProjectAgent(workspace, kind, resume, recent) {
   } finally {
     workspace.startingAgents.delete(kind);
   }
+  if (chooseLocal) await openRecentConversations(workspace, false, null, true);
 }
 
-async function openRecentConversations(workspace, findMissing = false, target = null) {
+async function openRecentConversations(workspace, findMissing = false, target = null, resumeLast = false) {
   closeActionMenu();
   if (!canOpenFolder() || workspaces.get(workspace.id) !== workspace) return;
   const origin = target?.agent;
@@ -961,11 +972,12 @@ async function openRecentConversations(workspace, findMissing = false, target = 
   let selecting = false;
   const draftName = input => input.value.trim() || null;
   let searched = false;
+  let partialRead = false;
   let loading = true;
   const hasChanged = ({ entry, input }) => input && draftName(input) !== (entry.name ?? null);
   const orderRows = () => {
     // Keep the original confirmation order within both groups, including after unpinning.
-    const ordered = [...rows].sort((a, b) => Number(Boolean(b.entry.source)) - Number(Boolean(a.entry.source))
+    const ordered = [...rows].sort((a, b) => Number(Boolean(a.entry.source)) - Number(Boolean(b.entry.source))
       || Number(b.entry.pinned) - Number(a.entry.pinned));
     ordered.forEach(({ row }, index) => {
       const current = list.children[index];
@@ -978,7 +990,7 @@ async function openRecentConversations(workspace, findMissing = false, target = 
       row.hidden = ![entry.name, agent, entry.cwd, entry.id, draft].some(value => value?.toLowerCase().includes(query));
     }
     const found = rows.some(({ entry }) => target || entry.source);
-    status.hidden = !loading && rows.some(({ row }) => !row.hidden) && (!searched || found);
+    status.hidden = !loading && (partialRead || rows.some(({ row }) => !row.hidden) && (!searched || found));
     const key = loading ? "agent_menu.history_loading" : searched && !found ? "agent_menu.history_none_found"
       : rows.length ? "agent_menu.history_no_matches" : "agent_menu.history_empty";
     bindMessage(status, key);
@@ -1019,7 +1031,7 @@ async function openRecentConversations(workspace, findMissing = false, target = 
   dialog.oncancel = event => {
     if (fields.disabled) event.preventDefault();
   };
-  save.hidden = Boolean(target);
+  save.hidden = Boolean(target) || resumeLast;
   bindText(path, target ? () => [workspace.path, t(assign ? "agent_menu.assign_hint" : "agent_menu.recheck_hint"),
     draft && t("agent_menu.recheck_draft", { name: draft })].filter(Boolean).join(" · ") : workspace.path);
   list.replaceChildren();
@@ -1038,22 +1050,72 @@ async function openRecentConversations(workspace, findMissing = false, target = 
     showError();
     updateSearch();
     try {
+      if (resumeLast) {
+        const local = await scanCodex(workspace);
+        if (!active()) return;
+        if (!local) throw { key: "agent_menu.conversation_changed" };
+        partialRead = local.partial;
+        if (partialRead) showError({ key: "agent_menu.history_partial" });
+        for (const { row } of rows.splice(0)) row.remove();
+        append(local.entries);
+        const candidate = !missing && uniqueCandidate(local);
+        if (candidate) {
+          selecting = true;
+          updateControls();
+          try {
+            await openProjectAgent(workspace, "codex", true, {
+              ...candidate, automatic: true, active, showError, close: () => dialog.close(),
+            });
+          } finally { selecting = false; }
+        }
+        return;
+      }
       const { entries, partial } = await invoke(missing ? "find_missing_conversations" : "recent_project_conversations", { id: workspace.id });
       if (!active() || workspaces.get(workspace.id) !== workspace) return;
-      if (partial) showError({ key: "agent_menu.history_partial" });
+      partialRead = partial;
+      if (partialRead) showError({ key: "agent_menu.history_partial" });
       if (missing) {
         searched = true;
-        search.value = "";
         for (let i = rows.length - 1; i >= 0; i--) {
           if (rows[i].entry.source) rows.splice(i, 1)[0].row.remove();
         }
       }
-      append(entries);
+      append(additions(rows, entries));
+      if (!missing && !findMissing) {
+        const cached = workspace.prefetch;
+        delete workspace.prefetch;
+        const scope = [...workspaces.keys()].join(",");
+        const joining = Boolean(workspace.scanning);
+        const first = cached?.scope === scope ? await cached.promise : null;
+        if (!active() || workspaces.get(workspace.id) !== workspace) return;
+        if (first && scope === [...workspaces.keys()].join(",")) {
+          append(additions(rows, first.entries));
+          updateSearch();
+          if (joining) {
+            partialRead ||= first.partial;
+            if (partialRead) showError({ key: "agent_menu.history_partial" });
+            return;
+          }
+        }
+        const local = await scanCodex(workspace);
+        if (!active() || workspaces.get(workspace.id) !== workspace) return;
+        partialRead ||= !local || local.partial;
+        if (partialRead) showError({ key: "agent_menu.history_partial" });
+        if (local && !selecting) {
+          const focused = rows.find(r => r.entry.source && r.row.contains(document.activeElement))?.entry.id;
+          for (let i = rows.length - 1; i >= 0; i--) {
+            if (rows[i].entry.source) rows.splice(i, 1)[0].row.remove();
+          }
+          append(additions(rows, local.entries));
+          if (focused) rows.find(r => r.entry.id === focused)?.row.querySelector("button")?.focus({ preventScroll: true });
+        }
+      }
       if (missing) {
         list.scrollTop = 0;
         search.focus();
       }
     } catch (detail) {
+      partialRead = true;
       if (active()) showError(detail);
     } finally {
       loading = false;
@@ -1065,7 +1127,7 @@ async function openRecentConversations(workspace, findMissing = false, target = 
   };
   const append = entries => {
     for (const entry of entries) {
-      if (target && entry.agent !== "codex") continue;
+      if (target && (entry.agent !== "codex" || (assign && !visibleForAssignment(entry)))) continue;
       const row = document.createElement("li");
       const agent = entry.agent === "codex" ? "Codex" : "Claude Code";
       const description = () => {
@@ -1073,7 +1135,7 @@ async function openRecentConversations(workspace, findMissing = false, target = 
         const when = date == null ? t("agent_menu.history_legacy")
           : new Date(date).toLocaleString(document.documentElement.lang);
         const folder = entry.cwd !== workspace.path ? entry.cwd?.slice(workspace.path.length + 1) : null;
-        const label = [entry.source && t("agent_menu.history_local"), (entry.source || target) && entry.name, agent,
+        const label = [entry.source && t(typeof entry.source === "object" ? "agent_menu.history_record_only" : "agent_menu.history_local"), (entry.source || target) && entry.name, agent,
           folder, when, entry.id.slice(-8)].filter(Boolean).join(" · ");
         if (target) return t(assign ? "agent_menu.assign" : "agent_menu.recheck", { conversation: label });
         return entry.open ? `${label} · ${t("agent_menu.history_open")}` : label;
@@ -1107,7 +1169,7 @@ async function openRecentConversations(workspace, findMissing = false, target = 
             return;
           }
           await openProjectAgent(workspace, entry.agent, true, {
-            id: entry.id, cwd: entry.cwd, source: entry.source, active, showError, close: () => dialog.close(),
+            id: entry.id, cwd: entry.cwd, source: entry.source, fileKey: entry.fileKey, active, showError, close: () => dialog.close(),
           });
         } catch (detail) {
           if (active()) showError(detail);
@@ -2021,6 +2083,7 @@ async function openWorkspace(path, revision = null, recover = false) {
     renderAgents();
     updateTabLabels();
     select(workspace);
+    prepareConversations(workspace);
     await newTerminal(workspace);
     void refreshExternalActivity();
   }
@@ -2158,6 +2221,7 @@ async function restoreLastWorkspace() {
     }, slots);
     updateTabLabels();
     if (workspace) select(workspace);
+    for (const space of workspaces.values()) prepareConversations(space);
     void refreshExternalActivity();
   } catch (error) {
     restoreReadFailed = true;
@@ -2216,6 +2280,10 @@ async function switchSkillsProfile(profile) {
   recentFolders.clear();
   try {
     await invoke("skills_switch_profile", { profile });
+    for (const space of workspaces.values()) {
+      delete space.prefetch;
+      delete space.scanning;
+    }
   } finally {
     choosing = false;
     void recentFolders.refresh();

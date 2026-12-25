@@ -3,6 +3,7 @@
 use crate::{
     Text,
     agent_launch::{Agent, ClaudeSession, Conversation, record_path},
+    codex_history::{self, Source},
     codex_resume::{Candidate, session_id},
     codex_title,
     i18n::Message,
@@ -22,7 +23,7 @@ pub(super) struct Missing {
     id: String,
     cwd: PathBuf,
     name: Option<String>,
-    source: PathBuf,
+    source: Source,
     file_key: String,
     modified_at: Option<u64>,
 }
@@ -31,6 +32,10 @@ pub(super) struct Missing {
 pub(super) struct Results {
     entries: Vec<Missing>,
     partial: bool,
+    // CLI titles may be present only in the local DB. A saved conversation
+    // keeps its original launch path and never becomes a missing candidate.
+    #[serde(rename = "savedTitles", skip_serializing_if = "std::collections::HashMap::is_empty")]
+    saved_titles: std::collections::HashMap<String, (PathBuf, String)>,
 }
 
 fn store(agent: Agent) -> io::Result<PathBuf> {
@@ -187,7 +192,7 @@ pub(super) fn file_key(path: &Path) -> io::Result<String> {
 }
 
 // Look up only an authenticated ID on a switch or explicit retry.
-pub(super) fn codex_source(cwd: &Path, id: &str) -> Option<PathBuf> {
+fn rollout(cwd: &Path, id: &str) -> Option<PathBuf> {
     let mut found = None;
     let mut duplicate = false;
     let base = store(Agent::Codex).ok()?;
@@ -205,6 +210,21 @@ pub(super) fn codex_source(cwd: &Path, id: &str) -> Option<PathBuf> {
     found.filter(|_| !duplicate)
 }
 
+pub(super) fn codex_source(cwd: &Path, id: &str) -> Option<Source> {
+    if !session_id(id) {
+        return None;
+    }
+    if let Some(path) = rollout(cwd, id) {
+        return Some(Source::File(path));
+    }
+    let home = codex_title::codex_home().ok()?;
+    let index = codex_history::load(&home, cwd, &[id]).ok()?;
+    if index.partial || index.rows.get(id)?.cwd != cwd {
+        return None;
+    }
+    index.source
+}
+
 pub(super) fn matches_source(path: &Path, agent: Agent, cwd: &Path, id: &str) -> bool {
     path.canonicalize().as_deref().ok() == Some(path)
         && store(agent).is_ok_and(|base| path.starts_with(base))
@@ -215,7 +235,7 @@ pub(super) fn matches_source(path: &Path, agent: Agent, cwd: &Path, id: &str) ->
             .is_some_and(|m| m.id == id && m.cwd == cwd)
 }
 
-pub(super) fn find(root: &Path, projects: &[PathBuf]) -> Results {
+pub(super) fn find(root: &Path, projects: &[PathBuf], codex_only: bool) -> Results {
     let titles = codex_title::titles();
     let saved = Conversation::recent(root, &titles);
     let mut seen: std::collections::HashSet<_> =
@@ -225,6 +245,9 @@ pub(super) fn find(root: &Path, projects: &[PathBuf]) -> Results {
         ..Default::default()
     };
     for agent in [Agent::Codex, Agent::Claude] {
+        if codex_only && agent != Agent::Codex {
+            continue;
+        }
         let store = match store(agent) {
             Ok(dir) => dir,
             Err(err) => {
@@ -254,7 +277,7 @@ pub(super) fn find(root: &Path, projects: &[PathBuf]) -> Results {
                 },
                 cwd: meta.cwd,
                 id: meta.id,
-                source: path.to_owned(),
+                source: Source::File(path.to_owned()),
                 file_key: file_key(path)?,
                 modified_at,
             });
@@ -262,12 +285,82 @@ pub(super) fn find(root: &Path, projects: &[PathBuf]) -> Results {
         });
         result.partial |= scan.is_err();
     }
+    // Two independent rollout files claiming one ID are not a unique local source.
+    let mut files = std::collections::HashSet::new();
+    let duplicates = result
+        .entries
+        .iter()
+        .filter(|e| e.agent == Agent::Codex)
+        .filter(|e| !files.insert(e.id.as_str()))
+        .map(|e| e.id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    result.partial |= !duplicates.is_empty();
+    if let Ok(home) = codex_title::codex_home() {
+        let ids = result
+            .entries
+            .iter()
+            .filter(|e| e.agent == Agent::Codex)
+            .map(|e| e.id.as_str())
+            .collect::<Vec<_>>();
+        match codex_history::load(&home, root, &ids) {
+            Err(_) => result.partial = true,
+            Ok(mut index) => {
+                result.partial |= index.partial;
+                result.entries.retain_mut(|e| {
+                    if e.agent != Agent::Codex {
+                        return true;
+                    }
+                    if index.excluded.contains(&e.id) {
+                        return false;
+                    }
+                    if let Some(row) = index.rows.remove(&e.id) {
+                        if row.cwd != e.cwd {
+                            result.partial = true;
+                            return false;
+                        }
+                        e.modified_at = row.updated_at_ms.or(e.modified_at);
+                        e.name = e.name.take().or(row.name);
+                    }
+                    true
+                });
+                if let Some(source) = index.source {
+                    if let Ok(file_key) = source.stamp() {
+                        for (_, row) in index.rows {
+                            if !belongs(root, &row.cwd, projects) {
+                                continue;
+                            }
+                            result.entries.push(Missing {
+                                agent: Agent::Codex,
+                                name: titles.get(&row.id).cloned().or(row.name),
+                                id: row.id,
+                                cwd: row.cwd,
+                                source: source.clone(),
+                                file_key: file_key.clone(),
+                                modified_at: row.updated_at_ms,
+                            });
+                        }
+                    } else {
+                        result.partial = true;
+                    }
+                }
+            }
+        }
+    }
     result
         .entries
         .sort_by_key(|e| std::cmp::Reverse(e.modified_at));
-    result
-        .entries
-        .retain(|e| seen.insert((e.agent, e.id.clone())));
+    result.entries.retain_mut(|e| {
+        if e.agent == Agent::Codex && duplicates.contains(&e.id) {
+            return false;
+        }
+        if seen.insert((e.agent, e.id.clone())) {
+            return true;
+        }
+        if codex_only && !titles.contains_key(&e.id) && let Some(name) = e.name.take() {
+            result.saved_titles.insert(e.id.clone(), (e.cwd.clone(), name));
+        }
+        false
+    });
     result
 }
 
@@ -277,39 +370,59 @@ pub(super) fn selected(
     agent: Agent,
     cwd: &Path,
     id: &str,
-    source: &Path,
+    source: &Source,
+    stamp: Option<&str>,
+    automatic: bool,
 ) -> Result<Conversation, Text> {
     let missing = || Message::new("agent_menu.conversation_missing");
-    let base = store(agent).map_err(|_| missing())?;
-    let depth = if agent == Agent::Codex { 4 } else { 2 };
-    if !belongs(root, cwd, projects)
-        || !session_id(id)
-        || source
-            .strip_prefix(&base)
-            .map_or(true, |rel| rel.components().count() != depth)
-        || source.canonicalize().as_deref().ok() != Some(source)
-        || !source.is_file()
-        || !metadata(source, agent)
-            .ok()
-            .flatten()
-            .is_some_and(|m| m.id == id && m.cwd == cwd)
-    {
+    if !belongs(root, cwd, projects) || !session_id(id) {
         return Err(missing().into());
     }
-    Ok(match agent {
-        Agent::Claude => Conversation::Claude(ClaudeSession {
-            session_id: id.to_owned(),
-            cwd: cwd.to_owned(),
-            transcript_path: source.to_owned(),
-        }),
-        Agent::Codex => Conversation::Codex(
-            Candidate::find(projects)
-                .ok_or_else(|| {
-                    Message::new("agent_menu.executable_missing").with("agent", agent.label())
-                })?
-                .conversation(cwd.to_owned(), id.to_owned()),
-        ),
-    })
+    match agent {
+        Agent::Claude => {
+            let Source::File(path) = source else {
+                return Err(missing().into());
+            };
+            let base = store(agent).map_err(|_| missing())?;
+            if automatic
+                || path
+                    .strip_prefix(base)
+                    .map_or(true, |rel| rel.components().count() != 2)
+                || !matches_source(path, agent, cwd, id)
+            {
+                return Err(missing().into());
+            }
+            Ok(Conversation::Claude(ClaudeSession {
+                session_id: id.to_owned(),
+                cwd: cwd.to_owned(),
+                transcript_path: path.clone(),
+            }))
+        }
+        Agent::Codex => {
+            // The webview's cached row is only a request. Rebuild the eligible
+            // set before focusing a terminal and again before launching one.
+            let results = find(root, projects, true);
+            if automatic
+                && (results.partial
+                    || results.entries.len() != 1
+                    || !matches!(source, Source::File(_)))
+            {
+                return Err(Message::new("agent_menu.conversation_changed").into());
+            }
+            if !results.entries.iter().any(|e| {
+                e.id == id && e.cwd == cwd && &e.source == source && stamp == Some(&e.file_key)
+            }) {
+                return Err(missing().into());
+            }
+            Ok(Conversation::Codex(
+                Candidate::find(projects)
+                    .ok_or_else(|| {
+                        Message::new("agent_menu.executable_missing").with("agent", agent.label())
+                    })?
+                    .conversation(cwd.to_owned(), id.to_owned()),
+            ))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -362,4 +475,196 @@ mod tests {
             assert!(metadata(file, agent).unwrap().is_none());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn discovery_unifies_local_history_without_writes() {
+    use std::process::Command;
+    if std::env::var_os("BURIM_DISCOVERY_CHILD").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "discovery_unifies_local_history_without_writes",
+                "--nocapture",
+            ])
+            .env("BURIM_DISCOVERY_CHILD", home.path())
+            .env("BURIM_SKILLS_HOME", home.path())
+            .env("HOME", home.path())
+            .env("CODEX_HOME", home.path().join(".codex"))
+            .env("CLAUDE_CONFIG_DIR", home.path().join(".claude"))
+            .status()
+            .unwrap();
+        assert!(result.success());
+        return;
+    }
+    assert_eq!(
+        std::env::var_os("BURIM_DISCOVERY_CHILD"),
+        std::env::var_os("HOME")
+    );
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap())
+        .canonicalize()
+        .unwrap();
+    let root = home.join("a/api");
+    let other = home.join("b/api");
+    let profile = home.join(".codex");
+    let folder = profile.join("sessions/2026/12/16");
+    for p in [&root, &other, &folder] {
+        fs::create_dir_all(p).unwrap();
+    }
+    let x = "019b1c60-8fb6-7520-8f49-5a970cebce51";
+    let y = "019b1c60-8fb6-7520-8f49-5a970cebce52";
+    let z = "019b1c60-8fb6-7520-8f49-5a970cebce53";
+    let file = folder.join(format!("rollout-stamp-{x}.jsonl"));
+    fs::write(
+        &file,
+        format!(
+            "{}\n{{}}\n",
+            serde_json::json!({"type":"session_meta","payload":{"id":x,"cwd":root}})
+        ),
+    )
+    .unwrap();
+    let ids = || {
+        find(&root, &[], true)
+            .entries
+            .into_iter()
+            .map(|e| e.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(), [x]);
+    let duplicate = folder.join(format!("rollout-duplicate-{x}.jsonl"));
+    fs::copy(&file, &duplicate).unwrap();
+    let ambiguous = find(&root, &[], true);
+    assert!(ambiguous.partial && ambiguous.entries.is_empty());
+    fs::remove_file(duplicate).unwrap();
+    let state = profile.join("state_5.sqlite");
+    let history = profile.join("thread_history_1.sqlite");
+    let sql = |db: &Path, stmt: &str| {
+        assert!(
+            Command::new("/usr/bin/sqlite3")
+                .arg(db)
+                .arg(stmt)
+                .status()
+                .unwrap()
+                .success()
+        )
+    };
+    sql(&state,&format!("create table threads(id text primary key,cwd text,source text,archived integer,history_mode text,updated_at_ms integer, name text, extra text);
+    insert into threads values ('{x}','{}','cli',0,'paginated',100,null,null),('{y}','{}','vscode',0,'paginated',200,'Y',null),('{z}','{}','vscode',0,'paginated',300,null,null);",root.display(),root.display(),other.display()));
+    sql(&history,&format!("create table thread_turns(thread_id text,first_user_item_id text,primary key(thread_id,first_user_item_id));
+    insert into thread_turns values ('{x}','a'),('{y}','b'),('{z}','c');"));
+    let snapshot = || {
+        let mut files = std::collections::BTreeMap::new();
+        walk(&profile, 0, &mut |p| {
+            files.insert(p.to_owned(), (fs::metadata(p)?.modified()?, fs::read(p)?));
+            Ok(())
+        })
+        .unwrap();
+        files
+    };
+    let before = snapshot();
+    assert_eq!(ids(), [y, x]);
+    let found = find(&root, &[], true);
+    let first = &found.entries[0];
+    let second = &found.entries[1];
+    let choose = |entry: &Missing, auto: bool| {
+        selected(
+            &root,
+            &[],
+            Agent::Codex,
+            &entry.cwd,
+            &entry.id,
+            &entry.source,
+            Some(&entry.file_key),
+            auto,
+        )
+    };
+    assert!(choose(first, true).is_err());
+    assert!(choose(second, true).is_err());
+    assert!(matches!(
+        codex_source(&root, y),
+        Some(Source::Database { .. })
+    ));
+    assert_eq!(before, snapshot());
+    let journal = profile.join("state_5.sqlite-journal");
+    fs::write(&journal, b"pending").unwrap();
+    assert!(find(&root, &[], true).partial);
+    fs::remove_file(journal).unwrap();
+    let damaged = profile.join("turns.good");
+    fs::rename(&history, &damaged).unwrap();
+    fs::write(&history, b"invalid").unwrap();
+    assert!(find(&root, &[], true).partial);
+    fs::rename(&damaged, &history).unwrap();
+    assert!(!record_path(&root, Agent::Codex).unwrap().exists());
+    sql(
+        &state,
+        &format!("update threads set archived=1 where id='{x}';"),
+    );
+    assert_eq!(ids(), [y]);
+    assert!(choose(second, false).is_err());
+    // Keep a writer open so the newest committed state exists only in WAL.
+    {
+        use std::io::{BufRead, Write};
+        use std::process::Stdio;
+        let mut writer = Command::new("/usr/bin/sqlite3")
+            .arg(&state)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = writer.stdin.take().unwrap();
+        writeln!(
+            input,
+            "pragma journal_mode=wal;update threads set archived=1 where id='{y}';select 42;"
+        )
+        .unwrap();
+        let mut lines = BufReader::new(writer.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "wal");
+        assert_eq!(lines.next().unwrap().unwrap(), "42");
+        let before = snapshot();
+        let results = find(&root, &[], true);
+        assert!(!results.partial && results.entries.is_empty());
+        assert_eq!(before, snapshot());
+        drop(input);
+        assert!(writer.wait().unwrap().success());
+    }
+    sql(
+        &state,
+        &format!("update threads set archived=0,source='subagent' where id='{y}'"),
+    );
+    assert!(ids().is_empty());
+    sql(
+        &state,
+        &format!("update threads set source='cli' where id='{y}'"),
+    );
+    let future = profile.join("state_6.sqlite");
+    fs::write(&future, b"unknown").unwrap();
+    assert!(find(&root, &[], true).partial);
+    fs::remove_file(future).unwrap();
+    assert!(!find(&root, &[], true).partial);
+    sql(
+        &state,
+        &format!("update threads set history_mode='future' where id='{y}'"),
+    );
+    let unknown = find(&root, &[], true);
+    assert!(unknown.partial && unknown.entries.is_empty());
+    sql(
+        &state,
+        &format!("update threads set history_mode='paginated' where id='{y}'"),
+    );
+    let child = root.join("child");
+    fs::create_dir(&child).unwrap();
+    sql(
+        &state,
+        &format!(
+            "update threads set cwd='{}' where id='{y}'",
+            child.display()
+        ),
+    );
+    assert!(find(&root, &[child], true).entries.is_empty());
+    assert_eq!(ids(), [y]);
+    sql(&history, "delete from thread_turns;");
+    assert!(ids().is_empty());
+    sql(&state, "alter table threads drop column source;");
+    assert!(find(&root, &[], true).partial);
 }

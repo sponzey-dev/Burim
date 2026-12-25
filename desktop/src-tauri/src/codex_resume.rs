@@ -324,7 +324,11 @@ impl Resume {
         {
             return None;
         }
-        crate::conversation_recovery::codex_source(root, id)?;
+        let crate::codex_history::Source::File(_) =
+            crate::conversation_recovery::codex_source(root, id)?
+        else {
+            return None;
+        };
         Some(saved)
     }
 }

@@ -79,6 +79,11 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
   async function start(codex = null, preserveOutput = false, candidate = null, projectAgent = null, location = null) {
     if (disposed || run?.starting || (run?.live && !candidate)) return;
     const previous = run;
+    if (projectAgent?.source) {
+      item.recovery = projectAgent.resume;
+      bindMessage(launchError, "agent_menu.history_verifying");
+      launchError.hidden = false;
+    }
     const current = run = {
       id: previous?.id, starting: true, codex: Boolean(codex || candidate),
       retryFailed: Boolean(previous?.codex && previous.retry),
@@ -102,6 +107,10 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
       if (current.ended) return;
       if (event === "codexLinked") {
         current.retry = false;
+        if (item.recovery) {
+          delete item.recovery;
+          launchError.hidden = true;
+        }
         if (current.live) notice(null);
         changed();
         return;
@@ -110,6 +119,10 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
       else if (event === "ended") {
         current.ended = true;
         current.live = false;
+        if (item.recovery && projectAgent?.kind === "codex") {
+          delete item.recovery;
+          report({ key: "agent_menu.history_resume_unconfirmed" });
+        }
         notice(data ? "ui.shell_exited_with_detail" : "ui.shell_exited", { detail: data });
         changed();
         if (current.agent && !current.starting) void start(null, true);

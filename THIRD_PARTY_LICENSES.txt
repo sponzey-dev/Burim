@@ -4,8 +4,8 @@ Source for each dependency is available at the package link below.
 The notices and license texts below apply to those dependencies.
 
 Lock files used for this notice:
-ff64dfd026874cd93fdb01fa8f6b521867c53f4beda277d85a9677e4386fdd60  desktop/src-tauri/Cargo.lock
-61fc2e7ce3fff5e926e6269bcb01a3c0fd3126685ca9a012b234b64cf83e48db  desktop/package-lock.json
+29080cfe1d92888c3cc82b7471aaeb3d80ee4250c369e6b533fe06fd3e53ba62  desktop/src-tauri/Cargo.lock
+e12797fa33424f9687b1b26159762c87f312a6f3e61b38583b57808e08a5a9c6  desktop/package-lock.json
 
 Packages
 

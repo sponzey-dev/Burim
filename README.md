@@ -6,7 +6,7 @@ Sponzey Burim is a macOS workspace for developers who use AI coding agents acros
 
 ## Install on macOS
 
-**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.1.8_macos_arm64.dmg` and `SHA256SUMS` from the [v0.1.8 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.8).
+**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.1.9_macos_arm64.dmg` and `SHA256SUMS` from the [v0.1.9 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.9).
 
 This release uses an ad hoc signature and has no Apple notarization or verified Developer ID. macOS may block the first launch. Managed Macs can prohibit an exception.
 
@@ -115,9 +115,13 @@ Exiting a terminal’s main shell closes its tab. Exiting an agent or a nested s
 
 A project’s **⋯** menu can continue its last recorded Codex or Claude Code conversation from the project root or a subfolder, in its original working directory. If it’s already running in Burim, the menu selects that terminal. Choose **New Codex conversation** or **New Claude Code conversation** to start in a separate tab.
 
-Conversations started elsewhere appear automatically once Burim confirms them in its terminal. For older missing entries, choose **⋯ → Recent conversations → Find missing conversations**. Compare the agent, folder, time and ID suffix of each **Local history** result. Searching or cancelling leaves your last conversation unchanged. Only local records that can be matched to this project are eligible. Deleted originals and other CLI profiles may be unavailable.
+When you open a project, **⋯ → Recent conversations** also shows conversations found in the current local Codex profile. **Local history** identifies a conversation with a matching file. **Record only · Try resuming** means Burim found metadata only. Select it to try opening it. Codex may require the original file.
 
-Choose **⋯ → Recent conversations** to reopen a specific conversation Burim recorded for that project. The list starts with the last saved conversation for each agent and adds conversations as Burim confirms them. Enter a name directly in the list and click **Save**. Codex conversations share the name shown by `codex resume` when both use the same local Codex profile. Codex requires a name when renaming. For Claude Code, clear the field and click **Save** to remove the name in Burim. **Close** discards unsaved edits. Search by conversation or agent name, or pin a conversation to keep it at the top. Press **⌘⇧P** to search conversations across open projects.
+When you continue a Codex conversation, Burim prefers its last confirmed link. If there is no saved link and a complete search finds just one conversation with its original file, Burim resumes it. Otherwise, choose from the list. Searching, cancelling or a failed resume leaves the previous link intact. Use **Find missing conversations** to recheck Codex and Claude Code. Other profiles and unsupported formats may be unavailable.
+
+Choose **⋯ → Recent conversations** to reopen a specific conversation Burim recorded for that project. The list starts with the last saved conversation for each agent and adds conversations as Burim confirms them. Enter a name directly in the list and click **Save**. Codex conversations share the name shown by `codex resume` when both use the same local Codex profile. Codex requires a name when renaming. For Claude Code, clear the field and click **Save** to remove the name in Burim. **Close** discards unsaved edits. Search by conversation or agent name, or pin a conversation to keep it at the top.
+
+Press **⌘⇧P** to search saved conversations and local Codex conversations from the current profile across all open projects, including workspaces off screen. Enter a conversation name, agent, project name, path, or part of the last eight characters of the ID. Check the path to tell projects with the same name apart. Selecting an open conversation returns to its tab. For **Record only · Try resuming**, click the row or select it with the arrow keys and press Enter. If Codex cannot resume without the original file, your previous connection stays intact.
 
 If the Codex installation for a saved conversation changes, Burim opens a shell in the same tab and keeps the conversation linked. Choose **Resume conversation** to review the updated executable path. Continuing closes that tab’s shell and opens the saved conversation.
 
@@ -128,6 +132,12 @@ Run `codex` or `claude` without arguments in Burim’s built-in zsh to continue 
 **Profiles and plugins.** Personal and Work keep separate repositories, recent folders, and plugin settings. Use **Plugins** to register a trusted local package such as the [project tags example](plugins/project-tags/README.md).
 
 ## Release history
+
+### [v0.1.9](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.9)
+
+- When you open or restore a project, **Recent conversations** includes local conversations from your current Codex profile. If Burim has no saved connection, continuing the last conversation resumes a single verified candidate with a source file or lets you choose among multiple candidates.
+- Press **⌘⇧P** to search saved conversations and local Codex conversations across open projects, including by ID suffix. Your selection stays in place as results arrive. Choosing an open conversation takes you to its existing tab.
+- Conversations without an original file appear as **Record only · Try resuming**. Burim waits for you to select one and keeps your previous connection if Codex declines to resume it.
 
 ### [v0.1.8](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.8)
 
@@ -178,7 +188,7 @@ Run `codex` or `claude` without arguments in Burim’s built-in zsh to continue 
 - Press **⌘F** in a terminal or agent tab to find output on screen and in the scrollback. Move between matches and return to the same terminal with **Esc**.
 - Press **⌘P** to open a file by name or relative path in the selected project. Search saved file contents from **Workspace files** or find and replace text in the active editor, with undo available before saving.
 - Markdown opens in **Source**. Switch to **Preview** to see your edits. Change the editor font and size in **⌘,** settings.
-- Press **⌘⇧P** to find and reopen recorded conversations across open projects. Search by name or agent in **Recent conversations**, edit names directly, and pin conversations you want at the top.
+- Press **⌘⇧P** to find saved conversations and local Codex conversations across open projects. Search by name or agent in **Recent conversations**, edit names directly, and pin conversations you want at the top.
 - Name terminal tabs to distinguish shells. Named conversations appear on their tabs and in **Agents**, where you can also rename them. The sidebar marks the active agent and can filter to sessions that need input.
 - Agent launch messages stay with the project or terminal that issued them.
 
