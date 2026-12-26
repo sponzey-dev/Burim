@@ -37,7 +37,7 @@ struct Installation {
     changed: (i64, i64),
 }
 
-#[derive(Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(super) struct Candidate {
     launcher: PathBuf,
     executable: PathBuf,
@@ -45,27 +45,84 @@ pub(super) struct Candidate {
 }
 
 impl Candidate {
+    pub(super) fn at(path: &Path, projects: &[PathBuf]) -> Option<Self> {
+        if !path.is_absolute() || projects.iter().any(|p| path.starts_with(p)) {
+            return None;
+        }
+        let launcher = path.parent()?.canonicalize().ok()?.join(path.file_name()?);
+        let executable = launcher.canonicalize().ok()?;
+        if projects
+            .iter()
+            .any(|p| launcher.starts_with(p) || executable.starts_with(p))
+        {
+            return None;
+        }
+        let installation = Installation::read(&executable)?;
+        Some(Self {
+            launcher,
+            executable,
+            installation,
+        })
+    }
+
+    pub(super) fn launcher(&self) -> &Path {
+        &self.launcher
+    }
+
+    pub(super) fn is_current(&self) -> bool {
+        Self::at(&self.launcher, &[]).as_ref() == Some(self)
+    }
+
+    // Verify the binary as data, never by invoking its --version command.
+    pub(super) fn signed_by(&self, agent: crate::agent_launch::Agent) -> bool {
+        use crate::agent_launch::Agent;
+        let requirement = match agent {
+            Agent::Codex => {
+                r#"anchor apple generic and identifier "codex" and certificate leaf[subject.OU] = "2DC432GLL2""#
+            }
+            Agent::Claude => {
+                r#"anchor apple generic and identifier "com.anthropic.claude-code" and certificate leaf[subject.OU] = "Q6L2SF6YDW""#
+            }
+        };
+        std::process::Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict", "-R"])
+            .arg(format!(
+                "={requirement} and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+            ))
+            .arg(&self.executable)
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    pub(super) fn accepts(&self, next: &Self, verify: impl FnOnce(&Self) -> bool) -> bool {
+        if self.launcher != next.launcher {
+            return false;
+        }
+        // Only a version component may change behind the same entry point.
+        let old = self.executable.components().collect::<Vec<_>>();
+        let new = next.executable.components().collect::<Vec<_>>();
+        let version = |part: &std::path::Component<'_>| {
+            let s = part.as_os_str().as_bytes();
+            s.first().is_some_and(u8::is_ascii_digit)
+                && s.iter()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(b))
+        };
+        old.len() == new.len()
+            && old
+                .iter()
+                .zip(&new)
+                .all(|(a, b)| a == b || (version(a) && version(b)))
+            && (self == next || verify(next))
+            && next.is_current()
+    }
+
     fn find_in(paths: impl IntoIterator<Item = PathBuf>, projects: &[PathBuf]) -> Option<Self> {
         paths.into_iter().find_map(|dir| {
             if !dir.is_absolute() || projects.iter().any(|root| dir.starts_with(root)) {
                 return None;
             }
-            let dir = dir.canonicalize().ok()?;
-            let launcher = dir.join("codex");
-            let executable = launcher.canonicalize().ok()?;
-            if executable.file_name() != Some(OsStr::new("codex"))
-                || projects
-                    .iter()
-                    .any(|root| launcher.starts_with(root) || executable.starts_with(root))
-            {
-                return None;
-            }
-            let installation = Installation::read(&executable)?;
-            Some(Self {
-                launcher,
-                executable,
-                installation,
-            })
+            let candidate = Self::at(&dir.join("codex"), projects)?;
+            (candidate.executable.file_name() == Some(OsStr::new("codex"))).then_some(candidate)
         })
     }
 
@@ -174,6 +231,58 @@ impl Resume {
             })
     }
 
+    fn adopt(&mut self, candidate: Candidate) {
+        self.launcher = Some(candidate.launcher);
+        self.executable = candidate.executable;
+        self.installation = candidate.installation;
+    }
+
+    // An install confirmation authorizes the binary only. Never use it as
+    // permission to resume an unverified ID or a different workspace.
+    fn verified_source(&self, root: &Path, projects: &[PathBuf]) -> bool {
+        self.id.as_deref().is_some_and(|id| {
+            crate::conversation_recovery::belongs(root, &self.cwd, projects)
+                && matches!(
+                    crate::conversation_recovery::codex_source(&self.cwd, id),
+                    Some(crate::codex_history::Source::File(_))
+                )
+        })
+    }
+
+    pub(super) fn resolve_update(
+        &mut self,
+        root: &Path,
+        projects: &[PathBuf],
+        program: Option<&Path>,
+    ) {
+        if !self.needs_confirmation(root) || self.home.is_none() {
+            return;
+        }
+        let launcher = match self.launcher.as_deref() {
+            Some(path) => path,
+            None if self.executable.starts_with("/opt/homebrew/Caskroom/codex") => {
+                Path::new("/opt/homebrew/bin/codex")
+            }
+            None => return,
+        };
+        let old = Candidate {
+            launcher: launcher.to_owned(),
+            executable: self.executable.clone(),
+            installation: self.installation.clone(),
+        };
+        let Some(next) = Candidate::at(program.unwrap_or(launcher), projects) else {
+            return;
+        };
+        if next.executable.file_name() == Some(OsStr::new("codex"))
+            && self.verified_source(root, projects)
+            && old.accepts(&next, |bin| {
+                bin.signed_by(crate::agent_launch::Agent::Codex)
+            })
+        {
+            self.adopt(next);
+        }
+    }
+
     pub(super) fn needs_confirmation(&self, workspace: &Path) -> bool {
         self.id.is_some()
             && self.validate_scope(workspace).is_ok()
@@ -195,7 +304,10 @@ impl Resume {
         confirmed: &Candidate,
     ) -> Result<CommandBuilder, Text> {
         self.validate_scope(workspace)?;
-        if self.id.is_none() || Candidate::find(projects).as_ref() != Some(confirmed) {
+        if !self.verified_source(workspace, projects) {
+            return Err(Message::new("agent_menu.conversation_missing").into());
+        }
+        if Candidate::find(projects).as_ref() != Some(confirmed) {
             return Err(Message::new("workspace_restore.codex_candidate_changed").into());
         }
         Ok(self.command_for(&confirmed.executable))
@@ -864,6 +976,56 @@ mod tests {
         let current = reports.advance(reused, 14, make("y"), tmp.path()).unwrap();
         assert!(!reports.confirm(y));
         assert!(reports.confirm(current));
+    }
+
+    #[test]
+    fn verified_update_keeps_resume_target_and_rejects_unrelated_replacements() {
+        use crate::agent_launch::Agent;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let project = root.join("work");
+        fs::create_dir(&project).unwrap();
+        for name in ["codex", "claude"] {
+            let launcher = root.join(name);
+            let bin = |v: &str| root.join("versions").join(v).join(name);
+            for v in ["1", "2"] {
+                let path = bin(v);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, v).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let link = |v| std::os::unix::fs::symlink(bin(v), &launcher).unwrap();
+            link("1");
+            let old = Candidate::at(&launcher, &[]).unwrap();
+            fs::remove_file(&launcher).unwrap();
+            link("2");
+            let new = Candidate::at(&launcher, &[]).unwrap();
+            assert!(!old.accepts(&new, |_| false));
+            assert!(old.accepts(&new, |_| true));
+            assert!(!new.signed_by(if name == "codex" {
+                Agent::Codex
+            } else {
+                Agent::Claude
+            }));
+            assert!(Candidate::at(&launcher, &[root.clone()]).is_none());
+            let mut other = new.clone();
+            other.launcher = root.join("unrelated").join(name);
+            assert!(!old.accepts(&other, |_| true));
+            assert!(!old.is_current());
+            assert!(new.is_current());
+            if name == "codex" {
+                let id = "12d88171-5094-4f38-bf17-a20e1d5bf06f";
+                let mut resume = old.conversation(project.clone(), id.into());
+                resume.no_daemon = true;
+                assert!(resume.needs_confirmation(&project));
+                resume.adopt(new);
+                let command = resume.command(&project).unwrap();
+                assert_eq!(command.get_argv()[0], bin("2"));
+                assert_eq!(command.get_argv()[2], id);
+                assert_eq!(command.get_argv()[3], "--no-daemon");
+            }
+            fs::remove_file(launcher).unwrap();
+        }
     }
 
     #[test]

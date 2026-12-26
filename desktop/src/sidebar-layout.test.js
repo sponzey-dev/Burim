@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { paneHeights, moveBoundary, sidebarWidth, setupSidebarWidth } from "./sidebar-layout.js";
+import { mergedWeights, paneHeights, moveBoundary, sidebarWidth, setupSidebarWidth } from "./sidebar-layout.js";
 
 test("the open panes fill the available height without shrinking their headers", () => {
   const sizes = paneHeights(306, [1, 2, 1], [48, 77, 77]);
@@ -82,4 +82,11 @@ test("window shrink preserves the drag preference and pointer cancellation resto
 
   setupSidebarWidth(layout, handle, saves.at(-1));
   assert.equal(layout.style.get("--sidebar-width"), "410px");
+});
+
+test("the combined list inherits both old weights only once", () => {
+  const weights = mergedWeights({ workspaces: 0, explorer: 2, agents: 3 });
+  assert.deepEqual(weights, { workspaces: 3, explorer: 2 });
+  assert.deepEqual(mergedWeights(weights), weights);
+  assert.equal(mergedWeights(undefined), undefined);
 });

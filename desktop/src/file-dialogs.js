@@ -10,6 +10,12 @@ function choose(dialog) {
   });
 }
 
+export async function confirmAgentInstall(path) {
+  const dialog = document.getElementById("agent-install-dialog");
+  dialog.querySelector("p").textContent = path;
+  return await choose(dialog) === "confirm";
+}
+
 export async function confirmCodexRetry(executable) {
   const dialog = document.getElementById("codex-retry-dialog");
   dialog.querySelector("#codex-retry-path").textContent = executable;

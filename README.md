@@ -6,7 +6,7 @@ Sponzey Burim is a macOS workspace for developers who use AI coding agents acros
 
 ## Install on macOS
 
-**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.1.9_macos_arm64.dmg` and `SHA256SUMS` from the [v0.1.9 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.9).
+**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.2.0_macos_arm64.dmg` and `SHA256SUMS` from the [v0.2.0 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.2.0).
 
 This release uses an ad hoc signature and has no Apple notarization or verified Developer ID. macOS may block the first launch. Managed Macs can prohibit an exception.
 
@@ -19,7 +19,7 @@ This release uses an ad hoc signature and has no Apple notarization or verified 
 
 1. Press **⌘O** to open a folder and start its first terminal. Select projects under **Workspaces** on the left. Each project starts with a single tab row. Use the top-row **+** to add a terminal, or open a project’s right-click or **⋯** menu and choose **New terminal**. Switch shells using their numbered tabs.
 2. Expand folders under **Workspace files** to open files. The visible tree for the selected local project updates when files are added, moved, renamed, or removed. Open files also update when an agent or another editor changes them. Burim keeps unsaved edits and lets you compare both versions when you save. Use the refresh icon in the heading or **⋯** menu to check the tree and open files on demand. Switch between **Source** and **Preview** for Markdown. Press **⌘S** to save the active file. A dot marks unsaved edits. Switching projects preserves tabs and drafts. Use **Recent folders** in the sidebar to reopen a project.
-3. Install and sign in to Codex CLI or Claude Code separately. Run `codex` or `claude` in a workspace terminal and answer questions and approvals there. **Agents** groups sessions by project across open workspaces. Select an entry to jump to its terminal. Continue external CLI sessions in their original terminals.
+3. Install and sign in to Codex CLI or Claude Code separately. Run `codex` or `claude` in a workspace terminal and answer questions and approvals there. Each workspace lists its running agents below its name. Select an entry to jump to its terminal. Continue external CLI sessions in their original terminals.
 4. Right-click a project or choose **⋯ → Project skills…**. The separate window stays with that project. To close a tab, click its **×** or middle-click anywhere on the tab. To close the whole project, use the × next to **⋯** on its workspace row or choose **⋯ → Close workspace**.
 
 If both versions changed, press **⌘S** and use **Previous change** and **Next change** to review the edits. The preview combines changes on separate lines. For each overlap, choose **Use my edits**, **Use disk**, or **Edit manually**, then **Save merged file**. If the file changes again, expand the previous result to copy any edits you want to keep. If a restored draft has no verified original or the comparison exceeds the merge limit, review and choose between the two full versions.
@@ -38,6 +38,7 @@ Burim temporarily stores unsaved text and selections in a folder restricted to y
 
 ### Split workspaces and tabs
 
+- **Reorder workspaces.** Drag a workspace name up or down to the insertion line in the list. Its agents move with it. The split layout and input focus stay in place. Burim restores the order after a normal quit. Press Esc to cancel.
 - **Show projects side by side.** Drag an open project that is off screen from the sidebar to an edge of the project you want to split. The highlighted half shows where it will appear. Drop in the center or press Esc to cancel. Restore a maximized workspace first. Alternatively, in the **⋯** menu of the project currently out of view, choose **Open workspace to the right** or another direction. Clicking a project already on screen focuses its pane. Clicking a hidden project replaces only the focused pane.
 - **Reorder tabs.** Drag a tab label left or right along its row and release at the mint line. Hold near either end to scroll. Pinned tabs move within the leading group and other tabs move behind them. Press Esc to cancel.
 - **Split within a project.** Choose a direction from **◫** in the tab bar or drag a tab to a pane edge. Splitting a lone tab creates an empty pane. Drag tabs between groups in the same project or choose **◫ → Merge this group**.
@@ -99,9 +100,9 @@ Use the up and down arrow buttons to move between changes in this file. **2/5** 
 
 Use the **page icons with left and right arrows** to move between files in the same Staged or Unstaged group. Navigation follows the Git list even when you start from the tree or Recent changes. The same tab keeps your layout and shows the first change in each file. You can move on even when a file’s comparison is unavailable.
 
-Open the terminal tab’s **⋯** menu to name it. The name returns with the tab after a normal restart. A saved conversation name appears on its agent tab and in **Agents**. For a new built-in agent, use the pencil even before your first message. While **Name pending** is shown, the name appears on the tab and in Agents. Burim saves it once the CLI confirms the new conversation after your first message. Exiting the agent before confirmation discards the pending name. Rename external agents’ conversations in the terminals where they are running.
+Open the terminal tab’s **⋯** menu to name it. The name returns with the tab after a normal restart. A saved conversation name appears on its agent tab and under its workspace. For a new built-in agent, use the pencil even before your first message. While **Name pending** is shown, the name appears on the tab and under its workspace. Burim saves it once the CLI confirms the new conversation after your first message. Exiting the agent before confirmation discards the pending name. Rename external agents’ conversations in the terminals where they are running.
 
-**Agents** automatically shows whether Burim saved a link to each built-in conversation. **Pending** usually clears after the first message. If saving fails, check folder access and choose **Retry save** on that row. For an unverified conversation, choose **Find chat** to search that project. When you quit, Burim warns about unsaved links and names. An empty new conversation with no name is excluded. The CLI keeps the conversation itself.
+Each agent row shows whether Burim saved a link to each built-in conversation. **Pending** usually clears after the first message. If saving fails, check folder access and choose **Retry save** on that row. For an unverified conversation, choose **Find chat** to search that project. When you quit, Burim warns about unsaved links and names. An empty new conversation with no name is excluded. The CLI keeps the conversation itself.
 
 When you switch conversations with `/resume` in Codex, Burim checks the active ID against the local conversation and retries if the first entry is delayed. **Find chat** on the agent row can recreate a missing Burim record in the same tab. If the ID is missing, Burim checks the foreground Codex process’s local history reads against the project’s active conversations. It retries when you save a name. If that check is inconclusive, choose **Save for this tab** on the matching conversation. Burim checks the project directory and Codex profile and excludes empty conversations. If the pending name needs confirmation, compare the names and choose **Apply name** or **Cancel**. Cancelling keeps the link. Burim keeps pending names as drafts when you quit normally with the tab open.
 
@@ -109,7 +110,7 @@ Reopen a confirmed conversation from **Recent conversations**. Even with several
 
 For an older saved tab with a pending name but no ID, Burim can restore the existing link if the workspace has one terminal, the name matches the latest saved Codex conversation and that conversation is the only unarchived one in the directory. The profile, executable and local source must also match. Recovery uses read-only metadata from supported Codex versions.
 
-Turn on **Needs input only** in **Agents** to find Codex or Claude Code sessions waiting for a reply or approval across open projects. Select an entry to open its terminal. When Burim can identify the request, the Codex row and its notification show **Answer needed** for questions or **Approval needed** for permissions. Both use the existing input notification setting. A question in ordinary chat text alone does not trigger an alert.
+Turn on **Needs input only** using the funnel icon beside **Workspaces** to find Codex or Claude Code sessions waiting for a reply or approval across open projects. Select an entry to open its terminal. When Burim can identify the request, the Codex row and its notification show **Answer needed** for questions or **Approval needed** for permissions. Both use the existing input notification setting. A question in ordinary chat text alone does not trigger an alert.
 
 Exiting a terminal’s main shell closes its tab. Exiting an agent or a nested shell returns you to the main shell in the same tab.
 
@@ -123,7 +124,7 @@ Choose **⋯ → Recent conversations** to reopen a specific conversation Burim 
 
 Press **⌘⇧P** to search saved conversations and local Codex conversations from the current profile across all open projects, including workspaces off screen. Enter a conversation name, agent, project name, path, or part of the last eight characters of the ID. Check the path to tell projects with the same name apart. Selecting an open conversation returns to its tab. For **Record only · Try resuming**, click the row or select it with the arrow keys and press Enter. If Codex cannot resume without the original file, your previous connection stays intact.
 
-If the Codex installation for a saved conversation changes, Burim opens a shell in the same tab and keeps the conversation linked. Choose **Resume conversation** to review the updated executable path. Continuing closes that tab’s shell and opens the saved conversation.
+After a Codex or Claude Code update, Burim resumes directly when it can verify the same launcher, publisher signature, product, profile, project and conversation source. If the installation is uncertain, review the executable path with **Resume conversation** in the same Codex tab or at the Claude Code confirmation prompt. Older Claude Code records without installation details also require confirmation. Cancelling keeps the saved link.
 
 Run `codex` or `claude` without arguments in Burim’s built-in zsh to continue the last conversation Burim recorded for that directory. If the same agent is already running in the project, the new launch starts a separate conversation. Use `command codex` or `command claude` to explicitly start fresh.
 
@@ -132,6 +133,13 @@ Run `codex` or `claude` without arguments in Burim’s built-in zsh to continue 
 **Profiles and plugins.** Personal and Work keep separate repositories, recent folders, and plugin settings. Use **Plugins** to register a trusted local package such as the [project tags example](plugins/project-tags/README.md).
 
 ## Release history
+
+### [v0.2.0](https://github.com/sponzey-dev/Burim/releases/tag/v0.2.0)
+
+- Codex and Claude Code can resume a saved conversation after a verified update at the same installation path. If Burim cannot verify the installation, you can review the executable path before continuing. Cancelling keeps your saved connection.
+- Each workspace now lists its agents, conversation names and status directly below its name. Use the funnel icon beside **Workspaces** to show only agents waiting for a reply or approval.
+- Drag a workspace name up or down to move it together with its agents. Burim remembers the order after a normal quit and keeps your split layout and active tab in place.
+- Fixed a case where an unsaved draft could be temporarily missing from recovery while a terminal was starting.
 
 ### [v0.1.9](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.9)
 

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { workspaceDropSide } from "./split-view.js";
+import { workspaceInsertion, workspaceDropSide } from "./split-view.js";
 
 test("workspace edges use viewport coordinates and outer frame minimums", () => {
   const frame = {
@@ -37,4 +37,19 @@ test("tab insertion follows scrolled midpoints and stays inside the pin group", 
   assert.deepEqual(tabInsertion(items,p,280),{target:q,edge:"after"});
   assert.equal(tabInsertion(items,q,280),undefined);
   assert.equal(tabInsertion(items,{},0),undefined);
+});
+
+test("workspace insertion respects whole groups, scroll and no-op boundaries", () => {
+  const [a,b,c] = [[-30,60],[30,180],[210,60]].map(([top,height]) => ({
+    getBoundingClientRect: () => ({top,height}),
+  }));
+  const groups = [a,b,c];
+  assert.deepEqual(workspaceInsertion(groups, c, -1), {group:a, edge:"before"});
+  assert.deepEqual(workspaceInsertion(groups, c, 119), {group:b, edge:"before"});
+  assert.deepEqual(workspaceInsertion(groups, a, 121), {group:b, edge:"after"});
+  assert.deepEqual(workspaceInsertion(groups, a, 290), {group:c, edge:"after"});
+  assert.equal(workspaceInsertion(groups, c, 121), undefined);
+  assert.equal(workspaceInsertion(groups, b, 151), undefined);
+  assert.equal(workspaceInsertion(groups, a, 41), undefined);
+  assert.equal(workspaceInsertion([a,b], c, 1), undefined);
 });

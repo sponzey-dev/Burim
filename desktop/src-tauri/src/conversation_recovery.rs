@@ -393,6 +393,7 @@ pub(super) fn selected(
                 return Err(missing().into());
             }
             Ok(Conversation::Claude(ClaudeSession {
+                install: None,
                 session_id: id.to_owned(),
                 cwd: cwd.to_owned(),
                 transcript_path: path.clone(),

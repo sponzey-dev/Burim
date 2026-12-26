@@ -1,6 +1,7 @@
 import { bindText, t } from "./i18n.js";
 
 const fileIcons = {
+  filter: "M3 4H21L14 12V18L10 20V12Z",
   up: "M5 15L12 8L19 15",
   down: "M5 9L12 16L19 9",
   previousFile: "M8 7L3 12L8 17M3 12H15M10 8V3H16L21 8V21H10V16M16 3V8H21",

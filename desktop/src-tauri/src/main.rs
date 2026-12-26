@@ -984,7 +984,7 @@ impl Shell {
                     agent_launch::remember_codex(root, live.clone(), time),
                 )
             }
-            Conversation::Claude(session) => {
+            Conversation::Claude(mut session) => {
                 let _guard = runtime
                     .lock_live(terminal, self.pty.as_ref())
                     .ok_or_else(changed)?;
@@ -1005,6 +1005,7 @@ impl Shell {
                     &live.cwd,
                     &live.session_id,
                 );
+                session.install = live.install;
                 let result = agent_launch::remember_claude(root, session, time)
                     .map_err(|_| Text::from(Message::new("agent_menu.history_save_failed")));
                 (marker, result)
@@ -1074,6 +1075,7 @@ struct TerminalStart {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProjectAgentRequest {
+    confirmed_install: Option<codex_resume::Candidate>,
     kind: agent_launch::Agent,
     resume: Option<String>,
     #[serde(default)]
@@ -1087,6 +1089,7 @@ struct ProjectAgentRequest {
 
 #[derive(Serialize)]
 struct ProjectConversation {
+    confirm_install: Option<codex_resume::Candidate>,
     cwd: PathBuf,
     terminal: Option<u32>,
     id: String,
@@ -1159,6 +1162,7 @@ fn project_conversation(
     automatic: Option<bool>,
 ) -> Result<ProjectConversation, Text> {
     let request = ProjectAgentRequest {
+        confirmed_install: None,
         kind: agent,
         resume: conversation_id,
         cwd,
@@ -1203,6 +1207,13 @@ fn project_conversation(
     let id = conversation.id().to_owned();
     let cwd = conversation.cwd().to_owned();
     let terminal = folder.conversation_tab(agent, &id, &cwd, runtime.as_ref(), &snapshot)?;
+    let confirm_install = match &conversation {
+        agent_launch::Conversation::Claude(session) if terminal.is_none() => {
+            let next = agent_launch::ClaudeSession::candidate(&paths)?;
+            (!session.accepts(&next)).then_some(next)
+        }
+        _ => None,
+    };
     // Selecting a missing record can focus an existing tab. In that case
     // there is no new launch event to recreate the history entry.
     if from_local
@@ -1212,7 +1223,12 @@ fn project_conversation(
     {
         folder.shells[&terminal].remember_open(&folder.path, terminal, runtime, conversation)?;
     }
-    Ok(ProjectConversation { terminal, id, cwd })
+    Ok(ProjectConversation {
+        terminal,
+        id,
+        cwd,
+        confirm_install,
+    })
 }
 
 #[tauri::command]
@@ -1366,6 +1382,7 @@ async fn retry_conversation_save(
             cwd,
             session_id: conversation_id,
             transcript_path: live.transcript_path,
+            install: live.install,
         };
         let path = agent_launch::claude_transcript(&session).ok_or_else(missing)?;
         if !conversation_recovery::matches_source(&path, agent, &session.cwd, &session.session_id) {
@@ -1565,7 +1582,7 @@ fn start_terminal(
         }
         if let Some(expected) = request.resume.as_deref() {
             let target = request.cwd.as_deref().unwrap_or(&path);
-            let conversation = if let Some(found) = local {
+            let mut conversation = if let Some(found) = local {
                 accept_local(&path, &paths, &request, runtime.as_ref(), found)?
             } else if request.from_recent {
                 Conversation::selected(&path, target, request.kind, expected)?
@@ -1591,6 +1608,9 @@ fn start_terminal(
             {
                 return Err(Message::new("agent_menu.conversation_opened").into());
             }
+            if let Conversation::Codex(codex) = &mut conversation {
+                codex.resolve_update(&path, &paths, None);
+            }
             match conversation {
                 Conversation::Codex(codex) if codex.needs_confirmation(&path) => {
                     codex_resume::Candidate::find(&paths)
@@ -1600,9 +1620,15 @@ fn start_terminal(
                 }
                 Conversation::Codex(codex) => (codex.command(&path)?, Some(Agent::Codex)),
                 Conversation::Claude(session) => {
-                    let mut command = request.kind.command(&session.cwd, &paths)?;
-                    command.args(["--resume", &session.session_id]);
-                    (command, Some(Agent::Claude))
+                    let next = agent_launch::ClaudeSession::candidate(&paths)?;
+                    let accepted = match request.confirmed_install {
+                        Some(confirmed) => confirmed == next,
+                        None => session.accepts(&next),
+                    };
+                    if !accepted {
+                        return Err(Message::new("agent_menu.conversation_changed").into());
+                    }
+                    (session.resume_command(&next)?, Some(Agent::Claude))
                 }
             }
         } else {
@@ -1622,7 +1648,8 @@ fn start_terminal(
             resume.retry_command(&path, &paths, &candidate)?,
             Some(Agent::Codex),
         )
-    } else if let Some(codex) = codex {
+    } else if let Some(mut codex) = codex {
+        codex.resolve_update(&path, &paths, None);
         if codex.needs_confirmation(&path) {
             pending_codex = Some(codex);
             (shell_command(&path), None)

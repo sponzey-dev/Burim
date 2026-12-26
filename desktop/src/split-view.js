@@ -156,10 +156,25 @@ export function workspaceDropSide(frame, x, y, frameSize) {
   if (side && fits(frame,side,...frameSize)) return side;
 }
 
+// The title and all of its agents form a single insertion target.
+export function workspaceInsertion(groups, source, y) {
+  const from = groups.indexOf(source);
+  if (from < 0) return;
+  for (const [index, group] of groups.entries()) {
+    const {top, height} = group.getBoundingClientRect();
+    if (y >= top + height && index < groups.length - 1) continue;
+    const before = y < top + height / 2;
+    const at = before ? index : index + 1;
+    if (at === from || at === from + 1) return;
+    return {group, edge: before ? "before" : "after"};
+  }
+}
+
 const dragDistance = 6;
 
 export function bindWorkspaceDrag(workspace, slots, frameSize, allowed, drop) {
-  const {button} = workspace;
+  const {button, group} = workspace;
+  const list = group.parentElement;
   let cancel, suppressClick = false;
   // A cancelled drag can still generate a click when released back on its source.
   button.addEventListener("click", event => {
@@ -170,15 +185,29 @@ export function bindWorkspaceDrag(workspace, slots, frameSize, allowed, drop) {
   button.onpointerdown = start => {
     if (start.button !== 0 || start.ctrlKey || !start.isPrimary) return;
     suppressClick = false;
-    if (cancel || !allowed() || !workspace.frame.hidden) return;
+    if (cancel || !allowed()) return;
     start.preventDefault();
     const listeners = new AbortController();
     const options = {signal: listeners.signal, capture: true};
-    let preview, pointer;
-    function hit(event) {
-      if (!allowed() || !workspace.frame.hidden) return;
+    let preview, pointer, animation;
+    function hit(event, scroll = false) {
+      if (!allowed()) return;
       const {clientX:x, clientY:y} = event;
-      const frame = document.elementFromPoint(x,y)?.closest(".workspace-frame");
+      const node = document.elementFromPoint(x,y);
+      if (list.contains(node)) {
+        if (scroll) {
+          const {top, bottom} = list.getBoundingClientRect();
+          const step = y < top + 18 ? -6 : y > bottom - 18 ? 6 : 0;
+          if (step) animation = requestAnimationFrame(() => {
+            const previous = list.scrollTop;
+            list.scrollTop += step;
+            if (previous !== list.scrollTop) render();
+          });
+        }
+        return workspaceInsertion([...list.children], group, y);
+      }
+      if (slots.zoomed || !workspace.frame.hidden) return;
+      const frame = node?.closest(".workspace-frame");
       if (!frame) return;
       const target = leaves(slots.root).find(slot => slot.workspace.frame === frame)?.workspace;
       if (!target) return;
@@ -186,14 +215,17 @@ export function bindWorkspaceDrag(workspace, slots, frameSize, allowed, drop) {
       if (side) return {target,side};
     }
     function clear() {
-      if (preview) delete preview.target.frame.dataset.drop;
+      cancelAnimationFrame(animation);
+      if (preview?.group) delete preview.group.dataset.insert;
+      if (preview?.target) delete preview.target.frame.dataset.drop;
       preview = undefined;
     }
     function render() {
       if (!pointer) return;
       clear();
-      preview = hit(pointer);
-      if (preview) preview.target.frame.dataset.drop = preview.side;
+      preview = hit(pointer, true);
+      if (preview?.group) preview.group.dataset.insert = preview.edge;
+      if (preview?.target) preview.target.frame.dataset.drop = preview.side;
     }
     function stop() {
       listeners.abort();
@@ -213,9 +245,19 @@ export function bindWorkspaceDrag(workspace, slots, frameSize, allowed, drop) {
     window.addEventListener("pointerup", event => {
       if (event.pointerId !== start.pointerId) return;
       const dest = preview && hit(event);
-      const valid = dest && dest.target === preview.target && dest.side === preview.side;
+      const reorder = dest?.group && dest.group === preview.group && dest.edge === preview.edge;
+      const split = dest?.target && dest.target === preview.target && dest.side === preview.side;
       stop();
-      if (valid) drop(dest.target,dest.side);
+      if (split) drop(dest.target,dest.side);
+      if (reorder) {
+        const next = dest.edge === "before" ? dest.group : dest.group.nextElementSibling;
+        if (list.moveBefore) list.moveBefore(group, next);
+        else {
+          const focused = document.activeElement;
+          list.insertBefore(group, next);
+          if (group.contains(focused)) focused.focus({preventScroll:true});
+        }
+      }
     }, options);
     window.addEventListener("pointercancel", event => {
       if (event.pointerId === start.pointerId) stop();

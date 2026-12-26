@@ -138,6 +138,7 @@
   "agent_menu.conversation_unverified": "실행 중인 {agent}의 대화를 확인할 수 없습니다. 해당 터미널을 확인해 주세요.",
   "agent_menu.conversation_changed": "저장된 대화가 바뀌었습니다. 이어가기를 다시 선택하세요.",
   "agent_menu.conversation_opened": "대화가 이미 열려 있습니다. 이어가기를 다시 선택해 해당 탭으로 이동하세요.",
+  "agent_menu.confirm_install": "이 설치본이 이전과 같은지 확인할 수 없습니다. 이 실행 파일로 대화를 이어갈까요?",
   "agent_menu.executable_missing": "설치된 {agent} 실행 파일을 찾지 못했습니다.",
   "agent_menu.start_unavailable": "현재 에이전트를 시작할 수 없습니다.",
   "agent_menu.history": "최근 대화",

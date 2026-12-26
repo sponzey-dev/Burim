@@ -31,11 +31,11 @@ test("notification snapshots preserve event identity, scope, settings, and waiti
     const blocked = { blocked: true, state: "blocked" };
     const done = { unread: true, state: "done" };
     const a = {
-      workspace: { id: 1, name: "api", path: "/private/client-a/api", agentPath: { textContent: "client-a" } },
+      workspace: { id: 1, name: "api", path: "/private/client-a/api", sidebarPath: { textContent: "client-a" } },
       item: { name: () => "Terminal 2", agentStatus: blocked, agent: { name: "Codex", pid: 1 } },
     };
     const b = {
-      workspace: { id: 2, name: "api", path: "/private/client-b/api", agentPath: { textContent: "client-b" } },
+      workspace: { id: 2, name: "api", path: "/private/client-b/api", sidebarPath: { textContent: "client-b" } },
       item: { name: () => "Terminal 1", agentStatus: done, agent: { name: "Claude Code", pid: 2 } },
     };
     notifications.sync([a, b], 1);

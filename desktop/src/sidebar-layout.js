@@ -4,6 +4,12 @@ const minimumListHeight = 48;
 const keyboardStep = 16;
 const settingsKey = "burim.sidebar.layout.v1";
 
+export function mergedWeights(weights) {
+  if (!Number.isFinite(weights?.agents) || weights.agents < 0) return weights;
+  const { agents, workspaces, explorer } = weights;
+  return { workspaces: (Number.isFinite(workspaces) && workspaces >= 0 ? workspaces : 1) + agents, explorer };
+}
+
 export function setupSidebar(container, layout, widthHandle) {
   let saved = {};
   try {
@@ -20,7 +26,7 @@ export function setupSidebar(container, layout, widthHandle) {
       // Keep the live layout even if storage is unavailable.
     }
   }
-  setupSidebarLayout(container, saved.weights, weights => save({ weights }));
+  setupSidebarLayout(container, mergedWeights(saved.weights), weights => save({ weights }));
   setupSidebarWidth(layout, widthHandle, saved.width, width => save({ width }));
 }
 

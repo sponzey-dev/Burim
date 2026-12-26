@@ -29,6 +29,13 @@ struct Slot {
     file: File,
 }
 
+impl Drop for Slot {
+    fn drop(&mut self) {
+        // Closing alone can leave the lock held by an inherited descriptor.
+        let _ = self.file.unlock();
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Store {
     live: BTreeMap<u32, Slot>,
@@ -215,9 +222,13 @@ mod tests {
         reader
             .attach(token, 8, &record.root, &record.path, &record.draft.target)
             .unwrap();
+        // A concurrent PTY child can still have the descriptor between fork and exec.
+        let inherited = reader.live[&8].file.try_clone().unwrap();
+        assert!(Store::default().scan(&dir).unwrap().entries.is_empty());
         drop(reader);
         let mut next = Store::default();
         assert_eq!(next.scan(&dir).unwrap().entries.len(), 1);
+        drop(inherited);
         next.discard(token).unwrap();
         assert!(Store::default().scan(&dir).unwrap().entries.is_empty());
         assert_eq!(fs::read(&record.draft.target).unwrap(), b"external");

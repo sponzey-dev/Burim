@@ -10,12 +10,14 @@
       <div class="sidebar-heading">
         <h1 data-i18n="ui.workspaces">Workspaces</h1>
         <div class="sidebar-actions">
+          <button id="agent-input-filter" type="button" aria-pressed="false" aria-controls="workspaces" hidden></button>
           <button id="recent-toggle" aria-expanded="false" aria-controls="recent-folders" data-i18n="ui.recent_folders">Recent folders</button>
           <button id="open" data-i18n="ui.open_folder">Open folder</button>
         </div>
       </div>
+      <p id="agent-list-status" role="status" hidden></p>
       <div class="sidebar-panes">
-        <ul id="workspaces" data-sidebar-pane="1" data-resize-label="sidebar.resize_workspaces" aria-label="Open folders" data-i18n-aria="ui.open_folders"></ul>
+        <ul id="workspaces" data-sidebar-pane="2" data-resize-label="sidebar.resize_workspaces" aria-label="Open folders" data-i18n-aria="ui.open_folders"></ul>
         <div class="sidebar-divider" role="separator" aria-orientation="horizontal" tabindex="0" hidden></div>
         <section id="explorer" class="side-section" data-sidebar-pane="2" data-resize-label="sidebar.resize_files" hidden>
           <div class="side-section-header">
@@ -42,17 +44,6 @@
           </section>
           <section id="git-changes" data-i18n-aria="git.open" hidden></section>
           <div id="trees"></div>
-        </section>
-        <div class="sidebar-divider" role="separator" aria-orientation="horizontal" tabindex="0" hidden></div>
-        <section id="agents" class="side-section" data-sidebar-pane="1" hidden>
-          <div class="side-section-header">
-            <button aria-expanded="true" aria-controls="agent-lists" data-i18n="ui.agents">Agents</button>
-            <button id="agent-input-filter" type="button" aria-pressed="false"
-              data-i18n="ui.agent_input_filter">Needs input only</button>
-          </div>
-          <div id="agent-lists">
-            <p id="agent-list-status" role="status" hidden></p>
-          </div>
         </section>
       </div>
       <div class="sidebar-utilities">
@@ -291,6 +282,16 @@
         <button id="skill-source-close" type="button" autofocus data-i18n="ui.close_source">Close source</button>
         <button id="skill-source-save" class="primary" type="button" disabled data-i18n="ui.save">Save</button>
       </div>
+    </dialog>
+    <dialog id="agent-install-dialog" aria-labelledby="agent-install-title" aria-describedby="agent-install-path">
+      <form method="dialog">
+        <h2 id="agent-install-title" data-i18n="agent_menu.confirm_install">Resume with this executable?</h2>
+        <p id="agent-install-path"></p>
+        <div class="dialog-buttons">
+          <button value="cancel" autofocus data-i18n="ui.cancel">Cancel</button>
+          <button value="confirm" class="primary" data-i18n="workspace_restore.codex_retry_confirm">Resume with this executable</button>
+        </div>
+      </form>
     </dialog>
     <dialog id="codex-retry-dialog" aria-labelledby="codex-retry-title" aria-describedby="codex-retry-path codex-retry-warning">
       <form method="dialog">

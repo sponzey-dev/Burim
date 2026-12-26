@@ -104,7 +104,7 @@ export function createAgentNotifications(invoke, element, report) {
           const id = `${prefix}-${++sequence}`;
           const event = { id, kind, request, reason, workspace, item, agent: item.agent };
           if (settings[kind]) {
-            const parent = workspace.agentPath?.textContent;
+            const parent = workspace.sidebarPath?.textContent;
             const name = parent?.startsWith("#") ? `${workspace.name} · ${parent}`
               : parent ? `${parent}/${workspace.name}` : workspace.name;
             event.notification = {

@@ -138,6 +138,7 @@
   "agent_menu.conversation_unverified": "Burim could not verify the active {agent} conversation. Check its terminal before continuing.",
   "agent_menu.conversation_changed": "The saved conversation changed. Choose Continue again.",
   "agent_menu.conversation_opened": "This conversation is already open. Choose Continue to switch to its tab.",
+  "agent_menu.confirm_install": "Burim could not verify that this is the same installation. Resume with this executable?",
   "agent_menu.executable_missing": "No installed {agent} executable was found.",
   "agent_menu.start_unavailable": "Agent startup is currently unavailable.",
   "agent_menu.history": "Recent conversations",

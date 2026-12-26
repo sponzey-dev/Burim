@@ -14,7 +14,7 @@ import { fileView } from "./document-preview.js";
 import { affectsDocument } from "./editor-refresh.js";
 import { createEditor } from "./editor.js";
 import { createEditorFontSettings } from "./editor-font.js";
-import { confirmDocument, confirmTrash } from "./file-dialogs.js";
+import { confirmAgentInstall, confirmDocument, confirmTrash } from "./file-dialogs.js";
 import { renderExternalActivity } from "./external.js";
 import { createRecentFolders } from "./recent.js";
 import { findGithubSkill } from "./github-skill.js";
@@ -423,7 +423,7 @@ function select(workspace, target = workspace?.active, focus = true) {
   }
   if (workspace) show(slots, workspace);
   paintBoard();
-  for (const id of ["explorer", "agents", "new-terminal"]) element(id).hidden = !workspace;
+  for (const id of ["explorer", "agent-input-filter", "new-terminal"]) element(id).hidden = !workspace;
   element("work-tab-gap").hidden = !workspace;
   element("tab-bar").hidden = !updateItem;
   element("empty").hidden = Boolean(workspace);
@@ -447,7 +447,7 @@ function toggleGlobalSkills() {
   if (!globalSkillsView.hidden) return select(selected);
   if (!element("file-search").hidden) closeWorkspaceSearch();
   selected?.button.setAttribute("aria-current", "false");
-  for (const id of ["explorer", "agents", "tab-bar", "empty", "no-tabs", "panels"]) element(id).hidden = true;
+  for (const id of ["explorer", "tab-bar", "empty", "no-tabs", "panels"]) element(id).hidden = true;
   globalSkillsView.hidden = false;
   globalSkillsButton.setAttribute("aria-pressed", "true");
   markActiveAgent();
@@ -913,9 +913,16 @@ async function openProjectAgent(workspace, kind, resume, recent) {
       recent?.close();
       select(workspace, item);
     } else {
+      const install = conversation?.confirm_install;
+      if (install) {
+        if (!await confirmAgentInstall(install.executable)) return;
+        if (workspaces.get(workspace.id) !== workspace || (recent ? !recent.active() :
+            !canOpenFolder() || source !== selected || source?.lastOpen !== revision ||
+            workspace.layout.focus !== destination || globalSkillsView.hidden !== skillsHidden)) return;
+      }
       if (!recent) select(workspace);
       const item = await newTerminal(workspace, undefined, {
-        kind, resume: conversation?.id ?? null, fromRecent: Boolean(recent),
+        kind, resume: conversation?.id ?? null, fromRecent: Boolean(recent), confirmedInstall: install,
         cwd: conversation?.cwd ?? null, source: recent?.source ?? null,
         fileKey: recent?.fileKey ?? null, automatic: Boolean(recent?.automatic),
       });
@@ -1421,24 +1428,15 @@ function updateTabLabels() {
         }
         label ||= `#${workspace.id}`;
       }
-      for (const context of [workspace.sidebarPath, workspace.agentPath]) {
-        context.textContent = label;
-        context.hidden = !label;
-      }
+      workspace.sidebarPath.textContent = label;
+      workspace.sidebarPath.hidden = !label;
     }
   }
 }
 
 function setupAgents(workspace, badge) {
-  const heading = document.createElement("h3");
-  heading.id = "agents-workspace-" + workspace.id;
-  heading.title = workspace.path;
-  const name = document.createElement("span");
-  name.textContent = workspace.name;
-  workspace.agentPath = document.createElement("span");
-  workspace.agentPath.className = "folder-path";
-  heading.append(name, workspace.agentPath);
-  workspace.agents.setAttribute("aria-labelledby", heading.id);
+  workspace.button.id = "workspace-" + workspace.id;
+  workspace.agents.setAttribute("aria-labelledby", workspace.button.id);
 
   const details = document.createElement("details");
   details.className = "external-activity";
@@ -1450,7 +1448,7 @@ function setupAgents(workspace, badge) {
   workspace.external = { badge, status, list, details, summary };
   renderExternalActivity(workspace.external, "checking");
   workspace.agentRows = document.createElement("div");
-  workspace.agents.append(heading, workspace.agentRows, details);
+  workspace.agents.append(workspace.agentRows, details);
 }
 
 function isCurrentAgent(item) {
@@ -1475,7 +1473,10 @@ function acknowledgeVisibleAgent() {
   }
 }
 
-window.addEventListener("pointerdown", acknowledgeVisibleAgent);
+window.addEventListener("pointerdown", event => {
+  // A workspace press may still become a reorder. Selection acknowledges on click.
+  if (!event.target.closest?.("#workspaces .workspace")) acknowledgeVisibleAgent();
+});
 window.addEventListener("focus", () => {
   void updateMonitor.checkWhenDue();
   agentNotifications.focus();
@@ -1492,20 +1493,17 @@ function markActiveAgent() {
   const tabId = workspace?.active?.tab.id;
   const button = tabId && Array.from(workspace.agentRows.children)
     .find(row => !row.hidden && row.dataset.key === tabId)?.firstElementChild;
-  const previous = element("agent-lists").querySelector('button[aria-current="true"]');
+  const previous = list.querySelector('.agent-row > button[aria-current="true"]');
   if (previous === button) return;
   previous?.removeAttribute("aria-current");
   button?.setAttribute("aria-current", "true");
+  button?.scrollIntoView({ block: "nearest" });
 }
 
+fileTool(element("agent-input-filter"), "filter", () => t("ui.agent_input_filter"));
 element("agent-input-filter").onclick = event => {
   const filter = event.currentTarget;
   filter.setAttribute("aria-pressed", String(filter.getAttribute("aria-pressed") !== "true"));
-  const list = element("agent-lists");
-  if (list.hidden) {
-    document.querySelector('[aria-controls="agent-lists"]').setAttribute("aria-expanded", "true");
-    list.hidden = false;
-  }
   renderAgents();
 };
 
@@ -1535,11 +1533,10 @@ async function recoverSave(workspace, item) {
 }
 
 function renderAgents(refreshBadge = false) {
-  const list = element("agent-lists");
   const filter = element("agent-input-filter");
   const inputOnly = filter.getAttribute("aria-pressed") === "true";
   const focused = document.activeElement;
-  const focusedInList = list.contains(focused);
+  const focusedInList = focused.closest(".agent-group");
   list.toggleAttribute("data-input-needed-only", inputOnly);
   let hasAgents = false;
   let emptyMessage = "ui.no_agents";
@@ -1633,7 +1630,7 @@ function renderAgents(refreshBadge = false) {
     else if (w.external.scan === "checking" && emptyMessage === "ui.no_agents") emptyMessage = "external.checking";
   }
   const status = element("agent-list-status");
-  status.hidden = hasAgents || !workspaces.size;
+  status.hidden = hasAgents || !workspaces.size || (!inputOnly && emptyMessage === "ui.no_agents");
   const text = status.hidden ? "" : t(inputOnly ? "ui.no_confirmed_agent_requests" : emptyMessage);
   if (status.textContent !== text) status.textContent = text;
   if (focusedInList && (!focused.isConnected || focused.closest("[hidden]") ||
@@ -1835,6 +1832,11 @@ function unregisterPlugin(entry) {
     .find((button) => button.dataset.removePlugin === id) ?? element("plugins-register"));
 }
 
+function orderedWorkspaces() {
+  const byGroup = new Map(Array.from(workspaces.values(), w => [w.group, w]));
+  return Array.from(list.children, group => byGroup.get(group)).filter(Boolean);
+}
+
 function createWorkspace(folder) {
   const name = folder.path.split("/").at(-1) || "/";
   const item = document.createElement("li");
@@ -1921,14 +1923,14 @@ function createWorkspace(folder) {
   const agents = document.createElement("section");
   agents.className = "agent-group";
   element("trees").append(tree);
-  element("agent-lists").append(agents);
+  item.append(agents);
   const workspace = {
-    ...folder, name, menu, button, sidebarPath, badge, frame, panel, tree, agents, launchError, zoom, restore, balance,
+    ...folder, name, menu, button, group: item, sidebarPath, badge, frame, panel, tree, agents, launchError, zoom, restore, balance,
     items: [], layout: layout(), get active() { return this.layout.focus.active; },
     sequence: 0, opening: new Map(), lastOpen: 0, startingAgents: new Set(),
   };
   workspace.cancelDrag = bindWorkspaceDrag(workspace, slots, frameSize,
-    () => !slots.zoomed && !board.hidden && !composing && canInput() && !removingRecentFolder &&
+    () => !board.hidden && !composing && canInput() && !removingRecentFolder &&
       workspaces.get(workspace.id) === workspace,
     (target, side) => {
       if (show(slots, workspace, side, target)) select(workspace);
@@ -2037,6 +2039,7 @@ function createWorkspace(folder) {
   };
   close.onclick = directClose.onclick = closeFolder;
   item.oncontextmenu = (event) => {
+    if (agents.contains(event.target)) return;
     event.preventDefault();
     menu.open(event);
   };
@@ -2052,7 +2055,6 @@ function createWorkspace(folder) {
     }
     item.remove();
     tree.remove();
-    agents.remove();
     frame.remove();
   };
   return workspace;
@@ -2482,7 +2484,7 @@ async function closeWorkspace(quit = false, workspace = selected) {
   const sourceEditor = globalSkills.sourceViewer;
   if (closing || choosing || restoring || (!quit && !workspace) || document.querySelector("dialog[open]") ||
       (quit && sourceEditor.busy())) return;
-  const candidates = quit ? Array.from(workspaces.values()) : [workspace];
+  const candidates = quit ? orderedWorkspaces() : [workspace];
   if (candidates.some(w => w.mutating || w.opening.size || w.items.some(item => item.busy?.()))) return;
   closing = true;
   closeActionMenu();
@@ -2534,7 +2536,7 @@ async function closeWorkspace(quit = false, workspace = selected) {
         warnings = current;
       }
       const session = restoreReadFailed && !workspaces.size ? null
-        : captureWorkspaces(workspaces.values(), selected, kept, recoveredDrafts, slots);
+        : captureWorkspaces(orderedWorkspaces(), selected, kept, recoveredDrafts, slots);
       await invoke("quit", { session });
       locked.length = 0;
     }
@@ -2546,7 +2548,7 @@ async function closeWorkspace(quit = false, workspace = selected) {
       workspace.dispose();
       updateTabLabels();
       dismiss(slots, workspace);
-      if (workspace === selected) select(slots.focus?.workspace ?? workspaces.values().next().value);
+      if (workspace === selected) select(slots.focus?.workspace ?? orderedWorkspaces()[0]);
       else {
         paintBoard();
         updateFileWatch();

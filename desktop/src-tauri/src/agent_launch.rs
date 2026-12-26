@@ -24,6 +24,7 @@ const HELPER: &str = "BURIM_AGENT_HELPER";
 const ROOT: &str = "BURIM_AGENT_PROJECT";
 const RUNTIME: &str = "BURIM_AGENT_RUNTIME";
 const TERMINAL: &str = "BURIM_AGENT_TERMINAL";
+const CLAUDE_INSTALL: &str = "BURIM_CLAUDE_INSTALL";
 const CLAUDE_OWNER: &str = "BURIM_CLAUDE_OWNER";
 const ZDOTDIR: &str = "BURIM_USER_ZDOTDIR";
 
@@ -86,6 +87,9 @@ impl Runtime {
         let mut command = CommandBuilder::new(&self.executable);
         command.args(["--burim-agent-track", agent.name()]);
         command.args(argv);
+        if let Some(install) = original.get_env(CLAUDE_INSTALL) {
+            command.env(CLAUDE_INSTALL, install);
+        }
         if let Some(cwd) = original.get_cwd() {
             command.cwd(cwd);
         }
@@ -585,7 +589,7 @@ impl Conversation {
 
     fn verify(self) -> Result<Self, Text> {
         if let Self::Claude(session) = &self
-            && claude_transcript(session).is_none()
+            && !session.verified_transcript()
         {
             return Err(Message::new("agent_menu.conversation_missing").into());
         }
@@ -923,9 +927,55 @@ impl Lease {
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct ClaudeSession {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) install: Option<Candidate>,
     pub(super) session_id: String,
     pub(super) transcript_path: PathBuf,
     pub(super) cwd: PathBuf,
+}
+
+impl ClaudeSession {
+    fn verified_transcript(&self) -> bool {
+        claude_transcript(self).is_some_and(|path| {
+            crate::conversation_recovery::matches_source(
+                &path,
+                Agent::Claude,
+                &self.cwd,
+                &self.session_id,
+            )
+        })
+    }
+
+    pub(super) fn accepts(&self, next: &Candidate) -> bool {
+        self.install
+            .as_ref()
+            .is_some_and(|old| old.accepts(next, |bin| bin.signed_by(Agent::Claude)))
+    }
+
+    pub(super) fn candidate(projects: &[PathBuf]) -> Result<Candidate, Text> {
+        claude_executable(projects)
+            .and_then(|p| Candidate::at(&p, projects))
+            .ok_or_else(|| {
+                Message::new("agent_menu.executable_missing")
+                    .with("agent", Agent::Claude.label())
+                    .into()
+            })
+    }
+
+    pub(super) fn resume_command(&self, candidate: &Candidate) -> Result<CommandBuilder, Text> {
+        if !self.verified_transcript() || !candidate.is_current() {
+            return Err(Message::new("agent_menu.conversation_changed").into());
+        }
+        let mut command = CommandBuilder::new(candidate.launcher());
+        command.cwd(&self.cwd);
+        command.args(["--resume", &self.session_id]);
+        command.env(
+            CLAUDE_INSTALL,
+            serde_json::to_string(candidate)
+                .map_err(|_| Message::new("agent_menu.conversation_changed"))?,
+        );
+        Ok(command)
+    }
 }
 
 #[derive(Deserialize)]
@@ -938,6 +988,7 @@ struct ClaudeHook {
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct ClaudeLive {
+    pub(super) install: Option<Candidate>,
     pub(super) owner: Owner,
     pub(super) fresh: bool,
     pub(super) transcript_path: PathBuf,
@@ -1009,6 +1060,9 @@ fn claude_hook() {
     else {
         return;
     };
+    session.install = env::var(CLAUDE_INSTALL)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
     let Ok(cwd) = session.cwd.canonicalize() else {
         return;
     };
@@ -1048,6 +1102,7 @@ fn claude_hook() {
         let _ = write_record(
             path,
             &ClaudeLive {
+                install: session.install.clone(),
                 owner: owner.clone(),
                 cwd: cwd.clone(),
                 session_id: session.session_id.clone(),
@@ -1059,11 +1114,14 @@ fn claude_hook() {
     if hook_event_name == "SessionEnd" {
         let _ = clear_live_claude(&session.session_id);
     }
+    session.cwd = cwd;
     let Some(transcript) = claude_transcript(&session) else {
         return;
     };
-    session.cwd = cwd;
     session.transcript_path = transcript;
+    if !session.verified_transcript() {
+        return;
+    }
     let marker = target.and_then(|(path, owner)| {
         Some(failure_path(
             path.parent()?,
@@ -1107,37 +1165,84 @@ fn claude_settings() -> String {
         .to_string()
 }
 
-fn configure_resume(command: &mut Command, agent: Agent, cwd: &Path, root: &Path, solo: bool) {
-    let program = Path::new(command.get_program());
-    let Ok(executable) = program.canonicalize() else {
-        return;
-    };
-    if !program.is_absolute() || program.starts_with(root) || executable.starts_with(root) {
-        return;
+fn confirm_install(candidate: &Candidate) -> io::Result<()> {
+    use std::io::{IsTerminal, Write};
+    let cancelled = || io::Error::new(io::ErrorKind::Interrupted, "Resume cancelled");
+    if !io::stdin().is_terminal() {
+        return Err(cancelled());
     }
+    let locale = crate::language::Language::load().locale();
+    let prompt = Message::new("agent_menu.confirm_install").render(locale);
+    eprint!(
+        "{}\n{prompt} [y/N] ",
+        candidate
+            .executable()
+            .to_string_lossy()
+            .replace(char::is_control, "�")
+    );
+    io::stderr().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    if !line.trim().eq_ignore_ascii_case("y") || !candidate.is_current() {
+        return Err(cancelled());
+    }
+    Ok(())
+}
+
+fn configure_resume(
+    command: &mut Command,
+    agent: Agent,
+    cwd: &Path,
+    root: &Path,
+) -> io::Result<()> {
+    let program = Path::new(command.get_program());
+    let projects = &[root.to_owned()];
+    let missing = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Cannot verify saved conversation",
+        )
+    };
     match agent {
-        Agent::Codex if solo => {
-            let Some(resume) = read_record::<Resume>(root, cwd, agent) else {
-                return;
+        Agent::Codex => {
+            let Some(mut resume) = read_record::<Resume>(root, cwd, agent) else {
+                return Ok(());
             };
-            let Ok(saved) = resume.command(root) else {
-                return;
-            };
-            if resume.cwd() == cwd && Path::new(&saved.get_argv()[0]) == executable {
-                command.args(&saved.get_argv()[1..]);
+            if resume.cwd() != cwd || !resume.same_profile() {
+                return Err(missing());
             }
+            let candidate = Candidate::at(program, projects).ok_or_else(missing)?;
+            resume.resolve_update(root, projects, Some(program));
+            let saved = match resume.command(root) {
+                Ok(saved) if Path::new(&saved.get_argv()[0]) == candidate.executable() => saved,
+                _ if resume.id.is_some() => {
+                    confirm_install(&candidate)?;
+                    resume
+                        .retry_command(root, projects, &candidate)
+                        .map_err(|_| missing())?
+                }
+                _ => return Err(missing()),
+            };
+            if !candidate.is_current() {
+                return Err(missing());
+            }
+            command.args(&saved.get_argv()[1..]);
         }
         Agent::Claude => {
-            if solo
-                && let Some(session) = read_record::<ClaudeSession>(root, cwd, agent)
-                && session.cwd == cwd
-                && claude_transcript(&session).is_some()
-            {
+            if let Some(session) = read_record::<ClaudeSession>(root, cwd, agent) {
+                if session.cwd != cwd || !session.verified_transcript() {
+                    return Err(missing());
+                }
+                let candidate = Candidate::at(program, projects).ok_or_else(missing)?;
+                if !session.accepts(&candidate) {
+                    confirm_install(&candidate)?;
+                }
                 command.args(["--resume", &session.session_id]);
+                command.env(CLAUDE_INSTALL, serde_json::to_string(&candidate)?);
             }
         }
-        Agent::Codex => {}
     }
+    Ok(())
 }
 
 fn track_claude_args(args: &[OsString]) -> bool {
@@ -1175,11 +1280,8 @@ fn run_agent(
     command.env_remove(CLAUDE_OWNER);
     let _lease = if let Some((cwd, root, runtime)) = registration {
         let lease = Lease::acquire(&runtime, &root, agent).ok();
-        if resume
-            && args.is_empty()
-            && let Some(lease) = &lease
-        {
-            configure_resume(&mut command, agent, &cwd, &root, lease.solo);
+        if resume && args.is_empty() && lease.as_ref().is_some_and(|lease| lease.solo) {
+            configure_resume(&mut command, agent, &cwd, &root)?;
         }
         if agent == Agent::Claude
             && (!resume || track_claude_args(&args))
@@ -1188,6 +1290,23 @@ fn run_agent(
                 .canonicalize()
                 .is_ok_and(|path| !path.starts_with(&root))
         {
+            let install = Candidate::at(Path::new(command.get_program()), &[root.clone()])
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            let expected = if resume {
+                command
+                    .get_envs()
+                    .find(|(key, _)| *key == CLAUDE_INSTALL)
+                    .and_then(|(_, v)| v.map(OsStr::to_owned))
+            } else if args.first().is_some_and(|v| v == "--resume") {
+                env::var_os(CLAUDE_INSTALL)
+            } else {
+                None
+            };
+            let encoded = serde_json::to_string(&install)?;
+            if expected.is_some_and(|s| s != OsStr::new(&encoded)) {
+                return Err(io::Error::from(io::ErrorKind::InvalidData));
+            }
+            command.env(CLAUDE_INSTALL, encoded);
             command.args(["--settings", &claude_settings()]);
             if let Ok(terminal) = env::var(TERMINAL).unwrap_or_default().parse()
                 && let Ok(pid) = i32::try_from(std::process::id())
@@ -1253,6 +1372,66 @@ pub(super) fn handle_args() -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_confirmation_does_not_override_conversation_identity() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let Some(home) = env::var_os("BURIM_TEST_INSTALL_HOME") else {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().canonicalize().unwrap();
+            let status = Command::new(env::current_exe().unwrap())
+                .arg("install_confirmation_does_not_override_conversation_identity")
+                .env("BURIM_TEST_INSTALL_HOME", &home)
+                .env("BURIM_SKILLS_HOME", &home)
+                .env("CODEX_HOME", home.join(".codex"))
+                .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+                .env("PATH", home.join("bin"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        };
+        let home = PathBuf::from(home);
+        let project = home.join("a/api");
+        let other = home.join("b/api");
+        let codex = home.join(".codex/sessions/2026/12/26");
+        let claude = home.join(".claude/projects/api");
+        for dir in [&project, &other, &codex, &claude, &home.join("bin")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let id = "019b1c60-8fb6-7520-8f49-5a970cebce51";
+        let candidate = |name: &str| {
+            let path = home.join("bin").join(name);
+            fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            Candidate::at(&path, &[]).unwrap()
+        };
+        let bin = candidate("codex");
+        let resume = bin.clone().conversation(project.clone(), id.into());
+        let next = candidate("claude");
+        let transcript = claude.join(format!("{id}.jsonl"));
+        let legacy: ClaudeSession = serde_json::from_value(serde_json::json!({
+            "session_id":id, "cwd":project, "transcript_path":transcript
+        }))
+        .unwrap();
+        assert!(!legacy.accepts(&next));
+        for cwd in [&project, &other] {
+            let header = serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}});
+            fs::write(
+                codex.join(format!("rollout-test-{id}.jsonl")),
+                format!("{header}\n{{}}\n"),
+            )
+            .unwrap();
+            let line = serde_json::json!({"sessionId":id,"cwd":cwd});
+            fs::write(&transcript, line.to_string()).unwrap();
+            assert_eq!(
+                resume.retry_command(&project, &[], &bin).is_ok(),
+                cwd == &project
+            );
+            assert_eq!(legacy.resume_command(&next).is_ok(), cwd == &project);
+        }
+    }
 
     #[test]
     fn explicit_resume_keeps_tracking_without_overriding_settings() {
