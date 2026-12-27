@@ -153,6 +153,44 @@ export function advanceAgentState(previous, { state, completed, interrupted, rea
   return next;
 }
 
+export function isCurrentAgent(item) {
+  return item?.agent && item.running() && item.agent.terminalId === item.terminalId();
+}
+
+export function agentBuckets(items) {
+  const groups = { working: [], blocked: [], done: [] };
+  for (const item of items) {
+    if (!isCurrentAgent(item)) continue;
+    const status = item.agentStatus;
+    if (status?.state === "blocked") groups.blocked.push(item);
+    else if (status?.state === "working") groups.working.push(item);
+    else if (status?.unread) groups.done.push(item);
+  }
+  return groups;
+}
+
+// Keep the original target even if a row is removed or a terminal is reused.
+export function agentChoice(item, kind) {
+  const { agent, agentStatus: {reason, request} } = item;
+  const chat = agent.conversation?.id;
+  return items => items.includes(item) && item.agent === agent && agent.conversation?.id === chat &&
+    item.agentStatus?.request === request && item.agentStatus?.reason === reason &&
+    agentBuckets([item])[kind].length === 1;
+}
+
+// Sidebar clicks and shortcut modifiers can precede a cancelled navigation.
+export function agentInteraction(item, event) {
+  if (!item?.panel?.contains(event.target)) return false;
+  if (event.type === "pointerdown") return true;
+  return !event.metaKey && !event.ctrlKey && !event.altKey &&
+    !["Control", "Shift", "Alt", "Meta", "Tab"].includes(event.key);
+}
+
+export function agentGroupView(rows, external, waiting, folded, filter) {
+  const present = filter ? waiting > 0 : Boolean(rows || external);
+  return { present, visible: present && (filter || !folded), toggle: present && !filter };
+}
+
 export function agentEvents(status) {
   if (status?.blocked) return ["blocked"];
   if (status?.unread) return ["done"];

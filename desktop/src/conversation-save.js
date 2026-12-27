@@ -1,6 +1,37 @@
+export function checkingLink(agent) {
+  return agent?.name === "Codex" && ["checking", "last"].includes(agent.save?.state);
+}
+
+export function changedCodexChat(agent, next) {
+  if (agent.name !== "Codex" || agent.save?.revision === next.save?.revision) return false;
+  const revision = checkingLink(agent) ? agent.save.previousRevision : agent.save?.revision;
+  return Boolean(agent.save?.id || checkingLink(agent)) && next.save?.previousRevision !== revision;
+}
+
+export function agentTitle(agent, t) {
+  if (checkingLink(agent)) {
+    // Keep the qualifier visible even in a narrow tab.
+    return [t("agent_menu.save_" + agent.save.state), agent.lastDisplay?.name].filter(Boolean).join(" · ");
+  }
+  return agent?.pendingName ?? agent?.conversation?.name ?? agent?.conversation?.legacyName;
+}
+
 // A process can change conversations without changing its terminal or PID.
 export function mergeSave(agent, observation) {
   const previous = agent.save?.id;
+  const from = observation.save?.previousRevision;
+  const interrupted = agent.name === "Codex" && from != null && from === agent.save?.revision;
+  if (interrupted && previous) {
+    const chat = agent.conversation;
+    if (chat?.id === previous) {
+      agent.lastDisplay = { revision: from, name: chat.name ?? chat.legacyName };
+    }
+    const draft = agent.confirmName ?? agent.failedName;
+    const value = agent.pendingName ?? draft?.value;
+    const target = agent.pendingTarget ?? draft?.id ?? chat?.id;
+    if (target === previous && value != null) agent.heldName = { id: previous, value };
+  }
+  if (!checkingLink(observation) || agent.lastDisplay?.revision !== from) delete agent.lastDisplay;
   if (previous && (previous !== observation.save?.id || agent.save.revision !== observation.save?.revision)) {
     delete agent.pendingName;
     delete agent.failedName;
@@ -13,6 +44,15 @@ export function mergeSave(agent, observation) {
       agent.save?.failedAt !== observation.save?.failedAt) delete agent.retryError;
   agent.save = observation.save;
   agent.conversation = observation.conversation;
+  // Never re-submit an interrupted write. Only offer a new confirmation on
+  // a verified return to its original conversation in this same process.
+  const held = agent.heldName;
+  if (held && agent.save?.state === "saved" && agent.save.id === held.id &&
+      agent.conversation?.id === held.id) {
+    delete agent.heldName;
+    const current = agent.conversation.name ?? "";
+    if (current !== held.value) agent.confirmName = { ...held, previous: current };
+  }
 }
 
 export function draftAction(agent) {
@@ -33,7 +73,8 @@ export function saveView(agent, observed) {
   const retry = state === "failed" && save.retry;
   const name = agent.confirmName ? "name_confirm"
     : agent.failedName && agent.failedName.id === agent.save?.id ? "name_failed"
-    : agent.pendingName || agent.savingName ? "name_pending" : null;
+    : agent.pendingName || agent.savingName ? "name_pending"
+    : agent.heldName && checkingLink(agent) ? "name_held" : null;
   return { state, name, action: retry ? "retry" : ["failed", "unknown"].includes(state) ? "find" : null };
 }
 
@@ -45,6 +86,9 @@ export function risks(agent, observed) {
     result.push({ key: JSON.stringify([...key, state, agent.save?.failedAt]), reason: "save_" + state });
   }
   if (name) result.push({ key: JSON.stringify([...key, name]), reason: name });
+  if (agent.heldName && name !== "name_held") {
+    result.push({ key: JSON.stringify([...key, "name_held", agent.heldName.id]), reason: "name_held" });
+  }
   return result;
 }
 

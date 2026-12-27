@@ -1,6 +1,10 @@
 import { bindText, t } from "./i18n.js";
 
 const fileIcons = {
+  pin: "M8 3h8v2l-1 1v5l3 3v1H6v-1l3-3V6L8 5ZM12 15v6",
+  working: "M8 4a9 9 0 1 1-4 4M4 4v5h5M12 8v5l3 2",
+  blocked: "M3 4h18v13H11l-5 4v-4H3ZM12 7v4m0 3v.1",
+  done: "M21 12a9 9 0 1 1-9-9 9 9 0 0 1 9 9ZM8 12l3 3 5-6",
   filter: "M3 4H21L14 12V18L10 20V12Z",
   up: "M5 15L12 8L19 15",
   down: "M5 9L12 16L19 9",

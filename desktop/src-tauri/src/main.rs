@@ -98,6 +98,8 @@ struct Workspace {
 #[serde(rename_all = "camelCase")]
 struct SaveObservation {
     revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_revision: Option<u64>,
     manual: bool,
     recovered: bool,
     can_assign: bool,
@@ -114,6 +116,7 @@ impl Default for SaveObservation {
     fn default() -> Self {
         Self {
             revision: 0,
+            previous_revision: None,
             manual: false,
             recovered: false,
             can_assign: false,
@@ -888,7 +891,13 @@ impl Shell {
                 save.revision = self.resume.generation();
                 save.manual = self.resume.manual();
                 save.recovered = self.resume.recovered();
+                let previous = self.resume.previous_display(pid, self.pty.as_ref(), root);
+                save.previous_revision = previous.map(|(revision, _)| revision);
                 let Some(resume) = self.resume.reported(self.pty.as_ref()) else {
+                    if let Some((_, checking)) = previous {
+                        save.state = if checking { "checking" } else { "last" };
+                        return (None, save);
+                    }
                     // An authenticated ID can bind a draft without claiming
                     // that the original or the history write is confirmed.
                     if let Some(candidate) = self.resume.candidate(self.pty.as_ref(), root) {
@@ -1713,10 +1722,15 @@ fn record_codex_resume(
         let Some(shell) = folder.shells.get_mut(&terminal) else {
             return;
         };
-        let Some(revision) = shell
+        let before = shell.resume.generation();
+        let revision = shell
             .resume
-            .record(report, &folder.path, shell.pty.as_ref())
-        else {
+            .record(report, &folder.path, shell.pty.as_ref());
+        if shell.resume.generation() != before {
+            // An accepted clear also supersedes an older deferred launcher.
+            shell.pending_codex = None;
+        }
+        let Some(revision) = revision else {
             return;
         };
         revision
@@ -2424,6 +2438,53 @@ fn manual_codex_link_requires_the_same_tab_profile_and_local_source() {
     let tabs = &serde_json::to_value(session).unwrap()["workspaces"][0]["tabs"];
     assert_eq!(tabs[0]["codex"]["id"], key);
     assert_eq!(tabs[1]["codex"]["id"], other);
+    // Clear and re-register one of two live PTYs. A historical label is
+    // never evidence for a name write, selection, or workspace restore.
+    let capture = || {
+        let mut session: workspace_session::Session = serde_json::from_value(serde_json::json!({
+            "version":1,"selected":root,"workspaces":[{"path":root,"active":0,
+            "tabs":[{"kind":"terminal","number":1,"terminal":1},
+                    {"kind":"terminal","number":2,"terminal":2}]}]
+        }))
+        .unwrap();
+        session.capture_codex(&desktop.workspaces.lock().unwrap());
+        serde_json::to_value(session).unwrap()["workspaces"][0]["tabs"].clone()
+    };
+    let signal = |args| {
+        let mut w = desktop.workspaces.lock().unwrap();
+        let shell = w.shell_mut(id, 2).unwrap();
+        let report = shell.resume.fixture_report(second, args);
+        shell.resume.record(&report, &root, shell.pty.as_ref())
+    };
+    let before = status().revision;
+    assert_eq!(signal(None), None);
+    {
+        let mut w = desktop.workspaces.lock().unwrap();
+        let shell = w.shell_mut(id, 2).unwrap();
+        let runtime = desktop.agent_launch.lock().unwrap();
+        let (target, save) =
+            shell.save_observation(2, second, Agent::Codex, runtime.as_ref(), &root);
+        assert!(target.is_none() && save.id.is_none() && !save.can_assign);
+        assert_eq!(save.previous_revision, Some(before));
+        assert_eq!(save.state, "checking");
+        assert!(
+            shell
+                .current_conversation(2, Agent::Codex, runtime.as_ref())
+                .is_none()
+        );
+    }
+    assert!(check_codex(&desktop, id, 2, before, None).is_err());
+    let cleared = capture();
+    assert_eq!(cleared[0]["codex"]["id"], key);
+    assert!(cleared[1]["codex"].is_null());
+    assert_eq!(
+        Conversation::latest(&root, Agent::Codex).unwrap().id(),
+        other
+    );
+    let next = signal(Some((&exe, other))).unwrap();
+    assert!(capture()[1]["codex"].is_null());
+    assert_eq!(check_codex(&desktop, id, 2, next, None).unwrap(), Some(2));
+    assert_eq!(capture()[1]["codex"]["id"], other);
     assert_eq!(
         Conversation::recent(&root, &Default::default())
             .entries

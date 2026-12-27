@@ -375,6 +375,17 @@ pub(super) struct Reports {
     manual: bool,
     recovered: bool,
     resume: Option<Resume>,
+    previous: Option<PreviousDisplay>,
+}
+
+// A revoked registration must never become a launch command. Only a view
+// that observed this revision may retain its label across the interruption.
+struct PreviousDisplay {
+    revision: u64,
+    id: String,
+    cwd: PathBuf,
+    home: Option<PathBuf>,
+    since: std::time::Instant,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -583,6 +594,27 @@ fn verified_fields<'a>(
 }
 
 impl Reports {
+    #[cfg(test)]
+    pub(super) fn fixture_report(&mut self, pid: i32, args: Option<(&Path, &str)>) -> String {
+        self.token = "isolated-pty".into();
+        let time = chrono::Utc::now().timestamp();
+        let action = match args {
+            None => "clear=1".to_owned(),
+            Some((exe, id)) => format!(
+                "argv={},{},{}",
+                STANDARD.encode(exe.as_os_str().as_bytes()),
+                STANDARD.encode("resume"),
+                STANDARD.encode(id)
+            ),
+        };
+        let body = format!("pid={pid}:time={time}:{action}");
+        let digest = Sha256::new_with_prefix(&body)
+            .chain_update(":")
+            .chain_update(&self.token)
+            .finalize();
+        format!("{body}:mac={digest:x}")
+    }
+
     pub(super) fn install(command: &mut CommandBuilder) -> Self {
         let mut random = [0u8; 32];
         let mut reports = Self::default();
@@ -610,11 +642,63 @@ impl Reports {
         if executable.file_name() != Some(OsStr::new("codex")) {
             return None;
         }
+        if fields.get("clear") == Some(&"1") {
+            self.clear(owner, time, workspace);
+            return None;
+        }
         let next = parse_resume(&fields, executable, workspace, pid).and_then(|mut resume| {
             resume.home = Some(watch::codex_profile(pid)?);
             Some(resume)
         });
         self.advance(owner, time, next, workspace)
+    }
+
+    fn clear(&mut self, owner: Owner, time: i64, workspace: &Path) {
+        let same = self.owner.as_ref() == Some(&owner);
+        if same && time < self.last_time {
+            return;
+        }
+        let previous = if !same {
+            None
+        } else if self.confirmed {
+            self.resume.as_ref().and_then(|r| {
+                Some(PreviousDisplay {
+                    revision: self.generation,
+                    id: r.id.clone()?,
+                    cwd: r.cwd.clone(),
+                    home: r.home.clone(),
+                    since: std::time::Instant::now(),
+                })
+            })
+        } else {
+            self.previous.take()
+        };
+        self.advance(owner, time, None, workspace);
+        self.previous = previous;
+    }
+
+    pub(super) fn previous_display(
+        &self,
+        pid: i32,
+        pty: &dyn MasterPty,
+        workspace: &Path,
+    ) -> Option<(u64, bool)> {
+        let old = self.previous.as_ref()?;
+        let owner = self.owner.as_ref()?;
+        let home = old.home.as_ref()?;
+        if owner.pid != pid
+            || Owner::foreground(pid, pty).as_ref() != Some(owner)
+            || !old.cwd.starts_with(workspace)
+            || watch::working_directory(pid)?.canonicalize().ok()? != old.cwd
+            || &crate::codex_title::codex_home().ok()? != home
+            || &watch::codex_profile(pid)? != home
+        {
+            return None;
+        }
+        Some((
+            old.revision,
+            old.since.elapsed() < std::time::Duration::from_secs(2),
+        ))
     }
 
     fn advance(
@@ -644,6 +728,17 @@ impl Reports {
         self.recovered = false;
         if repeated {
             return (!self.confirmed).then_some(self.generation);
+        }
+        if self.owner.as_ref() != Some(&owner)
+            || !self
+                .previous
+                .as_ref()
+                .zip(next.as_ref())
+                .is_some_and(|(old, r)| {
+                    r.id.as_ref() == Some(&old.id) && r.cwd == old.cwd && r.home == old.home
+                })
+        {
+            self.previous = None;
         }
         self.generation += 1;
         self.confirmed = false;
@@ -707,6 +802,7 @@ impl Reports {
         }
         self.generation += 1;
         self.last_time = 0;
+        self.previous = None;
         self.owner = Some(owner);
         self.resume = Some(resume);
         self.confirmed = true;
@@ -968,12 +1064,36 @@ mod tests {
         assert!(!reports.confirm(x));
         assert!(reports.confirm(y));
         assert!(!reports.confirm(y));
-        assert!(reports.advance(owner, 13, make("y"), tmp.path()).is_none());
+        assert!(
+            reports
+                .advance(owner.clone(), 13, make("y"), tmp.path())
+                .is_none()
+        );
         let reused = Owner {
             pid: 42,
             started: (14, 0),
         };
+        // A clear revokes execution immediately. Only the old display revision
+        // survives, and only for this owner and this exact conversation.
+        reports.clear(owner.clone(), 13, tmp.path());
+        assert_eq!(reports.previous.as_ref().unwrap().revision, y);
+        assert!(!reports.confirmed && reports.resume.is_none());
+        assert!(!reports.confirm(y));
+        reports.clear(owner.clone(), 13, tmp.path());
+        let again = reports
+            .advance(owner.clone(), 13, make("y"), tmp.path())
+            .unwrap();
+        assert_eq!(reports.previous.as_ref().unwrap().revision, y);
+        assert!(reports.confirm(again));
+        reports.clear(owner.clone(), 13, tmp.path());
+        let other = reports
+            .advance(owner.clone(), 13, make("x"), tmp.path())
+            .unwrap();
+        assert!(reports.previous.is_none());
+        assert!(reports.confirm(other));
+        reports.clear(owner, 13, tmp.path());
         let current = reports.advance(reused, 14, make("y"), tmp.path()).unwrap();
+        assert!(reports.previous.is_none());
         assert!(!reports.confirm(y));
         assert!(reports.confirm(current));
     }

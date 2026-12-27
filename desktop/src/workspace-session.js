@@ -125,6 +125,8 @@ export function captureWorkspaces(workspaces, selected, kept = new Set(), recove
       const index = items.indexOf(workspace.active);
       return {
         path: workspace.path,
+        ...(workspace.agentsCollapsed && {agentsCollapsed: true}),
+        ...(workspace.searchPinned && {searchPinned: true}),
         ...(workspace.layout && {layout: captureGroups(workspace.layout, items)}),
         active: index < 0 ? null : index,
         tabs: items.map(item => item.kind === "terminal"
@@ -155,6 +157,8 @@ export async function restoreWorkspaces(session, openFolder, openTab, activate, 
       })));
       continue;
     }
+    workspace.agentsCollapsed = entry.agentsCollapsed === true;
+    workspace.searchPinned = entry.searchPinned === true;
     restored.set(entry.path, workspace);
     const items = [];
     for (const tab of entry.tabs) {

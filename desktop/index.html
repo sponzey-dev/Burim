@@ -10,7 +10,9 @@
       <div class="sidebar-heading">
         <h1 data-i18n="ui.workspaces">Workspaces</h1>
         <div class="sidebar-actions">
+          <button id="search-workspaces" type="button" aria-haspopup="dialog" hidden></button>
           <button id="agent-input-filter" type="button" aria-pressed="false" aria-controls="workspaces" hidden></button>
+          <button id="agent-done-filter" type="button" aria-pressed="false" aria-controls="workspaces" hidden></button>
           <button id="recent-toggle" aria-expanded="false" aria-controls="recent-folders" data-i18n="ui.recent_folders">Recent folders</button>
           <button id="open" data-i18n="ui.open_folder">Open folder</button>
         </div>
@@ -118,6 +120,24 @@
         </div>
       </section>
     </template>
+    <dialog id="workspace-search" data-i18n-aria="workspace_search.title">
+      <header>
+        <input type="text" autofocus spellcheck="false" autocomplete="off" aria-controls="workspace-results"
+          data-i18n-aria="workspace_search.query" data-i18n-placeholder="workspace_search.query">
+        <button type="button"></button>
+      </header>
+      <p role="status"></p>
+      <ul id="workspace-results"></ul>
+    </dialog>
+    <dialog id="agent-choices" aria-labelledby="agent-choices-title">
+      <header><strong id="agent-choices-title"></strong><button type="button"></button></header>
+      <div></div>
+    </dialog>
+    <section id="tab-switch" hidden>
+      <header><strong data-i18n="tabs.switch"></strong><span data-i18n="tabs.switch_hint"></span></header>
+      <ul role="listbox" data-i18n-aria="tabs.switch"></ul>
+      <span role="status" aria-atomic="true"></span>
+    </section>
     <section id="quick-open" popover="auto" data-i18n-aria="quick_open.title">
       <input type="search" autofocus role="combobox" aria-autocomplete="list" aria-expanded="false"
         aria-controls="quick-open-list" spellcheck="false" data-i18n-aria="quick_open.query"

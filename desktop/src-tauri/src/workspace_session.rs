@@ -22,10 +22,28 @@ pub(super) struct Session {
 #[derive(Debug, Deserialize, Serialize)]
 struct Workspace {
     path: PathBuf,
+    #[serde(
+        default,
+        rename = "agentsCollapsed",
+        deserialize_with = "read_flag",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    agents_collapsed: bool,
+    #[serde(
+        default,
+        rename = "searchPinned",
+        deserialize_with = "read_flag",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    search_pinned: bool,
     active: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     layout: Option<serde_json::Value>,
     tabs: Vec<Tab>,
+}
+
+fn read_flag<'de, D: serde::Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(input)? == true)
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -290,6 +308,23 @@ pub(super) fn save(session: &Session) -> Result<(), Text> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_workspace_flags_preserve_v1_tabs_and_ignore_bad_values() {
+        let original = serde_json::json!({"path":"/api", "active":0,
+            "tabs":[{"kind":"terminal","number":1}]});
+        for key in ["agentsCollapsed", "searchPinned"] {
+            for flag in ["null", "false", "true", "1", "\"true\"", "{}", "[]", "missing"] {
+                let mut data = original.clone();
+                if flag != "missing" {
+                    data[key] = serde_json::from_str(flag).unwrap();
+                }
+                let decoded: Workspace = serde_json::from_value(data.clone()).unwrap();
+                let saved = serde_json::to_value(decoded).unwrap();
+                assert_eq!(saved, if flag == "true" { data } else { original.clone() });
+            }
+        }
+    }
 
     #[test]
     fn forget_only_the_exact_previously_kept_draft() {

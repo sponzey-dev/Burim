@@ -169,3 +169,19 @@ export function bindTerminalLinks(terminal, root, open) {
     actions.leave();
   };
 }
+
+export function linkWarning(element) {
+  let timer;
+  function hide() {
+    clearTimeout(timer);
+    element.hidden = true;
+  }
+  return {
+    hide,
+    show() {
+      clearTimeout(timer);
+      element.hidden = false;
+      timer = setTimeout(hide, 5000);
+    },
+  };
+}

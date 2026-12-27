@@ -1,6 +1,71 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { draftAction, saveView, risks, needsConfirmation, mergeSave, recoverCodex } from "./conversation-save.js";
+import { draftAction, saveView, risks, needsConfirmation, mergeSave, recoverCodex, agentTitle, checkingLink, changedCodexChat } from "./conversation-save.js";
+
+test("a blocked request survives an interrupted link but does not follow a switch", () => {
+  const a = observed("saved", { revision: 3 });
+  const cleared = observed("last", { revision: 4, previousRevision: 3, id: null });
+  const back = observed("saved", { revision: 5, previousRevision: 3 });
+  const b = observed("saved", { revision: 5, id: "b" });
+  assert.equal(changedCodexChat(a, cleared), false);
+  assert.equal(changedCodexChat(cleared, back), false);
+  assert.equal(changedCodexChat(cleared, b), true);
+  assert.equal(changedCodexChat(a, b), true);
+});
+
+test("a revoked link is only a previous title, then a verified return asks about its draft", () => {
+  for (const title of [{ name: "Codex" }, { legacyName: "Burim" }]) {
+    const a = observed("saved", { revision: 3 });
+    a.conversation = { id: "x", ...title };
+    a.pendingName = "draft";
+    a.pendingTarget = "x";
+    const label = title.name ?? title.legacyName;
+    for (const state of ["checking", "last"]) {
+      mergeSave(a, observed(state, { revision: 4, previousRevision: 3, id: null }));
+      assert.equal(agentTitle(a, key => key), "agent_menu.save_" + state + " · " + label);
+      assert.ok(checkingLink(a));
+      assert.equal(a.pendingName, undefined);
+      assert.equal(a.conversation, undefined);
+      assert.equal(saveView(a, true).action, null);
+      assert.deepEqual(risks(a, true).map(r => r.reason), ["save_" + state, "name_held"]);
+    }
+    const back = observed("saved", { revision: 5, previousRevision: 3 });
+    back.conversation = { id: "x", ...title };
+    mergeSave(a, back);
+    assert.equal(agentTitle(a), label);
+    assert.equal(a.confirmName.value, "draft");
+    assert.equal(a.pendingName, undefined);
+    assert.ok(!checkingLink(a));
+  }
+});
+
+test("a clear cannot promote a historical name to a new chat or unverified revision", () => {
+  const a = observed("saved", { revision: 3 });
+  a.conversation = { id: "x", name: "A" };
+  a.confirmName = { id: "x", value: "draft" };
+  mergeSave(a, observed("last", { revision: 4, previousRevision: 3, id: null }));
+  const b = observed("saved", { id: "y", revision: 5 });
+  b.conversation = { id: "y", name: "B" };
+  mergeSave(a, b);
+  assert.equal(agentTitle(a), "B");
+  assert.equal(saveView(a, true).name, null);
+  assert.equal(risks(a, true)[0].reason, "name_held");
+  assert.equal(a.confirmName, undefined);
+  assert.equal(a.pendingName, undefined);
+  mergeSave(a, observed("last", { revision: 8, previousRevision: 7, id: null }));
+  assert.equal(agentTitle(a, key => key), "agent_menu.save_last");
+});
+
+test("a title lookup delay cannot discard a draft bound to the interrupted ID", () => {
+  const a = observed("unknown", { revision: 7 });
+  a.pendingTarget = "x";
+  a.pendingName = "draft";
+  mergeSave(a, observed("checking", { revision: 8, previousRevision: 7, id: null }));
+  const back = observed("saved", { revision: 9, previousRevision: 7 });
+  back.conversation = { id: "x", name: "original" };
+  mergeSave(a, back);
+  assert.deepEqual(a.confirmName, { id: "x", previous: "original", value: "draft" });
+});
 
 test("an unreported Codex tab probes once, then retries on save and clears the pending state", async () => {
   const agent = observed("unknown", { canAssign: true, id: null, revision: 0 });

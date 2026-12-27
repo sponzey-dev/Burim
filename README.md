@@ -6,7 +6,7 @@ Sponzey Burim is a macOS workspace for developers who use AI coding agents acros
 
 ## Install on macOS
 
-**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.2.0_macos_arm64.dmg` and `SHA256SUMS` from the [v0.2.0 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.2.0).
+**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.2.1_macos_arm64.dmg` and `SHA256SUMS` from the [v0.2.1 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.2.1).
 
 This release uses an ad hoc signature and has no Apple notarization or verified Developer ID. macOS may block the first launch. Managed Macs can prohibit an exception.
 
@@ -22,6 +22,14 @@ This release uses an ad hoc signature and has no Apple notarization or verified 
 3. Install and sign in to Codex CLI or Claude Code separately. Run `codex` or `claude` in a workspace terminal and answer questions and approvals there. Each workspace lists its running agents below its name. Select an entry to jump to its terminal. Continue external CLI sessions in their original terminals.
 4. Right-click a project or choose **⋯ → Project skills…**. The separate window stays with that project. To close a tab, click its **×** or middle-click anywhere on the tab. To close the whole project, use the × next to **⋯** on its workspace row or choose **⋯ → Close workspace**.
 
+**Return to a recent tab.** Tap **⌃Tab** to switch to the last tab you used across all workspaces in this window. Hold Control and press Tab repeatedly to browse, or use **⌃⇧Tab** to go backward. Release Control to switch or press **Esc** to stay on the current tab.
+
+**Search open workspaces.** Click the magnifier beside **Workspaces** and type a project name or path. Choose a result with the arrow keys and Enter, click it, or press Esc to cancel. Use the pin beside a result to keep it at the top of searches. Pinned workspaces appear first, with each group sorted by recent use. Your sidebar order stays the same.
+
+**Check agent status.** Click the arrow beside a workspace to collapse its agents. The clock shows how many are working, the speech bubble shows how many need input, and the checkmark shows unread completions. Click a count to open a single match or choose from several. Viewing a completed tab clears only its own marker. Opening a request never sends a reply or an approval.
+
+Beside **Workspaces**, click the funnel for **Needs input only** or the checkmark for **Unread completions only**. Both filters reveal matching agents in collapsed groups. Click the active filter again to restore the previous view. After a normal quit, restored workspaces keep their search pins and collapsed state.
+
 If both versions changed, press **⌘S** and use **Previous change** and **Next change** to review the edits. The preview combines changes on separate lines. For each overlap, choose **Use my edits**, **Use disk**, or **Edit manually**, then **Save merged file**. If the file changes again, expand the previous result to copy any edits you want to keep. If a restored draft has no verified original or the comparison exceeds the merge limit, review and choose between the two full versions.
 
 **Recover unsaved changes** · After an unexpected quit, expand the file path under **Recover unsaved changes**. Choose **Recover** to continue editing at the saved cursor position, or **Discard** to remove the copy. If the file moved or another draft is open, you can copy the text from the recovery panel. The original file changes only when you save.
@@ -34,7 +42,7 @@ Burim temporarily stores unsaved text and selections in a folder restricted to y
 
 **Terminal edit menu.** Right-click the terminal to see available commands and shortcuts. Selected output can only be copied. Use ↑ and ↓ to choose a command, Enter to run it, or Esc to return to the input. The menu blocks multiline pastes when the terminal would interpret a line break as Enter.
 
-**Open terminal links.** Click a link or a path such as `src/app.py:12:3` in agent output to open the file at that line and column. Relative paths start at the workspace root. Use quotes, backticks or a Markdown link for paths with spaces. Image and PDF links reuse the matching viewer tab. HTTP and HTTPS links open in your default browser. For absolute paths and `~/` files outside the workspace, confirm the full path to reveal the file in Finder.
+**Open terminal links.** Click a link or a path such as `src/app.py:12:3` in agent output to open the file at that line and column. Relative paths start at the workspace root. Use quotes, backticks or a Markdown link for paths with spaces. Image and PDF links reuse the matching viewer tab. HTTP and HTTPS links open in your default browser. For absolute paths and `~/` files outside the workspace, confirm the full path to reveal the file in Finder. If a link cannot open, the warning closes automatically five seconds after the last failure. Select **×** to dismiss it sooner.
 
 ### Split workspaces and tabs
 
@@ -80,7 +88,9 @@ When you open a script without a file extension, Burim checks its first line for
 
 **Preview documents.** Read-only tabs support PNG, JPEG, GIF and WebP up to 8 MiB and unencrypted PDF up to 32 MiB. Zoom, return to 100%, fit to the pane or turn PDF pages. Use **Preview** in SVG, CSV and JSON editors to view unsaved changes. SVG previews block scripts and external references.
 
-**Review work.** Burim starts comparisons automatically when Codex reports explicit task boundaries. To choose your own interval, click ▶ (Compare from now) beside **Workspace files**. Begin work once the hourglass becomes a square. Click ■ (Finish comparison) to compare the two versions on disk side by side. Use the clock icon (Review changes during work) to switch between intervals and files. Concurrent edits by other tools are included. Line totals exclude files with missing baselines, binary content or exceeded limits. Closing the workspace clears its comparisons.
+**Review work.** When Burim sees a task start and finish normally in an embedded Codex terminal, the agent row shows an **overlapping documents icon and a changed file count**. Click it or focus it and press Enter to review changes during that task. `…` means preparing, `*` marks partial results, and `!` indicates a failed comparison. Opening the comparison or a file leaves the reply unread. After reading the reply in the terminal, you can still reopen the result until the next task starts or the record expires.
+
+**Manual comparisons and history.** Manual comparisons also work with Claude Code or when task signals are missing. To choose your own interval, click ▶ (Compare from now) beside **Workspace files**. Begin work once the hourglass becomes a square. Click ■ (Finish comparison) to compare the two versions on disk side by side. Use the clock icon (Review changes during work) to switch between intervals and files. Concurrent edits by other tools are included. Line totals exclude files with missing baselines, binary content or exceeded limits. Closing the workspace clears its comparisons.
 
 Expand **Workspace files → Recent changes** to see up to 100 paths in the current project, most recently detected first. In projects without Git, a mint dot marks these files in the tree. Click a path to open its source or the two-document icon on the right to review its current Git changes. You can review a deleted file if Git still has a comparison for it.
 
@@ -103,6 +113,8 @@ Use the **page icons with left and right arrows** to move between files in the s
 Open the terminal tab’s **⋯** menu to name it. The name returns with the tab after a normal restart. A saved conversation name appears on its agent tab and under its workspace. For a new built-in agent, use the pencil even before your first message. While **Name pending** is shown, the name appears on the tab and under its workspace. Burim saves it once the CLI confirms the new conversation after your first message. Exiting the agent before confirmation discards the pending name. Rename external agents’ conversations in the terminals where they are running.
 
 Each agent row shows whether Burim saved a link to each built-in conversation. **Pending** usually clears after the first message. If saving fails, check folder access and choose **Retry save** on that row. For an unverified conversation, choose **Find chat** to search that project. When you quit, Burim warns about unsaved links and names. An empty new conversation with no name is excluded. The CLI keeps the conversation itself.
+
+When Codex stops reporting the current conversation, including after a switch to **Full Access**, the tab and workspace row show **Checking link** and then **Last verified** with the last known title. While that label is visible, Burim pauses renaming and automatic resume. Once Codex reports a verifiable conversation again, its title and save status return automatically. If you quit before verification, you can still open a previously saved conversation from **Recent conversations**.
 
 When you switch conversations with `/resume` in Codex, Burim checks the active ID against the local conversation and retries if the first entry is delayed. **Find chat** on the agent row can recreate a missing Burim record in the same tab. If the ID is missing, Burim checks the foreground Codex process’s local history reads against the project’s active conversations. It retries when you save a name. If that check is inconclusive, choose **Save for this tab** on the matching conversation. Burim checks the project directory and Codex profile and excludes empty conversations. If the pending name needs confirmation, compare the names and choose **Apply name** or **Cancel**. Cancelling keeps the link. Burim keeps pending names as drafts when you quit normally with the tab open.
 
@@ -133,6 +145,14 @@ Run `codex` or `claude` without arguments in Burim’s built-in zsh to continue 
 **Profiles and plugins.** Personal and Work keep separate repositories, recent folders, and plugin settings. Use **Plugins** to register a trusted local package such as the [project tags example](plugins/project-tags/README.md).
 
 ## Release history
+
+### [v0.2.1](https://github.com/sponzey-dev/Burim/releases/tag/v0.2.1)
+
+- Review a completed Codex task from its agent row. The file count opens the changes recorded during that task, even when two tasks overlap. Reviewing files keeps the terminal reply unread.
+- See counts for running agents, input requests and unread replies even when a workspace is collapsed. Filter by requests or unread replies and choose which agent to open.
+- Search open workspaces by name or path and pin favorites without changing sidebar order. Burim restores pins and collapsed groups after a normal quit.
+- Switch between recent tabs across workspaces with **Control+Tab**. Release Control to open a tab or press **Esc** to cancel.
+- When a Codex permission change such as Full Access interrupts conversation tracking, Burim shows the last known title while it checks the connection. Link warnings now dismiss automatically after five seconds.
 
 ### [v0.2.0](https://github.com/sponzey-dev/Burim/releases/tag/v0.2.0)
 

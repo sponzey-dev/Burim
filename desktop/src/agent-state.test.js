@@ -1,6 +1,62 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { advanceAgentState, createCodexStatus, inspectScreen, agentEvents, nextWaitingAgent, terminalState } from "./agent-state.js";
+import {
+  advanceAgentState, agentBuckets, agentChoice, agentEvents, agentGroupView, agentInteraction,
+  createCodexStatus, inspectScreen, nextWaitingAgent, terminalState,
+} from "./agent-state.js";
+
+test("count live sessions once by current state, retaining an unread result during repaint", () => {
+  const live = agentStatus => ({ agentStatus, running:()=>true, agent:{terminalId:2}, terminalId:()=>2 });
+  const items = [{state:"working"}, {state:"blocked",reason:"question"}, {state:"blocked",reason:"approval"},
+    {state:"done",unread:true}, {state:"unknown",unread:true}, {state:"unknown",blocked:true},
+    {state:"idle",working:true}, {state:"unknown",working:true}].map(live);
+  const ended = {...live({state:"working"}),running:()=>false};
+  const replaced = {...live({state:"blocked"}),terminalId:()=>3};
+  assert.deepEqual(agentBuckets([...items, ended, replaced, {}]), {
+    working:items.slice(0,1), blocked:items.slice(1,3), done:items.slice(3,5),
+  });
+});
+
+test("browsing or using a shortcut never acknowledges the active terminal", () => {
+  const field = {}, item = {panel:{contains:target=>target===field}};
+  assert.equal(agentInteraction(item, {target:{}}),false);
+  assert.equal(agentInteraction(item, {target:field,key:"Tab",ctrlKey:true}),false);
+  assert.equal(agentInteraction(item, {target:field,key:"Meta"}),false);
+  assert.equal(agentInteraction(item, {target:field,key:"a"}),true);
+  assert.equal(agentInteraction(item, {target:field,type:"pointerdown"}),true);
+});
+
+test("folded groups count as present and the filter reveals only groups with requests", () => {
+  for (const [rows, external, waiting, folded, filter, present, visible, toggle] of [
+    [0,0,0,false,false,false,false,false], [0,1,0,true,false,true,false,true],
+    [2,0,2,true,false,true,false,true], [2,1,1,true,true,true,true,false],
+    [2,1,0,false,true,false,false,false], [1,0,0,false,false,true,true,true],
+  ]) {
+    assert.deepEqual(agentGroupView(rows, external, waiting, folded, filter), {present, visible, toggle});
+  }
+});
+
+test("a pending status choice cannot follow a replacement process, chat, question or closed tab", () => {
+  const item = { running:()=>true, terminalId:()=>1, agent:{terminalId:1,conversation:{id:"a"}},
+    agentStatus:{state:"blocked",reason:"question",request:1} };
+  const items = [item];
+  const choose = () => agentChoice(item, "blocked");
+  const same = choose();
+  item.agentStatus = {...item.agentStatus};
+  assert.ok(same(items));
+  assert.ok(!same([]));
+  item.agentStatus.request++;
+  assert.ok(!same(items));
+  const chat = choose();
+  item.agent.conversation.id = "b";
+  assert.ok(!chat(items));
+  const run = choose();
+  item.agent = {...item.agent};
+  assert.ok(!run(items));
+  const old = choose();
+  item.agentStatus.state = "unknown";
+  assert.ok(!old(items));
+});
 
 const classify = (agent, lines) => inspectScreen(agent, lines).state;
 

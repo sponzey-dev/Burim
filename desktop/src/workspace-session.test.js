@@ -3,6 +3,32 @@ import { test } from "node:test";
 import { layout, put, show, move, leaves } from "./split-layout.js";
 import { captureWorkspaces, restoreWorkspaces } from "./workspace-session.js";
 
+test("workspace search pins restore independently of folding, visits and tab pins", async () => {
+  const a = {path:"/a/api", items:[], agentsCollapsed:true, lastVisit:7};
+  const b = {path:"/b/api", items:[], searchPinned:true};
+  const session = captureWorkspaces([b,a],a);
+  assert.equal(session.workspaces[0].searchPinned, true);
+  assert.ok(!("searchPinned" in session.workspaces[1]));
+  assert.ok(!("lastVisit" in session.workspaces[1]));
+  session.workspaces.push({path:"/bad",tabs:[],searchPinned:"true"});
+  const restored = [];
+  await restoreWorkspaces(session, path => ({path}), null,
+    w => restored.push([w.path, w.searchPinned, w.agentsCollapsed]), assert.fail);
+  assert.deepEqual(restored, [[b.path,true,false],[a.path,false,true],["/bad",false,false]]);
+});
+
+test("folding follows the folder path across reorder and tolerates legacy or malformed flags", async () => {
+  const a = {path:"/a/api", items:[]}, b = {path:"/b/api", items:[], agentsCollapsed:true};
+  const session = captureWorkspaces([b,a],a);
+  assert.equal(session.workspaces[0].agentsCollapsed, true);
+  assert.ok(!("agentsCollapsed" in session.workspaces[1]));
+  session.workspaces.push({path:"/c",tabs:[],agentsCollapsed:"true"});
+  const restored = [];
+  await restoreWorkspaces(session, path => ({path}), null,
+    w => restored.push([w.path, Boolean(w.agentsCollapsed)]), assert.fail);
+  assert.deepEqual(restored, [[b.path,true],[a.path,false],["/c",false]]);
+});
+
 test("unresolved Codex names survive normal quit separately from shell names", () => {
   const item = { kind: "terminal", number: 1, customName: "shell",
     agent: { name: "Codex", pendingName: "작업 초안" } };

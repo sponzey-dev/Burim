@@ -1,7 +1,30 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import xterm from "@xterm/xterm";
-import { terminalTarget, terminalLinks, bindTerminalLinks } from "./terminal-links.js";
+import { terminalTarget, terminalLinks, bindTerminalLinks, linkWarning } from "./terminal-links.js";
+
+test("each terminal hides its warning five seconds after the last failure", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const first = { hidden: true }, second = { hidden: true };
+  const a = linkWarning(first), b = linkWarning(second);
+  a.show();
+  b.show();
+  t.mock.timers.tick(4000);
+  a.show();
+  t.mock.timers.tick(1000);
+  assert.equal(first.hidden, false);
+  assert.equal(second.hidden, true);
+  t.mock.timers.tick(4000);
+  assert.equal(first.hidden, true);
+  a.show();
+  a.hide();
+  assert.equal(first.hidden, true);
+  t.mock.timers.tick(1000);
+  a.show();
+  t.mock.timers.tick(4000);
+  assert.equal(first.hidden, false);
+  a.hide();
+});
 
 const root = "/Users/me/내 프로젝트";
 test("file URIs, project paths, line and column references retain the original project", () => {

@@ -1,4 +1,6 @@
-import { fileTool } from "./controls.js";
+import { activateOnEnter, fileTool } from "./controls.js";
+import { isCurrentAgent } from "./agent-state.js";
+import { checkingLink } from "./conversation-save.js";
 import { bindMessage, t } from "./i18n.js";
 
 // One row per aligned pair. Separate hunks must never be paired together.
@@ -37,7 +39,29 @@ function button(key, action) {
   const b=node("button");
   bindMessage(b,"review."+key);
   b.onclick=action;
+  b.onkeydown=activateOnEnter;
   return b;
+}
+
+export function reviewSummary({pending,error,data,gap}) {
+  if (pending) return {state:"loading"};
+  if (error) return {state:"failed"};
+  if (!data) return {state:"loading"};
+  const count=data.files.length;
+  const state=data.partial || gap ? "partial" : count ? "ready" : "empty";
+  let plus=0, minus=0;
+  for (const file of data.files) {
+    if (!file.diff) continue;
+    plus+=file.plus;
+    minus+=file.minus;
+  }
+  return {state,count,plus,minus};
+}
+
+function lineCounts({plus,minus}) {
+  const counts=node("span",null,"review-counts");
+  counts.append(node("b","+"+plus,"plus"),node("b","−"+minus,"minus"));
+  return counts;
 }
 
 function paintComparison(panel,file,jump,openCurrent,finished) {
@@ -82,8 +106,28 @@ function paintComparison(panel,file,jump,openCurrent,finished) {
   prev.disabled=next.disabled=!positions.length;
 }
 
-export function createWorkReview(workspace, invoke, show, jump, openCurrent) {
+export function createWorkReview(workspace, invoke, show, jump, openCurrent, changed=()=>{}) {
   const runs=[], active=new Map();
+  // Keep only a key here so eviction releases the snapshot even on a long-lived tab.
+  const latest=new WeakMap();
+  const chat=agent=>agent.conversation?.id ?? agent.save?.id;
+  function completed(item) {
+    const link=latest.get(item);
+    if (!link || disposed || !item.agentObserved || item.agent!==link.agent ||
+        !isCurrentAgent(item) || checkingLink(item.agent) || !workspace.items.includes(item)) return;
+    if (link.chat && link.chat!==chat(item.agent)) return;
+    return runs.find(r=>r.key===link.key && r.state==="done");
+  }
+  function invalidate(item) {
+    latest.delete(item);
+    if (active.has(item)) signal(item,"interrupted");
+  }
+  function openCompleted(item,key) {
+    const run=completed(item);
+    if (!run || run.key!==key || run.pending) return;
+    run.name=item.name();
+    display(run);
+  }
   let sequence=0, chosen, tab, disposed=false;
   const manual=Symbol();
   const start=node("button"), open=node("button");
@@ -114,7 +158,7 @@ export function createWorkReview(workspace, invoke, show, jump, openCurrent) {
     }
     picker.onchange=()=>display(runs.find(r=>r.key===Number(picker.value)));
     const header=node("div",null,"review-head");
-    header.append(picker);
+    header.append(picker,node("strong",run.name || t("review.manual"),"review-name"));
     if (run.state==="active") {
       const refresh=node("button","↻");
       refresh.title=t("editor.files_refresh");
@@ -122,18 +166,19 @@ export function createWorkReview(workspace, invoke, show, jump, openCurrent) {
       refresh.onclick=()=>request(run,"read");
       header.append(refresh);
     }
-    const data=run.data;
-    panel.replaceChildren(header,node("small",t("review.notice")));
-    if (run.error || run.pending || !data) {
-      panel.append(node("p",t(run.error?"review.failed":"git.loading")));
+    const summary=reviewSummary(run);
+    const info=node("div",null,"review-info");
+    info.append(node("span",run.end ? run.time+" → "+run.end : run.time));
+    panel.replaceChildren(header,info,node("small",t("review.notice")));
+    if (summary.count==null) {
+      panel.append(node("p",t(summary.state==="failed"?"review.failed":"git.loading"),"review-"+summary.state));
       return;
     }
-    if (data.partial || run.gap) panel.append(node("p",t("review.partial"),"review-warning"));
-    const files=data.files;
-    const count=key=>files.reduce((sum,f)=>sum+f[key],0);
-    header.append(node("b",t("review.total",{count:files.length})),node("b","+"+count("plus"),"plus"),node("b","−"+count("minus"),"minus"));
+    if (summary.state==="partial") panel.append(node("p",t("review.partial"),"review-warning"));
+    const {files}=run.data;
+    info.append(node("b",t("review.total",summary)),lineCounts(summary));
     if (!files.length) {
-      if (!data.partial && !run.gap) panel.append(node("p",t("review.empty")));
+      if (summary.state==="empty") panel.append(node("p",t("review.empty")));
       return;
     }
     const list=node("div",null,"review-files");
@@ -145,7 +190,15 @@ export function createWorkReview(workspace, invoke, show, jump, openCurrent) {
       paintComparison(diff,file,line=>jump(line,()=>chosen===run && run.path===file.path && workspace.active===tab && diff.isConnected),openCurrent,run.state!=="active");
     };
     for (const file of files) {
-      const b=node("button",t("git."+file.status)+" · "+file.path+"   "+(file.diff?"+"+file.plus+" −"+file.minus:"—"));
+      const b=node("button");
+      const split=file.path.lastIndexOf("/")+1;
+      const path=node("span",null,"review-path");
+      path.append(node("strong",file.path.slice(split)));
+      if (split) path.append(node("small",file.path.slice(0,split)));
+      b.append(node("span",t("git."+file.status),"review-kind"),path,
+        file.diff ? lineCounts(file) : node("span","—"));
+      b.title=file.path;
+      b.onkeydown=activateOnEnter;
       b.dataset.path=file.path;
       b.onclick=()=>choose(file);
       list.append(b);
@@ -180,6 +233,7 @@ export function createWorkReview(workspace, invoke, show, jump, openCurrent) {
       if (revision===run.revision) run.pending=false;
       if (chosen===run) render();
       else if (!disposed) updateControls();
+      if (!disposed && action==="finish") changed();
     });
     if (chosen===run) render();
   }
@@ -192,12 +246,17 @@ export function createWorkReview(workspace, invoke, show, jump, openCurrent) {
         state:"active",chain:Promise.resolve(),revision:0,gap:workspace.recent.unavailable};
       runs.push(run);
       active.set(source,run);
+      if (source!==manual && source.agentObserved && isCurrentAgent(source) && source.agent.name==="Codex") {
+        latest.set(source,{key:run.key, agent:source.agent, chat:chat(source.agent)});
+      }
       request(run,"start");
     } else {
       if (!run) return;
+      if (source!==manual && (event!=="done" || !source.agentObserved)) latest.delete(source);
       if (run.pending) run.gap=true;
       active.delete(source);
       run.state=event;
+      run.end=new Date().toLocaleTimeString();
       request(run,"finish");
     }
     // Do not replace the comparison someone is reading when a new task starts.
@@ -209,7 +268,10 @@ export function createWorkReview(workspace, invoke, show, jump, openCurrent) {
     if (source===manual && event!=="start") display(run);
     else if (!chosen || chosen===run) render();
     else updateControls();
+    if (!disposed) changed();
   }
   render();
-  return {controls:[start,open],signal, gap(){for(const r of active.values())r.gap=true;},dispose(){disposed=true;active.clear();runs.length=0;}};
+  return {controls:[start,open],signal,completed,openCompleted,invalidate,translate:render,
+    gap(){for(const r of active.values())r.gap=true;},
+    dispose(){disposed=true;active.clear();runs.length=0;}};
 }

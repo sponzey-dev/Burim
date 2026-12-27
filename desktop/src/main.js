@@ -2,8 +2,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { Terminal } from "@xterm/xterm";
-import { advanceAgentState, nextWaitingAgent, terminalState } from "./agent-state.js";
-import { draftAction, mergeSave, recoverCodex, saveView, risks, needsConfirmation } from "./conversation-save.js";
+import { createAgentPicker, createAgentSummary } from "./agent-summary.js";
+import {
+  advanceAgentState, agentBuckets, agentGroupView, agentInteraction, isCurrentAgent, nextWaitingAgent, terminalState,
+} from "./agent-state.js";
+import { changedCodexChat, checkingLink, draftAction, mergeSave, recoverCodex, saveView, risks, needsConfirmation } from "./conversation-save.js";
 import { createAgentNotifications } from "./agent-notifications.js";
 import { createTerminal } from "./terminal.js";
 import { createUpdateMonitor, createUpdatePanel } from "./update.js";
@@ -28,15 +31,17 @@ import { createConversationQuickOpen } from "./conversation-quick-open.js";
 import { setupSidebar } from "./sidebar-layout.js";
 import { workspacePanes, surface, directionButtons, fits, revealPane, adjacentPane, bindWorkspaceDrag } from "./split-view.js";
 import { bindMiddleClickClose, closeSavedFiles, otherSavedFiles } from "./tab-strip.js";
-import { createWorkReview } from "./work-review.js";
+import { createWorkReview, reviewSummary } from "./work-review.js";
 import { ClosedFiles, Locations } from "./navigation.js";
+import { tabSwitch, bindSwitchKeys, renderSwitch } from "./tab-switch.js";
 import { layout, move, put, remove, owner, togglePin, leaves, show, dismiss, displayRoot, equalize, toggleZoom } from "./split-layout.js";
 import { captureWorkspaces, restoreWorkspaces } from "./workspace-session.js";
+import { bindWorkspaceSwitch } from "./workspace-switch.js";
 import { discover, additions, uniqueCandidate, visibleForAssignment } from "./conversation-discovery.js";
 import { destination as recoveryDestination } from "./recovery.js";
 import { bindMessage, bindText, renderMessage, setLocale, t, translateTree } from "./i18n.js";
 import {
-  addActionGroup, closeActionMenu, createActionMenu, decorateButton, describeButton, fileTool, fitFileTools, installIconHints,
+  activateOnEnter, addActionGroup, closeActionMenu, createActionMenu, decorateButton, describeButton, fileTool, fitFileTools, installIconHints,
 } from "./controls.js";
 
 const element = (id) => document.getElementById(id);
@@ -202,6 +207,9 @@ const globalSkills = createSkillsPanel(
 globalSkills.panel.hidden = false;
 globalSkillsView.append(globalSkills.panel);
 const workspaces = new Map();
+let visitSequence = 0;
+bindWorkspaceSwitch(element("search-workspaces"), element("workspace-search"), orderedWorkspaces,
+  () => canOpenFolder() && !composing, select);
 const scanCodex = workspace => discover(workspaces, workspace, () =>
   invoke("find_missing_conversations", { id: workspace.id, codexOnly: true }));
 function prepareConversations(workspace) {
@@ -220,6 +228,7 @@ document.addEventListener("burim-language-changed", () => {
   updateTerminalStrings();
   for (const workspace of workspaces.values()) {
     renderExternalActivity(workspace.external, workspace.external.scan, workspace.external.folder);
+    workspace.review.translate();
   }
   renderAgents();
   for (const workspace of workspaces.values()) workspace.items.forEach(updateTab);
@@ -254,6 +263,32 @@ let restoreReadFailed = false;
 const restorationFailures = [];
 let recoveredDrafts = [];
 let recoveryCopies = [];
+const switchPanel = element("tab-switch");
+const recentTabs = tabSwitch(() => orderedWorkspaces().flatMap(workspace =>
+  leaves(workspace.layout.root).flatMap(pane => pane.items.map(item => ({workspace, item})))));
+const cancelSwitch = bindSwitchKeys(window,
+  () => selected && globalSkillsView.hidden && !updateTabActive() && !composing &&
+    !removingRecentFolder && canInput(),
+  direction => {
+    recentTabs.step(selected.active, direction);
+    renderSwitch(switchPanel, recentTabs, t);
+  },
+  () => {
+    const target = recentTabs.finish(selected.active);
+    renderSwitch(switchPanel, recentTabs, t);
+    if (target) select(target.workspace, target.item);
+  },
+  () => {
+    recentTabs.cancel();
+    renderSwitch(switchPanel, recentTabs, t);
+  });
+
+function forgetTab(item) {
+  recentTabs.forget(item);
+  if (recentTabs.candidate) renderSwitch(switchPanel, recentTabs, t);
+  else cancelSwitch();
+}
+
 const recentFolders = createRecentFolders(
   element,
   () => invoke("recent_folders"),
@@ -332,10 +367,11 @@ async function readActivity() {
           } else if (agent) {
             // A single Codex process can switch conversations. Discard
             // the old request without removing a newly arrived one.
-            if (agent.name === "Codex" && item.agent.save?.id &&
-                item.agent.save.revision !== agent.save?.revision && item.agentStatus?.blocked &&
-                item.agentStatus.request === item.codexStatus.current()?.request) {
-              item.codexStatus.reset();
+            if (changedCodexChat(item.agent, agent)) {
+              workspace.review.invalidate(item);
+              if (item.agentStatus?.blocked && item.agentStatus.request === item.codexStatus.current()?.request) {
+                item.codexStatus.reset();
+              }
               item.agentStatus = undefined;
             }
             const hadFailedName = item.agent.failedName;
@@ -401,6 +437,7 @@ function paintBoard() {
 }
 
 function select(workspace, target = workspace?.active, focus = true) {
+  cancelSwitch();
   closeActionMenu();
   if (workspace !== selected) selected?.explorer.interrupt();
   if (workspace !== selected) selected?.explorer.cancelEdit();
@@ -413,6 +450,7 @@ function select(workspace, target = workspace?.active, focus = true) {
   }
   const switched = selected !== workspace;
   selected = workspace;
+  if (switched && workspace && !restoring) workspace.lastVisit = ++visitSequence;
   if (switched) {
     const tools = element("review-tools");
     tools.replaceChildren(...(workspace?.review.controls ?? []));
@@ -423,7 +461,7 @@ function select(workspace, target = workspace?.active, focus = true) {
   }
   if (workspace) show(slots, workspace);
   paintBoard();
-  for (const id of ["explorer", "agent-input-filter", "new-terminal"]) element(id).hidden = !workspace;
+  for (const id of ["explorer", "search-workspaces", "agent-input-filter", "agent-done-filter", "new-terminal"]) element(id).hidden = !workspace;
   element("work-tab-gap").hidden = !workspace;
   element("tab-bar").hidden = !updateItem;
   element("empty").hidden = Boolean(workspace);
@@ -519,6 +557,8 @@ function activate(workspace, item, focus = true) {
   if (item) put(workspace.layout, item);
   workspace.panes.render();
   if (workspace !== selected || !globalSkillsView.hidden) return;
+  cancelSwitch();
+  if (item && !restoring) recentTabs.visit(item);
   if (updateItem) setTabSelected(updateItem, false);
   markActiveAgent();
   board.hidden = panels.hidden = false;
@@ -726,7 +766,7 @@ function editAgentConversationName(workspace, item) {
   if (!canOpenFolder() || !liveAgent(workspace, item)) return;
   const agent = item.agent;
   const conversation = agent.save?.state === "saved" ? agent.conversation : null;
-  if (agent.savingName || (!agent.conversation && agent.identified)) return;
+  if (checkingLink(agent) || agent.savingName || (!agent.conversation && agent.identified)) return;
   const terminal = item.terminalId();
   const { revision, id: target } = agent.save;
   const failed = conversation && agent.failedName?.id === conversation.id ? agent.failedName.value : null;
@@ -1435,8 +1475,25 @@ function updateTabLabels() {
 }
 
 function setupAgents(workspace, badge) {
+  workspace.updateCounts = createAgentSummary(workspace, agentPicker, canOpenFolder);
   workspace.button.id = "workspace-" + workspace.id;
+  workspace.agents.id = "agents-" + workspace.id;
   workspace.agents.setAttribute("aria-labelledby", workspace.button.id);
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.className = "agent-toggle";
+  toggle.hidden = true;
+  toggle.setAttribute("aria-controls", workspace.agents.id);
+  fileTool(toggle, "down", t("ui.collapse_agents", {path: workspace.path}));
+  toggle.onmousedown = event => event.preventDefault();
+  toggle.onclick = () => {
+    if (toggle.hidden) return;
+    if (workspace.agents.contains(document.activeElement)) toggle.focus({preventScroll:true});
+    workspace.agentsCollapsed = !workspace.agentsCollapsed;
+    renderAgents();
+  };
+  workspace.agentToggle = toggle;
+  workspace.button.before(toggle);
 
   const details = document.createElement("details");
   details.className = "external-activity";
@@ -1451,15 +1508,15 @@ function setupAgents(workspace, badge) {
   workspace.agents.append(workspace.agentRows, details);
 }
 
-function isCurrentAgent(item) {
-  return item?.agent && item.running() && item.agent.terminalId === item.terminalId();
-}
-
 function updateAgentState(workspace, item, acknowledge = false) {
   const previous = item.agentStatus;
-  const seen = (!previous?.unread || acknowledge) && selected === workspace && workspace.active === item &&
+  const seen = (acknowledge || (!previous?.unread && item.panel.contains(document.activeElement))) &&
+    selected === workspace && workspace.active === item &&
     globalSkillsView.hidden && !item.panel.hidden && document.hasFocus() && canInput();
   const observed = item.agentObserved ? terminalState(item) : { state: "unknown" };
+  if (observed.state === "working" && item.agent?.name === "Codex" && !item.codexStatus.current()) {
+    workspace.review.invalidate(item);
+  }
   item.agentStatus = advanceAgentState(previous, observed, seen);
   return previous?.state !== item.agentStatus.state || previous?.unread !== item.agentStatus.unread ||
     previous?.blocked !== item.agentStatus.blocked || previous?.reason !== item.agentStatus.reason ||
@@ -1474,8 +1531,7 @@ function acknowledgeVisibleAgent() {
 }
 
 window.addEventListener("pointerdown", event => {
-  // A workspace press may still become a reorder. Selection acknowledges on click.
-  if (!event.target.closest?.("#workspaces .workspace")) acknowledgeVisibleAgent();
+  if (agentInteraction(selected?.active, event)) acknowledgeVisibleAgent();
 });
 window.addEventListener("focus", () => {
   void updateMonitor.checkWhenDue();
@@ -1491,8 +1547,8 @@ window.addEventListener("focus", () => {
 function markActiveAgent() {
   const workspace = globalSkillsView.hidden && !updateTabActive() ? selected : undefined;
   const tabId = workspace?.active?.tab.id;
-  const button = tabId && Array.from(workspace.agentRows.children)
-    .find(row => !row.hidden && row.dataset.key === tabId)?.firstElementChild;
+  const button = tabId && !workspace.agents.hidden ? Array.from(workspace.agentRows.children)
+    .find(row => !row.hidden && row.dataset.key === tabId)?.firstElementChild : null;
   const previous = list.querySelector('.agent-row > button[aria-current="true"]');
   if (previous === button) return;
   previous?.removeAttribute("aria-current");
@@ -1500,12 +1556,20 @@ function markActiveAgent() {
   button?.scrollIntoView({ block: "nearest" });
 }
 
-fileTool(element("agent-input-filter"), "filter", () => t("ui.agent_input_filter"));
-element("agent-input-filter").onclick = event => {
-  const filter = event.currentTarget;
-  filter.setAttribute("aria-pressed", String(filter.getAttribute("aria-pressed") !== "true"));
-  renderAgents();
-};
+const agentPicker = createAgentPicker(element("agent-choices"), w => workspaces.get(w.id) === w, select);
+const agentFilters = {blocked: element("agent-input-filter"), done: element("agent-done-filter")};
+let agentFilter;
+fileTool(agentFilters.blocked, "filter", () => t("ui.agent_input_filter"));
+fileTool(agentFilters.done, "done", () => t("ui.agent_done_filter"));
+for (const [kind, button] of Object.entries(agentFilters)) {
+  button.onclick = () => {
+    agentFilter = agentFilter === kind ? undefined : kind;
+    for (const [key, control] of Object.entries(agentFilters)) {
+      control.setAttribute("aria-pressed", String(key === agentFilter));
+    }
+    renderAgents();
+  };
+}
 
 async function recoverSave(workspace, item) {
   if (!canOpenFolder() || !isCurrentAgent(item)) return;
@@ -1532,25 +1596,54 @@ async function recoverSave(workspace, item) {
   }
 }
 
+function updateReviewButton(w, item, row, label) {
+  const run = w.review.completed(item);
+  let button = row.querySelector(".agent-review");
+  if (!run) {
+    button?.remove();
+    return;
+  }
+  const { key } = run;
+  if (button?.dataset.key !== String(key)) {
+    button?.remove();
+    button = document.createElement("button");
+    button.className = "agent-review";
+    button.type = "button";
+    button.dataset.key = String(key);
+    fileTool(button, "diff", label);
+    button.append(document.createElement("b"));
+    button.onkeydown = activateOnEnter;
+    button.onclick = () => {
+      if (canOpenFolder() && workspaces.get(w.id) === w) w.review.openCompleted(item, key);
+    };
+    row.firstElementChild.after(button);
+  }
+  const { state, count } = reviewSummary(run);
+  button.dataset.result = state;
+  button.disabled = state === "loading";
+  button.lastChild.textContent = button.disabled ? "…" : state === "failed" ? "!" : String(count);
+  const hint = count == null ? t(button.disabled ? "git.loading" : "review.failed") : t("review.inspect", {count});
+  describeButton(button, [label, hint, state === "partial" && t("review.partial")].filter(Boolean).join(" · "));
+}
+
 function renderAgents(refreshBadge = false) {
-  const filter = element("agent-input-filter");
-  const inputOnly = filter.getAttribute("aria-pressed") === "true";
+  const filter = agentFilters[agentFilter];
   const focused = document.activeElement;
   const focusedInList = focused.closest(".agent-group");
-  list.toggleAttribute("data-input-needed-only", inputOnly);
+  list.toggleAttribute("data-agent-filter", Boolean(filter));
   let hasAgents = false;
   let emptyMessage = "ui.no_agents";
   const agents = [];
   let waiting = 0;
   for (const w of workspaces.values()) {
     const previous = new Map(Array.from(w.agentRows.children, row => [row.dataset.key, row]));
-    let count = 0;
+    const groups = agentBuckets(w.items);
+    const matches = filter && new Set(groups[agentFilter]);
     for (const item of w.items) {
       if (!isCurrentAgent(item)) continue;
       agents.push({ workspace: w, item });
       const state = item.agentStatus?.state ?? "unknown";
       const needsInput = state === "blocked";
-      if (needsInput) count++;
       const key = item.tab.id;
       let row = previous.get(key);
       if (!row) {
@@ -1567,6 +1660,7 @@ function renderAgents(refreshBadge = false) {
         };
         const rename = decorateButton(document.createElement("button"), "editor", t("agent_menu.history_name_label"));
         rename.type = "button";
+        rename.onkeydown = activateOnEnter;
         rename.setAttribute("aria-haspopup", "dialog");
         rename.onclick = () => editAgentConversationName(w, item);
         const recover = document.createElement("button");
@@ -1585,7 +1679,7 @@ function renderAgents(refreshBadge = false) {
         w.agentRows.append(row);
       }
       previous.delete(key);
-      const [open, rename, recover, confirm] = row.children;
+      const [open, rename, recover, confirm] = row.querySelectorAll(":scope > :not(.agent-review)");
       const draft = item.agent.confirmName;
       confirm.hidden = !draft;
       if (!draft) confirm.firstChild.textContent = "";
@@ -1595,14 +1689,15 @@ function renderAgents(refreshBadge = false) {
         });
       }
       const label = item.agent.name + " · " + item.name();
+      updateReviewButton(w, item, row, label);
       open.firstChild.textContent = label;
       const view = saveView(item.agent, item.agentObserved);
       const reason = t("agent_menu.save_" + view.state + "_hint");
       const error = item.agent.retryError && renderMessage(item.agent.retryError.detail);
       const statusLabel = needsInput ? item.agentStatus.reason ?? state : state;
-      open.lastChild.textContent = [t("ui.agent_" + statusLabel), t("agent_menu.save_" + view.state),
+      open.lastChild.textContent = [t("ui.agent_" + statusLabel), !checkingLink(item.agent) && t("agent_menu.save_" + view.state),
         view.name && t("agent_menu." + view.name), error].filter(Boolean).join(" · ");
-      open.title = reason;
+      open.title = label + " · " + reason;
       open.setAttribute("aria-description", reason);
       row.dataset.save = view.state;
       recover.hidden = !view.action;
@@ -1611,30 +1706,37 @@ function renderAgents(refreshBadge = false) {
         recover.textContent = t("agent_menu.save_" + view.action);
         describeButton(recover, [label, recover.textContent, reason].join(" · "));
       }
-      const canRename = item.agentObserved && !item.agent.savingName &&
+      const canRename = item.agentObserved && !checkingLink(item.agent) && !item.agent.savingName &&
         (Boolean(item.agent.conversation) || !item.agent.identified);
       rename.setAttribute("aria-disabled", String(!canRename));
       describeButton(rename, t(canRename ? "agent_menu.edit_conversation_name" : "agent_menu.name_waiting",
         { conversation: label }));
       row.dataset.state = state;
-      row.hidden = inputOnly && !needsInput;
+      row.hidden = Boolean(matches && !matches.has(item));
     }
     for (const row of previous.values()) row.remove();
-    w.badge.hidden = count === 0;
-    w.badge.textContent = count ? t("ui.waiting", { count }) : "";
-    waiting += count;
-    w.agents.hidden = inputOnly ? count === 0
-      : !w.agentRows.childElementCount && !w.external.folder?.rows?.length;
-    hasAgents ||= !w.agents.hidden;
+    w.updateCounts(groups);
+    waiting += groups.blocked.length;
+    const group = agentGroupView(w.agentRows.childElementCount, w.external.folder?.rows?.length,
+      matches?.size, w.agentsCollapsed, Boolean(filter));
+    w.agents.hidden = !group.visible;
+    hasAgents ||= group.present;
+    const toggle = w.agentToggle;
+    toggle.hidden = !group.toggle;
+    if (toggle.hidden && focused === toggle) (filter ?? w.button).focus({preventScroll:true});
+    toggle.setAttribute("aria-expanded", String(group.visible));
+    describeButton(toggle, t(w.agentsCollapsed ? "ui.expand_agents" : "ui.collapse_agents", {path:w.path}));
     if (w.external.scan === "unavailable") emptyMessage = "external.unavailable";
     else if (w.external.scan === "checking" && emptyMessage === "ui.no_agents") emptyMessage = "external.checking";
   }
   const status = element("agent-list-status");
-  status.hidden = hasAgents || !workspaces.size || (!inputOnly && emptyMessage === "ui.no_agents");
-  const text = status.hidden ? "" : t(inputOnly ? "ui.no_confirmed_agent_requests" : emptyMessage);
+  status.hidden = hasAgents || !workspaces.size || (!filter && emptyMessage === "ui.no_agents");
+  if (filter) emptyMessage = agentFilter === "done" ? "ui.no_unread_agents" : "ui.no_confirmed_agent_requests";
+  const text = status.hidden ? "" : t(emptyMessage);
   if (status.textContent !== text) status.textContent = text;
   if (focusedInList && (!focused.isConnected || focused.closest("[hidden]") ||
-      (inputOnly && focused.closest(".external-activity")))) filter.focus({ preventScroll: true });
+      (filter && focused.closest(".external-activity")))) (filter ?? agentFilters.blocked).focus({ preventScroll: true });
+  agentPicker.refresh();
   markActiveAgent();
   agentNotifications.sync(agents, waiting, refreshBadge === true);
 }
@@ -1842,14 +1944,13 @@ function createWorkspace(folder) {
   const item = document.createElement("li");
   const button = document.createElement("button");
   button.className = "workspace";
-  button.innerHTML = '<span></span><span class="folder-path"></span><span class="external-count"></span><span class="waiting" hidden></span>';
-  const [title, sidebarPath, externalBadge, badge] = button.children;
+  button.innerHTML = '<span></span><span class="folder-path"></span><span class="external-count"></span>';
+  const [title, sidebarPath, externalBadge] = button.children;
   title.textContent = name;
-  badge.id = "waiting-" + folder.id;
   externalBadge.id = "external-" + folder.id;
   button.title = folder.path;
   button.setAttribute("aria-label", folder.path);
-  button.setAttribute("aria-describedby", badge.id + " " + externalBadge.id);
+  button.setAttribute("aria-describedby", externalBadge.id);
   const menu = createActionMenu("", {
     icon: "more",
     name: () => t("ui.project_menu", { path: folder.path }),
@@ -1925,7 +2026,7 @@ function createWorkspace(folder) {
   element("trees").append(tree);
   item.append(agents);
   const workspace = {
-    ...folder, name, menu, button, group: item, sidebarPath, badge, frame, panel, tree, agents, launchError, zoom, restore, balance,
+    ...folder, name, menu, button, group: item, sidebarPath, frame, panel, tree, agents, launchError, zoom, restore, balance,
     items: [], layout: layout(), get active() { return this.layout.focus.active; },
     sequence: 0, opening: new Map(), lastOpen: 0, startingAgents: new Set(),
   };
@@ -2021,12 +2122,12 @@ function createWorkspace(folder) {
     },
   });
   workspace.review = createWorkReview(workspace,invoke,tab => {
-    if (!workspace.items.includes(tab)) addItem(workspace,tab);
-    else select(workspace,tab);
+    if (!workspace.items.includes(tab)) addItem(workspace,tab,false);
+    select(workspace,tab);
   }, (line,current)=>openGitLine(workspace,line,()=>selected===workspace && current()), path => {
     const origin = workspace.active;
     void openFile(workspace,path,undefined,() => selected===workspace && workspace.active===origin && canOpenFolder());
-  });
+  }, () => renderAgents());
   setupAgents(workspace, externalBadge);
   terminal.onclick = () => {
     if (!canOpenFolder() || workspaces.get(workspace.id) !== workspace) return;
@@ -2233,6 +2334,8 @@ async function restoreLastWorkspace() {
     renderWorkspaceRecovery();
     if (recoveryCopies.length) element("workspace-recovery").open = true;
     restoring = false;
+    if (selected) selected.lastVisit = ++visitSequence;
+    if (selected?.active) recentTabs.visit(selected.active);
     for (const surface of surfaces) surface.inert = false;
   }
 }
@@ -2400,6 +2503,7 @@ function removeItem(workspace, item, focus) {
   if (index === -1) return false;
   if (terminalNameTarget === item) closeTerminalName();
   workspace.items.splice(index, 1);
+  forgetTab(item);
   const wasActive = item === workspace.active;
   remove(workspace.layout, item);
   item.dispose?.();
@@ -2545,6 +2649,7 @@ async function closeWorkspace(quit = false, workspace = selected) {
       await invoke("close_workspace", { id: workspace.id });
       locked.length = 0;
       workspaces.delete(workspace.id);
+      for (const item of workspace.items) forgetTab(item);
       workspace.dispose();
       updateTabLabels();
       dismiss(slots, workspace);
@@ -2772,7 +2877,7 @@ window.addEventListener("keydown", (event) => {
     if (!event.repeat) nextWaitingTerminal();
     return;
   }
-  if (!event.isComposing && !event.target.closest?.(".sidebar-divider, .sidebar-resizer")) acknowledgeVisibleAgent();
+  if (!event.isComposing && agentInteraction(selected?.active, event)) acknowledgeVisibleAgent();
   if (event.metaKey && !event.isComposing && event.key === "s" && selected?.active?.save &&
       globalSkillsView.hidden && !updateTabActive() && canInput()) {
     event.preventDefault();
