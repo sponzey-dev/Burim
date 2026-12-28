@@ -1,4 +1,4 @@
-import { activateOnEnter, fileTool } from "./controls.js";
+import { activateOnEnter, describeButton, fileTool } from "./controls.js";
 import { isCurrentAgent } from "./agent-state.js";
 import { checkingLink } from "./conversation-save.js";
 import { bindMessage, t } from "./i18n.js";
@@ -43,19 +43,49 @@ function button(key, action) {
   return b;
 }
 
-export function reviewSummary({pending,error,data,gap}) {
+function reviewResult({pending,error,data,gap}) {
   if (pending) return {state:"loading"};
   if (error) return {state:"failed"};
   if (!data) return {state:"loading"};
   const count=data.files.length;
   const state=data.partial || gap ? "partial" : count ? "ready" : "empty";
+  return {state,count};
+}
+
+// Rows keep only the identity and display values, never the mutable snapshot.
+export function completedReview(workspace,item) {
+  const run=workspace.review?.completed(item);
+  if (!run) return;
+  const {state,count}=reviewResult(run);
+  return {key:run.key,state,count};
+}
+
+export function renderReviewButton(button,{key,state,count},label) {
+  if (!button.classList.contains("agent-review")) {
+    button.classList.add("agent-review");
+    button.type="button";
+    fileTool(button,"diff",label);
+    button.append(document.createElement("b"));
+    button.onkeydown=activateOnEnter;
+  }
+  button.dataset.key=String(key);
+  button.dataset.result=state;
+  button.disabled=state==="loading";
+  button.lastChild.textContent=button.disabled ? "…" : state==="failed" ? "!" : String(count);
+  const hint=count==null ? t(button.disabled ? "git.loading" : "review.failed") : t("review.inspect",{count});
+  describeButton(button,[label,hint,state==="partial" && t("review.partial")].filter(Boolean).join(" · "));
+}
+
+export function reviewSummary(run) {
+  const result=reviewResult(run);
+  if (result.count==null) return result;
   let plus=0, minus=0;
-  for (const file of data.files) {
+  for (const file of run.data.files) {
     if (!file.diff) continue;
     plus+=file.plus;
     minus+=file.minus;
   }
-  return {state,count,plus,minus};
+  return {...result,plus,minus};
 }
 
 function lineCounts({plus,minus}) {

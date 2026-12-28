@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createCodexStatus } from "./agent-state.js";
 import { sideBySide } from "./work-review.js";
+import { pendingConversations, pendingIndex } from "./workspace-switch.js";
 
 test("only explicit task records begin or finish a comparison",()=>{
   const events=[];
@@ -67,6 +68,46 @@ async function fixture(t, invoke, show) {
   return {review,a,b};
 }
 const settle=()=>new Promise(setImmediate);
+
+test("pending rows bind overlapping results to the original workspace and turn",async t=>{
+  const late=Promise.withResolvers();
+  const left=await fixture(t,(_, {key,action})=>key===2 && action==="finish"
+    ? late.promise : {files:[{}, {}, {}]});
+  const right=await fixture(t,()=>({files:[],partial:true}));
+  const projects=[left,right].map(({a,b,review},i)=>{
+    for (const item of [a,b]) item.agentStatus={state:"done",unread:true};
+    return {name:"api",path:i?"/b/api":"/a/api",items:[a,b],review};
+  });
+  const rows=()=>pendingConversations(projects,"api").matches;
+  const {a,b,review}=left;
+  review.signal(a,"start");
+  right.review.signal(right.a,"start");
+  review.signal(b,"start");
+  await settle();
+  review.signal(b,"done");
+  review.controls[0].onclick();
+  review.signal(a,"done");
+  right.review.signal(right.a,"done");
+  await settle();
+  const before=rows();
+  assert.deepEqual(before.map(r=>r.review),[
+    {key:1,state:"ready",count:3}, {key:2,state:"loading",count:undefined},
+    {key:1,state:"partial",count:0}, undefined,
+  ]);
+  late.resolve({files:[{}]});await settle();
+  assert.deepEqual(rows()[1].review,{key:2,state:"ready",count:1});
+  assert.equal(pendingIndex(rows(),before[1]),1);
+  review.signal(a,"start");await settle();review.signal(a,"done");await settle();
+  assert.equal(pendingIndex(rows(),before[0]),-1);
+  right.review.invalidate(right.a);
+  assert.equal(pendingIndex(rows(),before[2]),-1);
+  assert.equal(rows()[2].review,undefined);
+  b.agentStatus={state:"blocked",reason:"approval"};
+  assert.equal(rows()[0].review,undefined);
+  a.agentStatus.unread=false;
+  assert.ok(!rows().some(r=>r.item===a));
+  assert.ok(review.completed(a));
+});
 
 test("overlapping same-name turns keep their own snapshots across manual start and late finish",async t=>{
   const disk=[],baseline=new Map(),calls=[];

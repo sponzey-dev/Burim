@@ -31,6 +31,17 @@ test("pending conversations span folded projects in sidebar order, with requests
   assert.deepEqual(pendingConversations([b,a],"").matches.map(m => m.item),[approval,question,generic,done]);
 });
 
+test("failed and empty reviews stay distinct from completions without a comparison", () => {
+  const items = [1,2,3].map(n => terminal(n,"same","done"));
+  items[2].agent.name = "Claude Code";
+  const runs = [{key:1,error:true}, {key:2,data:{files:[]}}];
+  const review = {completed: item => runs[items.indexOf(item)]};
+  const w = {name:"api",path:"/a/api",items,review};
+  assert.deepEqual(pendingConversations([w],"").matches.map(row => row.review),[
+    {key:1,state:"failed",count:undefined}, {key:2,state:"empty",count:0}, undefined,
+  ]);
+});
+
 test("only live requests and unread results counted by the sidebar appear", () => {
   const ended = terminal(1,"ended","done");
   ended.running = () => false;
@@ -86,4 +97,20 @@ test("pin group first, then last actual visit, ties follow sidebar without movin
   b.searchPinned = false;
   assert.deepEqual(matchWorkspaces(open, ""), [d,c,a,b,e]);
   assert.deepEqual(open, [a,b,c,d,e]);
+});
+
+test("only pending requests sort by first observation with stable ties", () => {
+  const a = terminal(1,"a","blocked","question");
+  const b = terminal(2,"b","blocked","approval");
+  const c = terminal(3,"c","blocked");
+  const done = terminal(4,"d","done");
+  const work = [{name:"api",path:"/a/api",items:[done,a,c]},{name:"api",path:"/b/api",items:[b]}];
+  a.agentStatus.waitSince = 10;
+  b.agentStatus.waitSince = 2;
+  c.agentStatus.waitSince = 10;
+  const entries = () => pendingConversations(work,"").matches;
+  assert.deepEqual(entries().map(e=>e.item),[b,a,c,done]);
+  const selected = entries()[0];
+  b.agentStatus.waitSince = 100;
+  assert.equal(pendingIndex(entries(),selected),-1);
 });

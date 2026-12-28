@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
     io::{self, BufRead, BufReader, Read},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -34,7 +35,10 @@ pub(super) struct Results {
     partial: bool,
     // CLI titles may be present only in the local DB. A saved conversation
     // keeps its original launch path and never becomes a missing candidate.
-    #[serde(rename = "savedTitles", skip_serializing_if = "std::collections::HashMap::is_empty")]
+    #[serde(
+        rename = "savedTitles",
+        skip_serializing_if = "std::collections::HashMap::is_empty"
+    )]
     saved_titles: std::collections::HashMap<String, (PathBuf, String)>,
 }
 
@@ -71,7 +75,7 @@ struct Header {
 
 // A new prompt can leave just session_meta. Check at most one buffer
 // beyond it, without deserializing message contents or scanning the rollout.
-fn has_record(reader: &mut BufReader<io::Take<fs::File>>) -> io::Result<bool> {
+fn has_record(reader: &mut BufReader<io::Take<impl Read>>) -> io::Result<bool> {
     loop {
         let bytes = reader.fill_buf()?;
         if bytes.is_empty() {
@@ -98,7 +102,15 @@ fn has_record(reader: &mut BufReader<io::Take<fs::File>>) -> io::Result<bool> {
     Ok(true)
 }
 
-fn metadata(path: &Path, agent: Agent) -> io::Result<Option<Meta>> {
+fn plain_name(path: &Path, agent: Agent) -> PathBuf {
+    if agent == Agent::Codex && path.extension().is_some_and(|ext| ext == "zst") {
+        return path.with_extension("");
+    }
+    path.to_owned()
+}
+
+fn metadata(source: &Path, agent: Agent) -> io::Result<Option<Meta>> {
+    let path = plain_name(source, agent);
     if path.extension().and_then(|v| v.to_str()) != Some("jsonl") {
         return Ok(None);
     }
@@ -117,7 +129,18 @@ fn metadata(path: &Path, agent: Agent) -> io::Result<Option<Meta>> {
     }
     // A Claude transcript may start with queue events. Skip unneeded JSON
     // fields (especially messages) and stop at the first session identity.
-    let mut reader = BufReader::new(fs::File::open(path)?.take(1024 * 1024));
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(source)?;
+    let stream: Box<dyn Read> = if path != source {
+        let mut decoder = zstd::Decoder::new(file.take(2 * 1024 * 1024))?;
+        decoder.window_log_max(27)?;
+        Box::new(decoder)
+    } else {
+        Box::new(file)
+    };
+    let mut reader = BufReader::new(stream.take(1024 * 1024));
     for line in reader.by_ref().split(b'\n') {
         let line = line?;
         let meta = match agent {
@@ -193,17 +216,25 @@ pub(super) fn file_key(path: &Path) -> io::Result<String> {
 
 // Look up only an authenticated ID on a switch or explicit retry.
 fn rollout(cwd: &Path, id: &str) -> Option<PathBuf> {
-    let mut found = None;
+    let mut found: Option<PathBuf> = None;
     let mut duplicate = false;
     let base = store(Agent::Codex).ok()?;
     let suffix = format!("-{id}.jsonl");
     let _ = walk(&base, 3, &mut |path| {
-        if path
+        let plain = plain_name(path, Agent::Codex);
+        if plain
             .file_name()
             .is_some_and(|n| n.as_encoded_bytes().ends_with(suffix.as_bytes()))
-            && matches_source(path, Agent::Codex, cwd, id)
         {
-            duplicate |= found.replace(path.to_path_buf()).is_some();
+            if !matches_source(path, Agent::Codex, cwd, id)
+                || found
+                    .as_ref()
+                    .is_some_and(|old| plain_name(old, Agent::Codex) != plain)
+            {
+                duplicate = true;
+            } else if found.is_none() || path == plain {
+                found = Some(path.to_owned());
+            }
         }
         Ok(())
     });
@@ -257,9 +288,22 @@ pub(super) fn find(root: &Path, projects: &[PathBuf], codex_only: bool) -> Resul
         };
         let depth = if agent == Agent::Codex { 3 } else { 1 };
         let scan = walk(&store, depth, &mut |path| {
+            // A compressed sibling can survive a CLI rehydration. Only collapse
+            // the pair if both headers identify the same project and thread.
+            let plain = plain_name(path, agent);
+            if plain != path && plain.try_exists()? {
+                return Ok(());
+            }
             let Some(meta) = metadata(path, agent)? else {
                 return Ok(());
             };
+            if agent == Agent::Codex && path == plain {
+                let sibling = path.with_extension("jsonl.zst");
+                if sibling.try_exists()? && !matches_source(&sibling, agent, &meta.cwd, &meta.id) {
+                    result.partial = true;
+                    return Ok(());
+                }
+            }
             if !belongs(root, &meta.cwd, projects) {
                 return Ok(());
             }
@@ -356,8 +400,13 @@ pub(super) fn find(root: &Path, projects: &[PathBuf], codex_only: bool) -> Resul
         if seen.insert((e.agent, e.id.clone())) {
             return true;
         }
-        if codex_only && !titles.contains_key(&e.id) && let Some(name) = e.name.take() {
-            result.saved_titles.insert(e.id.clone(), (e.cwd.clone(), name));
+        if codex_only
+            && !titles.contains_key(&e.id)
+            && let Some(name) = e.name.take()
+        {
+            result
+                .saved_titles
+                .insert(e.id.clone(), (e.cwd.clone(), name));
         }
         false
     });
@@ -533,6 +582,27 @@ fn discovery_unifies_local_history_without_writes() {
             .collect::<Vec<_>>()
     };
     assert_eq!(ids(), [x]);
+    let compressed = file.with_extension("jsonl.zst");
+    let original = fs::read(&file).unwrap();
+    let encoded = zstd::encode_all(&original[..], 1).unwrap();
+    fs::write(&compressed, &encoded).unwrap();
+    assert_eq!(ids(), [x]);
+    assert_eq!(rollout(&root, x).as_ref(), Some(&file));
+    fs::remove_file(&file).unwrap();
+    assert_eq!(ids(), [x]);
+    assert_eq!(rollout(&root, x).as_ref(), Some(&compressed));
+    assert!(rollout(&other, x).is_none());
+    assert_eq!(fs::read(&compressed).unwrap(), encoded);
+    fs::write(&compressed, &encoded[..encoded.len() / 2]).unwrap();
+    assert!(rollout(&root, x).is_none());
+    fs::write(&file, &original).unwrap();
+    let wrong = String::from_utf8(original)
+        .unwrap()
+        .replace(root.to_str().unwrap(), other.to_str().unwrap());
+    fs::write(&compressed, zstd::encode_all(wrong.as_bytes(), 1).unwrap()).unwrap();
+    assert!(rollout(&root, x).is_none());
+    assert!(ids().is_empty());
+    fs::remove_file(compressed).unwrap();
     let duplicate = folder.join(format!("rollout-duplicate-{x}.jsonl"));
     fs::copy(&file, &duplicate).unwrap();
     let ambiguous = find(&root, &[], true);

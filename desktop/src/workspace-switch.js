@@ -1,5 +1,6 @@
 import { activateOnEnter, decorateButton, fileTool } from "./controls.js";
 import { agentBuckets, agentChoice } from "./agent-state.js";
+import { completedReview, renderReviewButton } from "./work-review.js";
 import { t } from "./i18n.js";
 
 const searchKey = text => text.normalize("NFC").toLowerCase();
@@ -25,17 +26,20 @@ export function pendingConversations(workspaces, input) {
         if (query && ![workspace.name, workspace.path, name, agent].some(s => searchKey(s).includes(query))) continue;
         const status = kind === "done" ? "unread" : item.agentStatus.reason ?? "blocked";
         const entries = kind === "done" ? done : blocked;
-        entries.push({workspace, item, name, agent, kind, status, valid:agentChoice(item, kind)});
+        const review = kind === "done" ? completedReview(workspace, item) : undefined;
+        const since = item.agentStatus.waitSince;
+        entries.push({workspace, item, name, agent, kind, status, review, since, valid:agentChoice(item, kind)});
       }
     }
   }
+  blocked.sort((a,b) => (a.since ?? Infinity) - (b.since ?? Infinity));
   return {total, matches: blocked.concat(done)};
 }
 
 export function pendingIndex(entries, previous) {
   if (!previous?.valid(previous.workspace.items)) return -1;
   return entries.findIndex(entry => entry.workspace === previous.workspace &&
-    entry.item === previous.item && entry.kind === previous.kind);
+    entry.item === previous.item && entry.kind === previous.kind && entry.review?.key === previous.review?.key);
 }
 
 export function bindWorkspaceSwitch(trigger, dialog, ordered, allowed, select) {
@@ -45,18 +49,42 @@ export function bindWorkspaceSwitch(trigger, dialog, ordered, allowed, select) {
   const close = decorateButton(dialog.querySelector("header button"), "close", () => t("ui.cancel"));
   const [projects, conversations] = dialog.querySelectorAll(".workspace-modes button");
   let origin, composing, compositionQuery, index, matches, pending, total;
+  let elapsedTimer;
+
+  function updateElapsed() {
+    clearTimeout(elapsedTimer);
+    if (!dialog.open || !pending || document.hidden) return;
+    const now = performance.now();
+    let delay = Infinity;
+    for (const [i, entry] of matches.entries()) {
+      if (entry.kind !== "blocked" || entry.since == null) continue;
+      const elapsed = Math.max(0, now - entry.since);
+      const minutes = Math.floor(elapsed / 60000);
+      const badge = list.children[i].querySelector(".conversation-state");
+      const duration = minutes ? t("workspace_search.wait_minutes", {minutes}) : t("workspace_search.wait_now");
+      const label = t("ui.agent_" + entry.status) + " · " + duration;
+      if (badge.textContent !== label) badge.textContent = label;
+      delay = Math.min(delay, 60000 - elapsed % 60000);
+    }
+    if (Number.isFinite(delay)) elapsedTimer = setTimeout(updateElapsed, Math.ceil(delay));
+  }
+  document.addEventListener("visibilitychange", updateElapsed);
 
   function cancel() {
     if (composing) return;
     dialog.close();
     if (origin?.isConnected) origin.focus({preventScroll:true});
   }
-  function choose(entry) {
+  function choose(entry, review = false) {
     if (!dialog.open || composing || !entry || !matches.includes(entry)) return;
     if (pending) {
-      if (!ordered().includes(entry.workspace) || !entry.valid(entry.workspace.items)) return refresh();
+      const {workspace, item} = entry;
+      if (!ordered().includes(workspace) || !entry.valid(workspace.items)) return refresh();
+      const current = entry.kind === "done" ? completedReview(workspace, item) : undefined;
+      if (current?.key !== entry.review?.key || (review && current?.state === "loading")) return refresh();
       dialog.close();
-      return select(entry.workspace, entry.item);
+      if (review) return workspace.review.openCompleted(item, entry.review.key);
+      return select(workspace, item);
     }
     if (!ordered().includes(entry)) return cancel();
     dialog.close();
@@ -85,9 +113,12 @@ export function bindWorkspaceSwitch(trigger, dialog, ordered, allowed, select) {
         matches.every((old, i) => {
           const next = result.matches[i];
           return old.workspace === next.workspace && old.item === next.item &&
+            old.review?.key === next.review?.key && old.review?.state === next.review?.state &&
+            old.review?.count === next.review?.count &&
             old.name === next.name && old.agent === next.agent && old.valid(old.workspace.items);
         })) return;
     const focused = list.contains(document.activeElement);
+    const reviewing = focused && document.activeElement.classList.contains("agent-review");
     ({matches, total} = result);
     list.replaceChildren();
     for (const [i, entry] of matches.entries()) {
@@ -96,6 +127,7 @@ export function bindWorkspaceSwitch(trigger, dialog, ordered, allowed, select) {
       const badge = document.createElement("span");
       badge.className = "conversation-state " + entry.kind;
       badge.textContent = t("ui.agent_" + entry.status);
+      if (entry.kind === "blocked") badge.title = t("workspace_search.wait_basis");
       const details = document.createElement("small");
       details.textContent = entry.workspace.path + " · " + entry.agent + " · " + t("ui.terminal") + " " + entry.item.number;
       open.append(badge, entry.workspace.name + " · " + entry.name, details);
@@ -103,10 +135,23 @@ export function bindWorkspaceSwitch(trigger, dialog, ordered, allowed, select) {
       open.onkeydown = activateOnEnter;
       open.onfocus = () => highlight(i);
       row.append(open);
+      if (entry.review) {
+        const inspect = document.createElement("button");
+        renderReviewButton(inspect, entry.review, [entry.name, details.textContent].join(" · "));
+        inspect.onclick = () => choose(entry, true);
+        inspect.onfocus = open.onfocus;
+        row.append(inspect);
+      }
       list.append(row);
     }
+    updateElapsed();
     highlight(live ? pendingIndex(matches, previous) : 0);
-    if (focused) (list.children[index]?.firstChild ?? input).focus({preventScroll:true});
+    if (focused) {
+      const row = list.children[index];
+      const target = reviewing ? row?.querySelector(".agent-review:enabled") : row?.firstChild;
+      if (reviewing && !target) highlight(-1);
+      (target ?? input).focus({preventScroll:true});
+    }
   }
 
   function refresh() {
@@ -144,6 +189,7 @@ export function bindWorkspaceSwitch(trigger, dialog, ordered, allowed, select) {
   }
 
   function setMode(showPending) {
+    clearTimeout(elapsedTimer);
     pending = showPending;
     projects.setAttribute("aria-pressed", String(!pending));
     conversations.setAttribute("aria-pressed", String(pending));
@@ -191,6 +237,7 @@ export function bindWorkspaceSwitch(trigger, dialog, ordered, allowed, select) {
   };
   dialog.onclose = () => {
     if (dialog.open) return;
+    clearTimeout(elapsedTimer);
     list.replaceChildren();
     origin = matches = undefined;
   };

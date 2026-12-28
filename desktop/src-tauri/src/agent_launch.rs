@@ -29,6 +29,7 @@ const CLAUDE_OWNER: &str = "BURIM_CLAUDE_OWNER";
 const ZDOTDIR: &str = "BURIM_USER_ZDOTDIR";
 
 pub(super) struct Runtime {
+    pub(super) usage: Option<std::os::unix::net::UnixDatagram>,
     directory: TempDir,
     executable: PathBuf,
 }
@@ -46,6 +47,7 @@ impl Runtime {
             include_str!("agent_startup.zsh"),
         )?;
         Ok(Self {
+            usage: crate::usage::socket(directory.path()),
             directory,
             executable: env::current_exe()?.canonicalize()?,
         })
@@ -1157,12 +1159,17 @@ fn clear_live_claude(session_id: &str) -> Option<()> {
     Some(())
 }
 
-fn claude_settings() -> String {
+fn claude_settings(usage: bool) -> String {
     let update = serde_json::json!([{
         "hooks":[{"type":"command","command":"\"$BURIM_AGENT_HELPER\" --burim-claude-session","timeout":3}]
     }]);
-    serde_json::json!({"hooks":{"SessionStart":update,"UserPromptSubmit":update,"Stop":update,"SessionEnd":update}})
-        .to_string()
+    let mut settings = serde_json::json!({"hooks":{"SessionStart":update,"UserPromptSubmit":update,"Stop":update,"SessionEnd":update}});
+    if usage {
+        settings["statusLine"] = serde_json::json!({
+            "type":"command","command":"\"$BURIM_AGENT_HELPER\" --burim-claude-usage"
+        });
+    }
+    settings.to_string()
 }
 
 fn confirm_install(candidate: &Candidate) -> io::Result<()> {
@@ -1208,23 +1215,37 @@ fn configure_resume(
             let Some(mut resume) = read_record::<Resume>(root, cwd, agent) else {
                 return Ok(());
             };
+            let localized = |err: Text| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    err.render(crate::language::Language::load().locale()),
+                )
+            };
             if resume.cwd() != cwd || !resume.same_profile() {
-                return Err(missing());
+                return Err(localized(
+                    Message::new("workspace_restore.codex_scope_changed").into(),
+                ));
             }
-            let candidate = Candidate::at(program, projects).ok_or_else(missing)?;
-            resume.resolve_update(root, projects, Some(program));
+            let candidate = Candidate::at(program, projects).ok_or_else(|| {
+                localized(Message::new("workspace_restore.codex_not_found").into())
+            })?;
+            resume
+                .resolve_update(root, projects, Some(program))
+                .map_err(localized)?;
             let saved = match resume.command(root) {
                 Ok(saved) if Path::new(&saved.get_argv()[0]) == candidate.executable() => saved,
                 _ if resume.id.is_some() => {
                     confirm_install(&candidate)?;
                     resume
                         .retry_command(root, projects, &candidate)
-                        .map_err(|_| missing())?
+                        .map_err(localized)?
                 }
                 _ => return Err(missing()),
             };
             if !candidate.is_current() {
-                return Err(missing());
+                return Err(localized(
+                    Message::new("workspace_restore.codex_candidate_changed").into(),
+                ));
             }
             command.args(&saved.get_argv()[1..]);
         }
@@ -1307,14 +1328,16 @@ fn run_agent(
                 return Err(io::Error::from(io::ErrorKind::InvalidData));
             }
             command.env(CLAUDE_INSTALL, encoded);
-            command.args(["--settings", &claude_settings()]);
+            let mut usage = false;
             if let Ok(terminal) = env::var(TERMINAL).unwrap_or_default().parse()
                 && let Ok(pid) = i32::try_from(std::process::id())
                 && unsafe { libc::getpgrp() } == pid
             {
                 command.env(CLAUDE_OWNER, pid.to_string());
                 live = Some(live_path(&runtime, terminal, pid));
+                usage = crate::usage::enable(&runtime, terminal, pid, &cwd);
             }
+            command.args(["--settings", &claude_settings(usage)]);
         }
         lease
     } else {
@@ -1360,6 +1383,16 @@ pub(super) fn handle_args() -> Option<i32> {
                     Some(127)
                 }
             }
+        }
+        "--burim-claude-usage" => {
+            if let (Some(runtime), Some(terminal), Some(group)) = (
+                env::var_os(RUNTIME),
+                env::var(TERMINAL).ok().and_then(|s| s.parse().ok()),
+                env::var(CLAUDE_OWNER).ok().and_then(|s| s.parse().ok()),
+            ) {
+                crate::usage::status(Path::new(&runtime), terminal, group);
+            }
+            Some(0)
         }
         "--burim-claude-session" => {
             claude_hook();

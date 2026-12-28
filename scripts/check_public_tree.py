@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 ROOT_FILES = {
-    ".gitignore", "Cargo.toml", "Cargo.lock", "README.md", "README.ko.md",
+    ".gitignore", "Cargo.toml", "Cargo.lock", "README.md", "README.ko.md", "HISTORY.md",
     "LICENSE", "THIRD_PARTY_LICENSES.txt", "run.sh",
 }
 TERMINAL_STARTUP = "desktop/src-tauri/src/agent_startup.zsh"
@@ -20,7 +20,7 @@ EXTENSIONS = {
     ".md", ".sh", ".py", ".txt", ".yml", ".yaml",
 }
 REQUIRED = {
-    "README.md", "README.ko.md", "LICENSE", "THIRD_PARTY_LICENSES.txt", "Cargo.lock",
+    "README.md", "README.ko.md", "HISTORY.md", "LICENSE", "THIRD_PARTY_LICENSES.txt", "Cargo.lock",
     "desktop/package-lock.json", "desktop/src-tauri/Cargo.lock",
     "desktop/src/controls.js", "desktop/src/file-dialogs.js",
     "desktop/src/skill-diagnostics.js", "desktop/src/skill-diagnostics.test.js",

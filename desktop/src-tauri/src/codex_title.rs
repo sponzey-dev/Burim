@@ -126,15 +126,7 @@ fn rename_in(
     started: Option<u64>,
     before_write: impl FnOnce(&Path, Option<&str>) -> bool,
 ) -> io::Result<String> {
-    let mut client = Client::start(executable, home)?;
-    client.request(
-        1,
-        "initialize",
-        json!({
-            "clientInfo": { "name": "sponzey_burim", "version": env!("CARGO_PKG_VERSION") }
-        }),
-    )?;
-    client.send(json!({"method": "initialized"}))?;
+    let mut client = connect(executable, home, None)?;
     let params = json!({ "threadId": id, "includeTurns": false });
     let thread = client.request(2, "thread/read", params.clone())?;
     let actual_project = thread["thread"]["cwd"]
@@ -168,7 +160,34 @@ fn rename_in(
         .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
+pub(super) fn limits(
+    executable: &Path,
+    home: &Path,
+    cancel: mpsc::Receiver<()>,
+) -> io::Result<Value> {
+    connect(executable, home, Some(cancel))?.request(2, "account/rateLimits/read", json!({}))
+}
+
+fn connect(
+    executable: &Path,
+    home: &Path,
+    cancel: Option<mpsc::Receiver<()>>,
+) -> io::Result<Client> {
+    let mut client = Client::start(executable, home)?;
+    client.cancel = cancel;
+    client.request(
+        1,
+        "initialize",
+        json!({
+            "clientInfo": { "name": "sponzey_burim", "version": env!("CARGO_PKG_VERSION") }
+        }),
+    )?;
+    client.send(json!({"method": "initialized"}))?;
+    Ok(client)
+}
+
 struct Client {
+    cancel: Option<mpsc::Receiver<()>>,
     child: Child,
     input: ChildStdin,
     output: mpsc::Receiver<Value>,
@@ -198,6 +217,7 @@ impl Client {
             }
         });
         Ok(Self {
+            cancel: None,
             child,
             input,
             output,
@@ -216,13 +236,23 @@ impl Client {
             if remaining.is_zero() {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            let mut message = self
-                .output
-                .recv_timeout(remaining)
-                .map_err(|error| match error {
-                    mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut,
-                    mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::UnexpectedEof,
-                })?;
+            if let Some(cancel) = &self.cancel {
+                if cancel.try_recv() != Err(mpsc::TryRecvError::Empty) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+            }
+            let wait = if self.cancel.is_some() {
+                remaining.min(Duration::from_millis(200))
+            } else {
+                remaining
+            };
+            let mut message = match self.output.recv_timeout(wait) {
+                Ok(value) => value,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+            };
             if message["id"].as_u64() != Some(id) || message.get("method").is_some() {
                 continue;
             }

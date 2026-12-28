@@ -254,16 +254,23 @@ impl Resume {
         root: &Path,
         projects: &[PathBuf],
         program: Option<&Path>,
-    ) {
-        if !self.needs_confirmation(root) || self.home.is_none() {
-            return;
+    ) -> Result<(), Text> {
+        if !self.needs_confirmation(root) {
+            return Ok(());
+        }
+        // Approving a different binary cannot repair a missing rollout.
+        if !self.verified_source(root, projects) {
+            return Err(Message::new("workspace_restore.codex_source_missing").into());
+        }
+        if self.home.is_none() {
+            return Ok(());
         }
         let launcher = match self.launcher.as_deref() {
             Some(path) => path,
             None if self.executable.starts_with("/opt/homebrew/Caskroom/codex") => {
                 Path::new("/opt/homebrew/bin/codex")
             }
-            None => return,
+            None => return Ok(()),
         };
         let old = Candidate {
             launcher: launcher.to_owned(),
@@ -271,16 +278,16 @@ impl Resume {
             installation: self.installation.clone(),
         };
         let Some(next) = Candidate::at(program.unwrap_or(launcher), projects) else {
-            return;
+            return Ok(());
         };
         if next.executable.file_name() == Some(OsStr::new("codex"))
-            && self.verified_source(root, projects)
             && old.accepts(&next, |bin| {
                 bin.signed_by(crate::agent_launch::Agent::Codex)
             })
         {
             self.adopt(next);
         }
+        Ok(())
     }
 
     pub(super) fn needs_confirmation(&self, workspace: &Path) -> bool {
@@ -305,7 +312,7 @@ impl Resume {
     ) -> Result<CommandBuilder, Text> {
         self.validate_scope(workspace)?;
         if !self.verified_source(workspace, projects) {
-            return Err(Message::new("agent_menu.conversation_missing").into());
+            return Err(Message::new("workspace_restore.codex_source_missing").into());
         }
         if Candidate::find(projects).as_ref() != Some(confirmed) {
             return Err(Message::new("workspace_restore.codex_candidate_changed").into());
@@ -541,7 +548,7 @@ impl Owner {
     }
 }
 
-fn executable_path(pid: i32) -> Option<PathBuf> {
+pub(super) fn executable_path(pid: i32) -> Option<PathBuf> {
     let mut buffer = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // proc_pidpath writes a NUL-terminated path into the supplied buffer.
     if unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) } <= 0 {

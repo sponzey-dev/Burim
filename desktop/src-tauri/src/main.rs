@@ -18,6 +18,7 @@ mod codex;
 mod codex_history;
 mod codex_resume;
 mod codex_title;
+mod usage;
 mod conversation_recovery;
 mod editor;
 mod tree;
@@ -425,6 +426,7 @@ fn activity_for_display(desktop: &Desktop) -> Result<external_cli::Activity, Tex
 }
 
 fn observe_external(app: AppHandle) -> Sender<()> {
+    let mut usage = usage::Monitor::default();
     let mut titles = codex_title::titles();
     watch::observe(move || {
         let current_titles = codex_title::titles();
@@ -450,8 +452,11 @@ fn observe_external(app: AppHandle) -> Sender<()> {
             internal,
             runtime.as_deref().and_then(Option::as_ref),
         );
-        drop(runtime);
+        let active = usage::Active::scan(&workspaces);
         drop(workspaces);
+        usage.receive(runtime.as_deref().and_then(Option::as_ref).and_then(|r| r.usage.as_ref()));
+        drop(runtime);
+        usage.update(&app, active);
         if changed || names_changed {
             let _ = app.emit("external-activity-changed", ());
         }
@@ -1079,6 +1084,7 @@ struct TerminalStart {
     codex: bool,
     agent: bool,
     retry: bool,
+    source_missing: bool,
 }
 
 #[derive(Deserialize)]
@@ -1582,6 +1588,7 @@ fn start_terminal(
     let folder = workspaces.folder_mut(id)?;
     let path = project_path::project_directory(&folder.path)?;
     let runtime = desktop.agent_launch.lock().map_err(message)?;
+    let mut source_missing = false;
     let mut pending_codex = previous
         .and_then(|id| folder.shells.get(&id))
         .and_then(|shell| shell.pending_codex.clone());
@@ -1618,7 +1625,7 @@ fn start_terminal(
                 return Err(Message::new("agent_menu.conversation_opened").into());
             }
             if let Conversation::Codex(codex) = &mut conversation {
-                codex.resolve_update(&path, &paths, None);
+                codex.resolve_update(&path, &paths, None)?;
             }
             match conversation {
                 Conversation::Codex(codex) if codex.needs_confirmation(&path) => {
@@ -1658,7 +1665,9 @@ fn start_terminal(
             Some(Agent::Codex),
         )
     } else if let Some(mut codex) = codex {
-        codex.resolve_update(&path, &paths, None);
+        // Preserve the pending tab across another quit even if the rollout
+        // cannot be read. Installing a different binary cannot fix that.
+        source_missing = codex.resolve_update(&path, &paths, None).is_err();
         if codex.needs_confirmation(&path) {
             pending_codex = Some(codex);
             (shell_command(&path), None)
@@ -1700,7 +1709,8 @@ fn start_terminal(
         terminal,
         codex: running_agent == Some(Agent::Codex),
         agent: running_agent.is_some(),
-        retry,
+        retry: retry && !source_missing,
+        source_missing,
     })
 }
 
@@ -2736,6 +2746,7 @@ fn main() {
             update::update_check,
             update::update_open_release,
             notifications::publish_agent_notifications,
+            usage::refresh_agent_usage,
             notifications::agent_notification_permission,
             notifications::notification_clicks,
             notifications::restore_notification_window,

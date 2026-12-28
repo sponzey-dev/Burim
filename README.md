@@ -6,7 +6,7 @@ Sponzey Burim is a macOS workspace for developers who use AI coding agents acros
 
 ## Install on macOS
 
-**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.2.2_macos_arm64.dmg` and `SHA256SUMS` from the [v0.2.2 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.2.2).
+**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.3.0_macos_arm64.dmg` and `SHA256SUMS` from the [v0.3.0 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.3.0).
 
 This release uses an ad hoc signature and has no Apple notarization or verified Developer ID. macOS may block the first launch. Managed Macs can prohibit an exception.
 
@@ -26,7 +26,9 @@ This release uses an ad hoc signature and has no Apple notarization or verified 
 
 **Search open workspaces.** Click the magnifier beside **Workspaces** and type a project name or path. Choose a result with the arrow keys and Enter, click it, or press Esc to cancel. Use the pin beside a result to keep it at the top of searches. Pinned workspaces appear first, with each group sorted by recent use. Your sidebar order stays the same.
 
-**Needs attention.** In workspace search, choose **Needs attention** to see requests for input followed by unread completions, including those in collapsed workspaces. Search by workspace name, path, conversation name, or agent. Click a row or use the arrow keys and Enter to open that terminal.
+**Needs attention.** In workspace search, choose **Needs attention** to see requests for input followed by unread completions, including those in collapsed workspaces. This view lists the oldest requests first and shows how long each has waited since Burim detected it. Search by workspace name, path, conversation name, or agent. Click a row or use the arrow keys and Enter to open that terminal.
+
+**Agent usage.** The right side of the title bar shows the percentage of each active service limit used. Click the summary or the gauge icon in narrow windows to see each period, reset time, and last check. A dash means the current value is unavailable. Burim preserves an existing Claude Code status line. In supported sessions without one, usage may appear after the first response.
 
 **Check agent status.** Click the arrow beside a workspace to collapse its agents. The clock shows how many are working, the speech bubble shows how many need input, and the checkmark shows unread completions. Click a count to open a single match or choose from several. Viewing a completed tab clears only its own marker. Opening a request never sends a reply or an approval.
 
@@ -92,6 +94,8 @@ When you open a script without a file extension, Burim checks its first line for
 
 **Review work.** When Burim sees a task start and finish normally in an embedded Codex terminal, the agent row shows an **overlapping documents icon and a changed file count**. Click it or focus it and press Enter to review changes during that task. `…` means preparing, `*` marks partial results, and `!` indicates a failed comparison. Opening the comparison or a file leaves the reply unread. After reading the reply in the terminal, you can still reopen the result until the next task starts or the record expires.
 
+For unread replies, open **Workspaces → Search → Needs attention**. Choose the review icon on the right to inspect that task’s changes, or select the conversation name to read the reply in the terminal.
+
 **Manual comparisons and history.** Manual comparisons also work with Claude Code or when task signals are missing. To choose your own interval, click ▶ (Compare from now) beside **Workspace files**. Begin work once the hourglass becomes a square. Click ■ (Finish comparison) to compare the two versions on disk side by side. Use the clock icon (Review changes during work) to switch between intervals and files. Concurrent edits by other tools are included. Line totals exclude files with missing baselines, binary content or exceeded limits. Closing the workspace clears its comparisons.
 
 Expand **Workspace files → Recent changes** to see up to 100 paths in the current project, most recently detected first. In projects without Git, a mint dot marks these files in the tree. Click a path to open its source or the two-document icon on the right to review its current Git changes. You can review a deleted file if Git still has a comparison for it.
@@ -126,6 +130,8 @@ For an older saved tab with a pending name but no ID, Burim can restore the exis
 
 Turn on **Needs input only** using the funnel icon beside **Workspaces** to find Codex or Claude Code sessions waiting for a reply or approval across open projects. Select an entry to open its terminal. When Burim can identify the request, the Codex row and its notification show **Answer needed** for questions or **Approval needed** for permissions. Both use the existing input notification setting. A question in ordinary chat text alone does not trigger an alert.
 
+Burim also recognizes a collapsed Codex question when the question count and `⇧← to answer` appear together. Elapsed time alone does not trigger another alert. When the control disappears, Burim clears requests detected only from the screen.
+
 Exiting a terminal’s main shell closes its tab. Exiting an agent or a nested shell returns you to the main shell in the same tab.
 
 A project’s **⋯** menu can continue its last recorded Codex or Claude Code conversation from the project root or a subfolder, in its original working directory. If it’s already running in Burim, the menu selects that terminal. Choose **New Codex conversation** or **New Claude Code conversation** to start in a separate tab.
@@ -142,138 +148,27 @@ After a Codex or Claude Code update, Burim resumes directly when it can verify t
 
 Run `codex` or `claude` without arguments in Burim’s built-in zsh to continue the last conversation Burim recorded for that directory. If the same agent is already running in the project, the new launch starts a separate conversation. Use `command codex` or `command claude` to explicitly start fresh.
 
+Burim checks both `.jsonl` and compressed `.jsonl.zst` Codex conversations. After a verified update from the same installation path, Burim resumes directly when the profile, folder, and conversation match. If the transcript cannot be verified, Burim keeps the saved link.
+
 **Skills.** Use **Global Skills** or **Project skills…** to open the relevant scope. Create or import skills in the **Main Repository**, install them for Codex or Claude Code by copy or symbolic link, and review diagnostics and backups.
 
 **Profiles and plugins.** Personal and Work keep separate repositories, recent folders, and plugin settings. Use **Plugins** to register a trusted local package such as the [project tags example](plugins/project-tags/README.md).
 
 ## Release history
 
-### [v0.2.2](https://github.com/sponzey-dev/Burim/releases/tag/v0.2.2)
+### [v0.3.0](https://github.com/sponzey-dev/Burim/releases/tag/v0.3.0)
 
-- Choose **Needs attention** in workspace search to see requests for input before unread completions across all open projects. If a request changes while you browse, Burim asks you to select again.
-- Fixed file links in agent output that included this Mac’s hostname. Terminal and Markdown links now handle paths with spaces and parentheses more reliably, including links that wrap across terminal lines.
-- The sidebar shows status counts beside each workspace name. Similar names keep their distinguishing characters when space is tight, and conversations with the same name show their terminal numbers. Hover to see the full details.
+- The macOS title bar shows the percentage of each service’s limit you’ve used. Click for reset times and the last update. Burim keeps custom Claude Code status lines intact and shows a dash when usage is unavailable.
+- **Needs attention** lists input requests in the order Burim first saw them and shows how long each has waited. Collapsed Codex questions appear while the question count and answer shortcut are visible.
+- Review changed files directly from an unread completion in **Needs attention**. The answer stays unread until you open the terminal.
+- Resume Codex conversations stored in compressed `.jsonl.zst` files. After a verified update, Burim checks the profile, folder and conversation before resuming. If it cannot verify the record, it keeps the saved connection without repeatedly asking you to confirm the installation.
 
-### [v0.2.1](https://github.com/sponzey-dev/Burim/releases/tag/v0.2.1)
+### Earlier releases
 
-- Review a completed Codex task from its agent row. The file count opens the changes recorded during that task, even when two tasks overlap. Reviewing files keeps the terminal reply unread.
-- See counts for running agents, input requests and unread replies even when a workspace is collapsed. Filter by requests or unread replies and choose which agent to open.
-- Search open workspaces by name or path and pin favorites without changing sidebar order. Burim restores pins and collapsed groups after a normal quit.
-- Switch between recent tabs across workspaces with **Control+Tab**. Release Control to open a tab or press **Esc** to cancel.
-- When a Codex permission change such as Full Access interrupts conversation tracking, Burim shows the last known title while it checks the connection. Link warnings now dismiss automatically after five seconds.
+- **v0.2.x** grouped agents under their workspaces, added workspace search and pinning, and brought pending requests and unread answers into one list.
+- **v0.1.x** added split workspaces and tabs, conversation search and resume, syntax highlighting, Git comparisons and recovery of unsaved edits.
 
-### [v0.2.0](https://github.com/sponzey-dev/Burim/releases/tag/v0.2.0)
-
-- Codex and Claude Code can resume a saved conversation after a verified update at the same installation path. If Burim cannot verify the installation, you can review the executable path before continuing. Cancelling keeps your saved connection.
-- Each workspace now lists its agents, conversation names and status directly below its name. Use the funnel icon beside **Workspaces** to show only agents waiting for a reply or approval.
-- Drag a workspace name up or down to move it together with its agents. Burim remembers the order after a normal quit and keeps your split layout and active tab in place.
-- Fixed a case where an unsaved draft could be temporarily missing from recovery while a terminal was starting.
-
-### [v0.1.9](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.9)
-
-- When you open or restore a project, **Recent conversations** includes local conversations from your current Codex profile. If Burim has no saved connection, continuing the last conversation resumes a single verified candidate with a source file or lets you choose among multiple candidates.
-- Press **⌘⇧P** to search saved conversations and local Codex conversations across open projects, including by ID suffix. Your selection stays in place as results arrive. Choosing an open conversation takes you to its existing tab.
-- Conversations without an original file appear as **Record only · Try resuming**. Burim waits for you to select one and keeps your previous connection if Codex declines to resume it.
-
-### [v0.1.8](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.8)
-
-- Markdown previews now refresh when a local picture changes, even if the document text stays the same. Returning to a hidden workspace also refreshes open files without overwriting your edits.
-- Use **Refresh current file** in the document toolbar to recheck one tab. Images and PDFs update in place. If a replacement PDF has fewer pages, the viewer moves to the last available page when needed.
-- Right-click the terminal to see available editing commands and shortcuts. Use the arrow keys and Enter to choose a command or Esc to return to the input. Codex selections work in narrow panes with a hidden footer.
-- Type immediately after switching tabs or panes. A delayed focus change no longer interrupts a search you just started.
-
-### [v0.1.7](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.7)
-
-- Drag tab labels left or right to reorder them. Hold near either end to scroll, or middle-click anywhere on a tab to close it. Pinned tabs stay at the front.
-- Cut selected text in a Codex prompt with **⌘X**. Burim keeps your input if copying fails or the selection changes. Collapsed pastes, attachments and terminal output are excluded.
-- Open Git comparisons from the file tree’s status letters or **Recent changes**. Switch between unified and side-by-side views, see syntax colors, inline changes and line counts, and jump between changes or files in the same group.
-- Use the icons beside **Workspace files** to create files and folders, start or finish a comparison and review changes. Narrow sidebars put additional tools in **⋯**.
-- Burim reconnects verified Codex conversations more reliably when several tabs share a folder. Selecting a confirmed open Codex or Claude Code conversation in **Find missing conversations** restores its record and focuses the existing tab.
-
-### [v0.1.6](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.6)
-
-- After an unexpected quit, recover unsaved files and cursor positions from **Recover unsaved changes**. Temporary copies are local to your Mac user account and can include sensitive text such as `.env`. Changes since the last successful copy may be missing.
-- When you and an agent edit the same file, press **⌘S** to compare changes by line. Preview edits to separate lines together, resolve overlaps individually, and confirm the result before saving.
-- Review file changes side by side for a time interval you choose or for a task whose start and end Codex reports. Changes from other tools during that interval can also appear.
-- Click file paths and web links in terminal output. Open images and PDFs in read-only tabs and preview SVG, CSV, and JSON edits. Copy visible Codex prompt selections with **⌘C**.
-- Drag projects and files to pane edges to split the view. Pin tabs, close other saved files in a pane, or press **⌘⇧T** to reopen a closed file. Use the path above the editor to navigate folders and return to earlier edit positions.
-- Right-click menus open at the pointer and stay inside the window.
-
-### [v0.1.5](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.5)
-
-- Right-click a file, folder, or blank space in **Workspace files** to create files and folders. Rename items or use **Cut**, **Copy**, and **Paste** within the same project. Copies use the saved version on disk.
-- Renaming or moving a folder keeps open drafts attached to their new paths. **Move to Trash** asks for confirmation and stops if the item or a file inside it has unsaved edits.
-- Copy absolute or project-relative paths, reveal folders in Finder, or open a new terminal in the selected directory without interrupting a running shell.
-
-### [v0.1.4](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.4)
-
-- View projects side by side and split terminals and files within each project. Double-click a tab to maximize its pane, move between panes with **⌘⌥ + arrow keys**, or distribute space evenly. Burim restores both levels of the layout after a normal restart.
-- Expand **Workspace files → Recent changes** to find up to 100 paths per open local project, including changes made while the project was hidden. Use the diff icon on the right to compare staged and unstaged changes separately. Closing the project clears its list.
-- Open files refresh when they change on disk. Unsaved edits stay in the editor so you can compare versions when saving. Right-click a file to reveal it in Finder.
-- Navigate code with line numbers, **⌃G**, folding, and syntax highlighting for Python, shell scripts, and other languages. Burim also recognizes Python and shell scripts without extensions from their first line.
-- Find missing Codex and Claude Code conversations in local history. Check the link status in **Agents** and reconnect a resumed Codex conversation to its tab. Identifiable Codex questions and permission requests now have distinct labels.
-- Burim remembers sidebar sizing. Use **×** on a workspace row to close that project directly.
-
-### [v0.1.3](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.3)
-
-- Codex conversations share the same title in Burim and the `codex resume` list when both use the same local Codex profile. Renaming from the Agents sidebar, the terminal tab, or Recent conversations updates the title in Codex. Titles changed in Codex appear in Burim.
-- Previously saved Burim names are available in the name editor. Save one to make it the shared title.
-
-### [v0.1.2](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.2)
-
-- Press **⌘F** in a terminal or agent tab to find output on screen and in the scrollback. Move between matches and return to the same terminal with **Esc**.
-- Press **⌘P** to open a file by name or relative path in the selected project. Search saved file contents from **Workspace files** or find and replace text in the active editor, with undo available before saving.
-- Markdown opens in **Source**. Switch to **Preview** to see your edits. Change the editor font and size in **⌘,** settings.
-- Press **⌘⇧P** to find saved conversations and local Codex conversations across open projects. Search by name or agent in **Recent conversations**, edit names directly, and pin conversations you want at the top.
-- Name terminal tabs to distinguish shells. Named conversations appear on their tabs and in **Agents**, where you can also rename them. The sidebar marks the active agent and can filter to sessions that need input.
-- Agent launch messages stay with the project or terminal that issued them.
-
-### [v0.1.1](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.1)
-
-- Use the project’s **⋯ → Recent conversations** to reopen an earlier Codex or Claude Code conversation. Add, change, or remove names to distinguish your conversations, including after restarting Burim.
-- Markdown files open in **Preview**. Choose **Source** to edit, then return to the preview to see your changes before saving.
-- **Workspace files** updates when files are created, renamed, moved, or deleted in the selected local project. Use the **Refresh workspace files** button to reread the tree on demand.
-
-### [v0.1.0](https://github.com/sponzey-dev/Burim/releases/tag/v0.1.0)
-
-- Use the project’s **⋯** menu to resume its last Codex or Claude Code conversation or start a new one in a separate terminal. If the saved conversation is already open in Burim, the menu switches to its tab.
-- Running `codex` or `claude` without arguments in Burim’s built-in zsh can continue the last conversation recorded for that directory. A second instance of the same agent in the project starts a new conversation.
-- After a normal quit, a Codex conversation with a verified ID reopens in its original tab. If the Codex executable changed, review its new path before resuming the saved conversation in that tab.
-- Exiting a terminal’s main shell closes its tab. Exiting an agent or a nested shell returns to the main shell in the same tab.
-- Compatible Codex versions report when they need input. Burim can display those alerts while the app is in use. Configure input and completion alerts separately under **Agent Notifications…**.
-- **⌘A** selects the input in the Codex prompt, including text composed with the macOS input method.
-
-### [v0.0.6](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.6)
-
-- Updated the macOS app version and release metadata to 0.0.6.
-
-### [v0.0.5](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.5)
-
-- Burim reopens projects and their terminal and file tabs after a normal quit. It restores the last selection and any unsaved edits you chose to keep. Restored terminals start fresh shells in their project folders.
-- Double-click the blank space next to the top tabs to open and focus a terminal in the selected project.
-- Receive macOS notifications when Codex or Claude Code needs input or finishes. The Dock badge counts pending input requests.
-- Resize the sidebar and its sections. The file explorer shows folder levels and file types, and the title bar matches the dark workspace.
-- Check for updates from the app menu. When a new version is available, a sidebar icon opens its release notes and download page link.
-
-### [v0.0.4](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.4)
-
-- The macOS **Agents** sidebar groups Codex and Claude Code sessions across all open projects. Start agents in a workspace terminal and click their entries to return. **Blocked** marks a session that needs input. **Done** stays visible until you return to that terminal.
-- **⌘←** and **⌘→** move to the start and end of the line in the macOS terminal while preserving text composed with an input method. The terminal dashboard shows an editing cursor and supports editing and pasting at the cursor in prompts.
-- Sidebar section arrows show whether a section is expanded. **About Sponzey Burim** in the app menu shows the installed version and links to the website and GitHub.
-
-### [v0.0.3](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.3)
-
-- The sidebar selects a project. The top tab row shows its open terminals, files, and conversations, and each project can keep multiple numbered shells.
-- The sidebar shows project files and agent status. **Project skills…** opens a separate window for the selected project. Smaller windows keep the active tab and terminal’s bottom row accessible.
-
-### [v0.0.2](https://github.com/sponzey-dev/Burim/releases/tag/v0.0.2)
-
-- Choose Korean, English, or System Default from the app menu. The macOS app and terminal dashboard share the setting and apply it while workspaces are open.
-- The release introduced a new app icon.
-
-### [v0.0.1](https://github.com/sponzey-dev/Burim/releases/tag/v.0.0.1)
-
-- The first Apple Silicon release brought folder tabs, an integrated terminal, text editing, Codex questions and approvals, skill management, and local plugins into one window.
+[Full release history from the first version](HISTORY.md#english)
 
 ## Build from source
 

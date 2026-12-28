@@ -26,6 +26,8 @@ class ReleaseNotesTest(unittest.TestCase):
             self.assertIn(f"- {summary}", body)
             self.assertIn("- 새 기능", body)
             self.assertIn(f"Burim_{version}_macos_arm64.dmg", body)
+            for section in ("english", "한국어"):
+                self.assertIn(f"https://github.com/sponzey-dev/Burim/blob/{tag}/HISTORY.md#{section}", body)
             self.assertNotIn("Previous changes", body)
 
     def test_each_language_requires_nonempty_notes_for_the_exact_tag(self):

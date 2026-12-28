@@ -620,6 +620,15 @@ summary { cursor: pointer; }
 #workspace-results small { display: block; color: #afbec4; margin-top: 3px; }
 #workspace-results button:hover { background: #ffffff0d; }
 #workspace-results .file-tool { display: grid; place-items: center; color: #afbec4; }
+#workspace-results .agent-review {
+  display: flex; align-items: center; justify-content: center; gap: 3px;
+  width: auto; min-width: 46px; padding: 0 6px; color: #99dfd3;
+  font-size: 12px; font-variant-numeric: tabular-nums; background: #85e2ca0c;
+}
+#workspace-results .agent-review:is([data-result=partial],[data-result=failed]) { color: #ffc7ab; }
+#workspace-results .agent-review[data-result=empty] { color: #afbec4; }
+#workspace-results .agent-review:enabled:hover { background: #85e2ca20; }
+#workspace-results .agent-review:focus-visible { outline: 2px solid #85e2ca; }
 #workspace-results button[aria-pressed=true] svg { color: #85e2ca; fill: currentColor; }
 :is(#quick-open, #conversation-quick-open) {
   inset: min(10dvh, 72px) 0 auto; margin: 0 auto; width: min(540px, calc(100vw - 24px));

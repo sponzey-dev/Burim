@@ -34,13 +34,13 @@ def release_notes(tag, repo, english, korean):
 
 {english_changes}
 
-Download **{asset}** and **SHA256SUMS**. This release is for Apple Silicon and uses an ad hoc signature without Apple notarization. Review the first-launch steps in the [English README](https://github.com/{repo}/blob/{tag}/README.md).
+Download **{asset}** and **SHA256SUMS**. This release is for Apple Silicon and uses an ad hoc signature without Apple notarization. Review the first-launch steps in the [English README](https://github.com/{repo}/blob/{tag}/README.md). [Full release history](https://github.com/{repo}/blob/{tag}/HISTORY.md#english)
 
 ## 한국어
 
 {korean_changes}
 
-Apple Silicon Mac에서 **{asset}**과 **SHA256SUMS**를 내려받으세요. Apple 공증이 없는 배포본입니다. 첫 실행 절차는 [한국어 README](https://github.com/{repo}/blob/{tag}/README.ko.md)에서 확인하세요.
+Apple Silicon Mac에서 **{asset}**과 **SHA256SUMS**를 내려받으세요. Apple 공증이 없는 배포본입니다. 첫 실행 절차는 [한국어 README](https://github.com/{repo}/blob/{tag}/README.ko.md)에서 확인하세요. [전체 변경 내역](https://github.com/{repo}/blob/{tag}/HISTORY.md#한국어)
 """
 
 

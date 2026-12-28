@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createAgentNotifications } from "./agent-notifications.js";
+import { advanceAgentState, createCodexStatus, inspectScreen } from "./agent-state.js";
 
 test("notification snapshots preserve event identity, scope, settings, and waiting count", () => {
   const controls = new Map();
@@ -123,6 +124,20 @@ test("notification snapshots preserve event identity, scope, settings, and waiti
     reopened.sync([], 0);
     assert.deepEqual(writes.at(-1).live, []);
     assert.equal(writes.at(-1).waiting, 0);
+    const codex = createCodexStatus();
+    const paint = lines => {
+      a.item.agentStatus = advanceAgentState(a.item.agentStatus, codex.fromScreen(inspectScreen("Codex",lines)), false);
+      notifications.sync([a],Number(a.item.agentStatus.state === "blocked"));
+      return writes.at(-1);
+    };
+    const questionAt = seconds => paint(["? 1 question · " + seconds + "s","⇧← to answer"]);
+    const queued = questionAt(13);
+    assert.equal(queued.events[0].body,"An answer is needed.");
+    assert.equal(questionAt(32),queued);
+    assert.deepEqual(paint([]).events,[]);
+    assert.equal(writes.at(-1).waiting,0);
+    assert.equal(notifications.get(queued.events[0].id),undefined);
+    assert.notEqual(questionAt(1).events[0].id,queued.events[0].id);
   } finally {
     globalThis.document = previousDocument;
     if (previousStorage) Object.defineProperty(globalThis, "localStorage", previousStorage);

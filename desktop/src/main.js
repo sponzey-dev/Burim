@@ -32,7 +32,7 @@ import { setupSidebar } from "./sidebar-layout.js";
 import { agentLabels, sidebarLabels } from "./sidebar-labels.js";
 import { workspacePanes, surface, directionButtons, fits, revealPane, adjacentPane, bindWorkspaceDrag } from "./split-view.js";
 import { bindMiddleClickClose, closeSavedFiles, otherSavedFiles } from "./tab-strip.js";
-import { createWorkReview, reviewSummary } from "./work-review.js";
+import { createWorkReview, completedReview, renderReviewButton } from "./work-review.js";
 import { ClosedFiles, Locations } from "./navigation.js";
 import { tabSwitch, bindSwitchKeys, renderSwitch } from "./tab-switch.js";
 import { layout, move, put, remove, owner, togglePin, leaves, show, dismiss, displayRoot, equalize, toggleZoom } from "./split-layout.js";
@@ -1605,7 +1605,7 @@ async function recoverSave(workspace, item) {
 }
 
 function updateReviewButton(w, item, row, label) {
-  const run = w.review.completed(item);
+  const run = completedReview(w, item);
   let button = row.querySelector(".agent-review");
   if (!run) {
     button?.remove();
@@ -1615,23 +1615,12 @@ function updateReviewButton(w, item, row, label) {
   if (button?.dataset.key !== String(key)) {
     button?.remove();
     button = document.createElement("button");
-    button.className = "agent-review";
-    button.type = "button";
-    button.dataset.key = String(key);
-    fileTool(button, "diff", label);
-    button.append(document.createElement("b"));
-    button.onkeydown = activateOnEnter;
     button.onclick = () => {
       if (canOpenFolder() && workspaces.get(w.id) === w) w.review.openCompleted(item, key);
     };
     row.firstElementChild.after(button);
   }
-  const { state, count } = reviewSummary(run);
-  button.dataset.result = state;
-  button.disabled = state === "loading";
-  button.lastChild.textContent = button.disabled ? "…" : state === "failed" ? "!" : String(count);
-  const hint = count == null ? t(button.disabled ? "git.loading" : "review.failed") : t("review.inspect", {count});
-  describeButton(button, [label, hint, state === "partial" && t("review.partial")].filter(Boolean).join(" · "));
+  renderReviewButton(button, run, label);
 }
 
 function renderAgents(refreshBadge = false) {

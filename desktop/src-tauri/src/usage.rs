@@ -1,0 +1,634 @@
+//! Only validated service windows cross into the title bar.
+use crate::codex_resume::Owner;
+use crate::{
+    agent_launch::Agent,
+    codex_resume::{Candidate, executable_path},
+    codex_title,
+    i18n::{Locale, Message},
+    watch,
+};
+use chrono::{DateTime, Local};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    io::{self, Read},
+    os::unix::net::UnixDatagram,
+    path::Path,
+};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Manager};
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+struct Report {
+    windows: Vec<Window>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Window {
+    limit: String,
+    minutes: Option<u64>,
+    used: Option<f64>,
+    reset: Option<i64>,
+}
+
+impl Report {
+    fn add(&mut self, limit: &str, minutes: Option<u64>, percent: &Value, reset: &Value) {
+        let used = percent.as_f64().filter(|n| (0.0..=100.0).contains(n));
+        let reset = reset
+            .as_i64()
+            .filter(|t| *t > 0 && DateTime::from_timestamp(*t, 0).is_some());
+        if used.is_none() && reset.is_none() {
+            return;
+        }
+        self.windows.push(Window {
+            limit: limit.into(),
+            minutes: minutes.filter(|m| *m > 0),
+            used,
+            reset,
+        });
+    }
+}
+
+fn codex(input: &Value) -> Report {
+    let mut report = Report::default();
+    let mut add = |name: &str, bucket: &Value| {
+        if name.len() > 64
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        {
+            return;
+        }
+        for field in ["primary", "secondary"] {
+            let v = &bucket[field];
+            report.add(
+                name,
+                v["windowDurationMins"].as_u64(),
+                &v["usedPercent"],
+                &v["resetsAt"],
+            );
+        }
+    };
+    let default = &input["rateLimits"];
+    let name = default["limitId"].as_str().unwrap_or("codex");
+    let groups = input["rateLimitsByLimitId"].as_object();
+    add(name, groups.and_then(|g| g.get(name)).unwrap_or(default));
+    if let Some(groups) = groups {
+        for (key, value) in groups {
+            if key != name {
+                add(key, value)
+            }
+        }
+    }
+    report
+}
+
+#[derive(Default)]
+struct Service {
+    report: Report,
+    checked: Option<i64>,
+    note: Option<&'static str>,
+}
+
+impl Service {
+    fn accept(&mut self, result: Option<Report>, now: i64) {
+        if let Some(mut report) = result {
+            report.windows.retain(|w| w.reset.is_none_or(|t| t > now));
+            self.report = report;
+            self.checked = Some(now);
+            self.note = self
+                .report
+                .windows
+                .is_empty()
+                .then_some("usage.unavailable");
+        } else {
+            self.note = Some(if self.checked.is_some() {
+                "usage.stale"
+            } else {
+                "usage.unavailable"
+            });
+        }
+    }
+    fn expired(&self, now: i64) -> bool {
+        self.report
+            .windows
+            .iter()
+            .any(|w| w.reset.is_some_and(|t| t <= now))
+    }
+    fn display(&self, name: &str, locale: Locale, now: i64) -> (String, String) {
+        let time = |t| {
+            DateTime::from_timestamp(t, 0)
+                .map(|d| d.with_timezone(&Local).format("%m/%d %H:%M").to_string())
+                .unwrap_or_default()
+        };
+        let mut lines = vec![name.to_string()];
+        let mut summary = None;
+        for w in &self.report.windows {
+            let period = match w.minutes {
+                Some(m) if m % 1440 == 0 => Message::new("usage.days")
+                    .with("n", (m / 1440).to_string())
+                    .render(locale),
+                Some(m) if m % 60 == 0 => Message::new("usage.hours")
+                    .with("n", (m / 60).to_string())
+                    .render(locale),
+                Some(m) => Message::new("usage.minutes")
+                    .with("n", m.to_string())
+                    .render(locale),
+                None => locale.text("usage.period_unknown").into(),
+            };
+            let label = if w.limit == "codex" || w.limit.is_empty() {
+                period
+            } else {
+                format!("{} · {period}", w.limit)
+            };
+            let expired = w.reset.is_some_and(|t| t <= now);
+            let pct = w
+                .used
+                .map(|p| format!("{p}%"))
+                .unwrap_or_else(|| "—".into());
+            if summary.is_none()
+                && self.note.is_none()
+                && !expired
+                && w.used.is_some()
+                && w.minutes.is_some()
+            {
+                summary = Some(format!("{name} {label} {pct}"));
+            }
+            let reset = if expired {
+                locale.text("usage.expired").into()
+            } else {
+                w.reset
+                    .map(|t| format!("{} {}", locale.text("usage.reset"), time(t)))
+                    .unwrap_or_else(|| locale.text("usage.no_reset").into())
+            };
+            lines.push(format!(
+                "{label}  {}   ·   {reset}",
+                if expired { "—" } else { &pct }
+            ));
+        }
+        if let Some(key) = self.note {
+            lines.push(locale.text(key).into());
+        }
+        if let Some(t) = self.checked {
+            lines.push(format!("{} {}", locale.text("usage.checked"), time(t)))
+        }
+        (
+            summary.unwrap_or_else(|| format!("{name} —")),
+            lines.join("\n"),
+        )
+    }
+}
+
+static REFRESH: AtomicBool = AtomicBool::new(false);
+extern "C" fn refresh() {
+    REFRESH.store(true, Ordering::Release);
+}
+
+#[tauri::command]
+pub(super) fn refresh_agent_usage() {
+    refresh()
+}
+
+#[derive(Default)]
+pub(super) struct Monitor {
+    claude: BTreeMap<u32, ClaudeSession>,
+    active: Vec<(i32, String)>,
+    codex: Service,
+    pending: Option<(mpsc::Sender<()>, mpsc::Receiver<Option<Report>>)>,
+    last_fetch: Option<Instant>,
+    requested: bool,
+    last_display: Option<(String, String)>,
+}
+
+impl Monitor {
+    fn observe_codex(&mut self, mut running: Vec<(i32, String)>, roots: Vec<PathBuf>, now: i64) {
+        self.requested |= REFRESH.swap(false, Ordering::AcqRel);
+        if running.is_empty() {
+            self.pending = None;
+            self.active.clear();
+            self.last_fetch = None;
+            self.requested = false;
+            self.codex = Service::default();
+            return;
+        }
+        running.sort();
+        let changed = self.active != running;
+        if changed {
+            let same = self.active.iter().any(|a| running.contains(a))
+                && self.codex.note != Some("usage.unavailable");
+            let home = codex_title::codex_home().ok();
+            let compatible = home.is_some()
+                && running
+                    .iter()
+                    .all(|(pid, _)| watch::codex_profile(*pid) == home);
+            if !same || !compatible {
+                self.pending = None;
+                self.codex = Service::default();
+                self.last_fetch = None
+            }
+            self.active = running;
+            if !compatible {
+                self.codex.accept(None, now);
+                self.last_fetch = Some(Instant::now());
+                return;
+            }
+        }
+        if let Some((_, rx)) = &self.pending {
+            match rx.try_recv() {
+                Ok(result) => self.codex.accept(result, now),
+                Err(mpsc::TryRecvError::Disconnected) => self.codex.accept(None, now),
+                _ => return,
+            }
+            self.pending = None;
+        }
+        let expired = self.codex.expired(now) && self.codex.note.is_none();
+        if self
+            .last_fetch
+            .is_some_and(|t| !self.requested && !expired || t.elapsed() < Duration::from_secs(5))
+        {
+            return;
+        }
+        self.requested = false;
+        self.last_fetch = Some(Instant::now());
+        let Some(home) = codex_title::codex_home().ok() else {
+            self.codex.accept(None, now);
+            return;
+        };
+        let Some(candidate) = Candidate::find(&roots) else {
+            self.codex.accept(None, now);
+            return;
+        };
+        let owners = self.active.clone();
+        let (cancel, stop) = mpsc::channel();
+        let (send, receive) = mpsc::channel();
+        self.pending = Some((cancel, receive));
+        if self.codex.checked.is_none() {
+            self.codex.note = Some("usage.loading")
+        }
+        let _ = std::thread::Builder::new()
+            .name("codex-usage".into())
+            .spawn(move || {
+                let allowed = owners.iter().all(|(pid, _)| {
+                    watch::codex_profile(*pid).as_ref() == Some(&home)
+                        && executable_path(*pid).as_deref() == Some(candidate.executable())
+                });
+                let result =
+                    if allowed && candidate.signed_by(Agent::Codex) && candidate.is_current() {
+                        codex_title::limits(candidate.executable(), &home, stop)
+                            .ok()
+                            .map(|data| codex(&data))
+                    } else {
+                        None
+                    };
+                let _ = send.send(result);
+            });
+    }
+}
+fn claude(input: &Value) -> Report {
+    let mut report = Report::default();
+    for (key, minutes) in [("five_hour", 300), ("seven_day", 10080)] {
+        let w = &input["rate_limits"][key];
+        report.add("", Some(minutes), &w["used_percentage"], &w["resets_at"]);
+    }
+    report
+}
+
+// Unknown or unreadable settings must never cause a status line override.
+fn status_line(path: &Path) -> Option<bool> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(false),
+        Ok(m) if m.is_file() && m.len() <= 1024 * 1024 => (),
+        _ => return None,
+    }
+    let v: Value = serde_json::from_reader(fs::File::open(path).ok()?.take(1024 * 1024)).ok()?;
+    Some(v.as_object()?.contains_key("statusLine"))
+}
+
+fn existing_line(cwd: &Path, config: &Path) -> Option<bool> {
+    let managed = Path::new("/Library/Application Support/ClaudeCode");
+    let mut files = vec![
+        config.join("settings.json"),
+        managed.join("managed-settings.json"),
+    ];
+    for dir in cwd.ancestors() {
+        files.push(dir.join(".claude/settings.json"));
+        files.push(dir.join(".claude/settings.local.json"));
+    }
+    let policies = managed.join("managed-settings.d");
+    if policies.try_exists().ok()? {
+        for entry in fs::read_dir(policies).ok()? {
+            let path = entry.ok()?.path();
+            if path.extension().is_some_and(|e| e == "json") {
+                files.push(path)
+            }
+        }
+    }
+    for file in files {
+        if status_line(&file)? {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+#[derive(Deserialize, Serialize)]
+struct Packet {
+    group: i32,
+    owner: Owner,
+    terminal: u32,
+    profile: String,
+    existing: bool,
+    report: Option<Report>,
+}
+
+// Send only the two allowed counters, never status-line stdin or the account.
+fn send(
+    runtime: &Path,
+    terminal: u32,
+    group: i32,
+    report: Option<Report>,
+    cwd: &Path,
+) -> Option<bool> {
+    use sha2::{Digest, Sha256};
+    let config = env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")))?;
+    if !config.is_absolute() {
+        return None;
+    }
+    let existing = if report.is_none() {
+        existing_line(cwd, &config)?
+    } else {
+        false
+    };
+    let packet = Packet {
+        group,
+        owner: Owner::in_group(group, group)?,
+        terminal,
+        profile: format!(
+            "{:x}",
+            Sha256::digest(config.as_os_str().as_encoded_bytes())
+        ),
+        existing,
+        report,
+    };
+    let socket = UnixDatagram::unbound().ok()?;
+    socket.set_nonblocking(true).ok()?;
+    socket
+        .send_to(&serde_json::to_vec(&packet).ok()?, runtime.join("usage"))
+        .ok()?;
+    Some(!existing)
+}
+
+pub(super) fn enable(runtime: &Path, terminal: u32, group: i32, cwd: &Path) -> bool {
+    send(runtime, terminal, group, None, cwd) == Some(true)
+}
+
+pub(super) fn status(runtime: &Path, terminal: u32, group: i32) -> Option<()> {
+    let value: Value = serde_json::from_reader(io::stdin().lock().take(1024 * 1024)).ok()?;
+    send(
+        runtime,
+        terminal,
+        group,
+        Some(claude(&value)),
+        Path::new(""),
+    )?;
+    Some(())
+}
+
+pub(super) fn socket(dir: &Path) -> Option<UnixDatagram> {
+    let socket = UnixDatagram::bind(dir.join("usage")).ok()?;
+    socket.set_nonblocking(true).ok()?;
+    Some(socket)
+}
+
+struct ClaudeSession {
+    owner: Owner,
+    group: i32,
+    profile: String,
+    service: Service,
+}
+
+impl Monitor {
+    pub(super) fn receive(&mut self, socket: Option<&UnixDatagram>) {
+        let Some(socket) = socket else { return };
+        let mut bytes = [0u8; 2048];
+        for _ in 0..64 {
+            let Ok(n) = socket.recv(&mut bytes) else {
+                break;
+            };
+            let Ok(p) = serde_json::from_slice::<Packet>(&bytes[..n]) else {
+                continue;
+            };
+            if Owner::in_group(p.group, p.group).as_ref() != Some(&p.owner) {
+                continue;
+            }
+            let mut service = Service::default();
+            if p.existing {
+                service.note = Some("usage.existing")
+            } else if let Some(report) = p.report.filter(|r| !r.windows.is_empty()) {
+                service.accept(Some(report), Local::now().timestamp());
+            } else {
+                service.note = Some("usage.waiting")
+            }
+            self.claude.insert(
+                p.terminal,
+                ClaudeSession {
+                    owner: p.owner,
+                    group: p.group,
+                    profile: p.profile,
+                    service,
+                },
+            );
+        }
+        self.claude
+            .retain(|_, s| Owner::in_group(s.group, s.group).as_ref() == Some(&s.owner));
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Active {
+    roots: Vec<PathBuf>,
+    codex: Vec<(i32, String)>,
+    claude: Vec<(u32, i32)>,
+}
+
+impl Active {
+    pub(super) fn scan(workspaces: &crate::Workspaces) -> Self {
+        let mut active = Self::default();
+        for folder in workspaces.folders.values() {
+            active.roots.push(folder.path.clone());
+            for (&id, shell) in &folder.shells {
+                let Some(agent) = &shell.agent else { continue };
+                if agent.name == Agent::Codex.label() {
+                    active.codex.push((agent.pid, agent.started.clone()));
+                } else if agent.name == Agent::Claude.label() {
+                    active
+                        .claude
+                        .push((id, shell.pty.process_group_leader().unwrap_or_default()));
+                }
+            }
+        }
+        active
+    }
+}
+
+impl Monitor {
+    pub(super) fn update(&mut self, app: &AppHandle, active: Active) {
+        let locale = app.state::<crate::language::Language>().locale();
+        let now = Local::now().timestamp();
+        self.observe_codex(active.codex, active.roots, now);
+        let mut rows = Vec::new();
+        if !self.active.is_empty() {
+            rows.push(self.codex.display("Codex", locale, now))
+        }
+        if !active.claude.is_empty() {
+            let mut groups = BTreeMap::new();
+            let unknown = Service {
+                note: Some("usage.unavailable"),
+                ..Default::default()
+            };
+            for (id, group) in active.claude {
+                if let Some(s) = self.claude.get(&id).filter(|s| s.group == group) {
+                    let current = groups.entry(s.profile.as_str()).or_insert(&s.service);
+                    if current.checked < s.service.checked {
+                        *current = &s.service
+                    }
+                } else {
+                    groups.insert("", &unknown);
+                }
+            }
+            for (idx, service) in groups.values().enumerate() {
+                let title = if groups.len() == 1 {
+                    "Claude".into()
+                } else {
+                    format!("Claude {}", idx + 1)
+                };
+                rows.push(service.display(&title, locale, now));
+            }
+        }
+        let summary = rows
+            .iter()
+            .map(|r| r.0.as_str())
+            .collect::<Vec<_>>()
+            .join("   ·   ");
+        let detail = rows
+            .iter()
+            .map(|r| r.1.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let detail = format!("{}\n\n{detail}", locale.text("usage.title"));
+        let pair = (summary, detail);
+        if self.last_display.as_ref() == Some(&pair) {
+            return;
+        }
+        let Some(window) = app.get_webview_window("main") else {
+            return;
+        };
+        let Ok(json) = serde_json::to_vec(&pair) else {
+            return;
+        };
+        let Ok(data) = std::ffi::CString::new(json) else {
+            return;
+        };
+        self.last_display = Some(pair);
+        let _ = app.run_on_main_thread(move || {
+            unsafe extern "C" {
+                fn burim_usage(
+                    window: *mut std::ffi::c_void,
+                    data: *const std::ffi::c_char,
+                    refresh: extern "C" fn(),
+                );
+            }
+            if let Ok(handle) = window.ns_window() {
+                // AppKit synchronously copies the strings and stores a static callback.
+                unsafe { burim_usage(handle, data.as_ptr(), refresh) };
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn closing_last_tab_discards_queued_result_and_cancels_worker() {
+    let mut monitor = Monitor::default();
+    monitor.active.push((12, "old".into()));
+    let (cancel, stop) = mpsc::channel();
+    let (send, receive) = mpsc::channel();
+    monitor.pending = Some((cancel, receive));
+    send.send(Some(codex(
+        &serde_json::json!({"rateLimits":{"primary":{"usedPercent":10}}}),
+    )))
+    .unwrap();
+    monitor.observe_codex(vec![], vec![], 100);
+    assert_eq!(stop.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    assert!(monitor.codex.report.windows.is_empty());
+    assert!(monitor.pending.is_none());
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn quota_preserves_zero_and_distinct_windows_without_duplicating_default() {
+        let primary = json!({"usedPercent":0,"windowDurationMins":300,"resetsAt":1900000000});
+        let bucket =
+            json!({"primary":primary,"secondary":{"usedPercent":67,"windowDurationMins":10080}});
+        let data = json!({"rateLimits":bucket,"rateLimitsByLimitId":{"codex":bucket,
+            "other":{"primary":{"usedPercent":101,"resetsAt":1900000001}}}});
+        let r = codex(&data);
+        assert_eq!(r.windows.len(), 3);
+        assert_eq!(r.windows[0].used, Some(0.0));
+        assert_eq!(r.windows[1].reset, None);
+        assert_eq!(r.windows[2].used, None);
+        assert_eq!(codex(&json!({"rateLimits":bucket})).windows.len(), 2);
+        assert!(codex(&json!({})).windows.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn claude_windows_are_independent_and_expire_without_faking_zero() {
+        let data =
+            json!({"rate_limits":{"seven_day":{"used_percentage":42.5,"resets_at":1900000000}}});
+        let mut service = Service::default();
+        service.accept(Some(claude(&data)), 1899999900);
+        assert_eq!(
+            service.display("Claude", Locale::En, 1899999999).0,
+            "Claude 7d 42.5%"
+        );
+        assert_eq!(
+            service.display("Claude", Locale::En, 1900000000).0,
+            "Claude —"
+        );
+        service.accept(None, 1900000001);
+        assert_eq!(service.note, Some("usage.stale"));
+        assert!(
+            claude(&json!({"rate_limits":{"spend_limit":{"used_percentage":88}}}))
+                .windows
+                .is_empty()
+        );
+    }
+    #[test]
+    fn existing_or_unreadable_settings_are_never_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        assert_eq!(status_line(&path), Some(false));
+        std::fs::write(&path, b"bad").unwrap();
+        assert_eq!(status_line(&path), None);
+        std::fs::write(&path, br#"{"statusLine":{"command":"do not run"}}"#).unwrap();
+        assert_eq!(status_line(&path), Some(true));
+    }
+}

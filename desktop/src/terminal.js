@@ -70,6 +70,10 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
       workspace.review?.invalidate(item);
       return;
     }
+    if (event === "done" && run?.live && item.agent?.name === "Codex" &&
+        item.agent.terminalId === run.id && item.agentObserved) {
+      void invoke("refresh_agent_usage").catch(() => {});
+    }
     workspace.review?.signal(item, event);
   });
   terminal.parser.registerOscHandler(7501, payload => {
@@ -111,6 +115,8 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
       }
       if (current.ended) return;
       if (event === "codexLinked") {
+        current.linked = true;
+        if (current.sourceMissing) launchError.hidden = true;
         current.retry = false;
         if (item.recovery) {
           delete item.recovery;
@@ -144,6 +150,8 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
       current.agent = result.agent;
       current.retry ??= result.retry;
       if (disposed || current !== run || current.ended || current.shellExited) return;
+      current.sourceMissing = result.source_missing && !current.linked;
+      if (current.sourceMissing) report({key:"workspace_restore.codex_source_missing"});
       current.live = true;
       notice(null);
       resize();

@@ -226,6 +226,53 @@ test("a live Codex answer panel can supersede working, quoted questions and menu
   assert.notEqual(inspectScreen("Codex", ["Select a model", "› 1. First", "Enter to select, Esc to cancel"]).state, "blocked");
 });
 
+const queue = ["• Waiting for user confirmation. (15m 1s)", "• Queued follow-up inputs",
+  "? 1 question · 13s", "⇧← to answer", "─────────"];
+
+test("Codex recognizes the compact question control, not a quote, timer or progress alone", () => {
+  const inspect = lines => inspectScreen("Codex",lines);
+  assert.equal(inspect(queue).reason,"question");
+  assert.equal(inspect(["? 2 questions · 1m 3s","⇧← to answer"]).reason,"question");
+  for(const lines of [queue.slice(0,3),queue.slice(3),queue.map(s=>"> "+s),
+    ["? 0 questions","⇧← to answer"],["Waiting for user confirmation."],
+    [...queue.slice(1,4),"This is an example.","› Ask Codex","? for shortcuts"]]) {
+    assert.notEqual(inspect(lines).state,"blocked");
+  }
+  assert.equal(inspect([...queue,"› 1. Yes, proceed (y)", "Press enter to confirm or esc to cancel"]).reason,"approval");
+  assert.notEqual(inspectScreen("Claude Code",queue).state,"blocked");
+});
+
+test("a queued question expires on removal or resolution, never on an elapsed time update", () => {
+  const codexStatus = createCodexStatus();
+  const item = { agent:{name:"Codex",terminalId:7}, running:()=>true, terminalId:()=>7, codexStatus };
+  const read = lines => {
+    item.terminal={rows:lines.length,buffer:{active:{baseY:0,getLine:i=>({translateToString:()=>lines[i]})}}};
+    item.agentStatus=advanceAgentState(item.agentStatus,terminalState(item),false);
+    return item.agentStatus;
+  };
+  const full=[...queue,"› Ask Codex","─────────","gpt-model · context"];
+  codexStatus.update("app=codex:state=working");
+  const first=read(full);
+  assert.equal(first.reason,"question");
+  const valid=agentChoice(item,"blocked");
+  assert.equal(read(full.map(line=>line.replace("13s","2m 1s"))).request,first.request);
+  assert.ok(valid([item]));
+  assert.equal(read(["• Working"]).state,"working");
+  assert.equal(agentBuckets([item]).blocked.length,0);
+  assert.notEqual(read(queue).request,first.request);
+  assert.ok(!valid([item]));
+  codexStatus.update("state=clear");
+  assert.deepEqual(agentEvents(read(queue)),[]);
+  read([]);
+  assert.equal(read(queue).reason,"question");
+  assert.deepEqual(agentEvents(read(["unrelated output"])),[]);
+  assert.equal(read(queue).reason,"question");
+  codexStatus.update("app=codex:state=blocked:kind=permission:id=permit");
+  assert.equal(read(queue).reason,"approval");
+  codexStatus.update("app=codex:state=done");
+  assert.notEqual(read(queue).state,"blocked");
+});
+
 test("a resolved request cannot be re-announced by the old panel before it repaints", () => {
   const codexStatus = createCodexStatus();
   let lines = ["Question 1/1 (1 unanswered)", "Which route?", "› 1. First",
@@ -251,4 +298,18 @@ test("explicit clear expires the notification even when the screen has not repai
   status.update("state=clear");
   const observation = status.fromScreen({state:"unknown"}, status.current());
   assert.deepEqual(agentEvents(advanceAgentState(pending, observation, false)), []);
+});
+
+test("wait time follows one request through uncertain scans, confirmation and retirement", () => {
+  const question = {state:"blocked",reason:"question"};
+  const first = advanceAgentState(undefined, question, true, 11);
+  assert.equal(first.waitSince,11);
+  const gap = advanceAgentState(first,{state:"unknown"},false,12);
+  const confirmed = advanceAgentState(gap,{...question,request:1},false,13);
+  assert.equal(confirmed.waitSince,11);
+  const next = advanceAgentState(confirmed,{...question,request:2},false,14);
+  assert.equal(next.waitSince,14);
+  const end = advanceAgentState(next,{state:"unknown",resolved:true},false,15);
+  assert.equal(end.waitSince,undefined);
+  assert.equal(advanceAgentState(end,question,false,16).waitSince,16);
 });
