@@ -1,25 +1,21 @@
 import { marked } from "marked";
+import { decodeLocalPath, unsafeLink, webTarget } from "./link-target.js";
 
 export function isMarkdown(path) {
   return /\.(md|markdown)$/i.test(path);
 }
 
 export function markdownTarget(path, href) {
+  if (unsafeLink.test(href)) return null;
   href = href.trim();
-  if (/^https?:\/\//i.test(href)) {
-    try {
-      return { web: new URL(href).href };
-    } catch {
-      return null;
-    }
-  }
+  if (/^https?:/i.test(href)) return webTarget(href) ?? null;
   if (!href || /^[/\\]|^[a-z][a-z\d+.-]*:/i.test(href)) return null;
   const hash = href.indexOf("#");
   try {
-    const relative = decodeURIComponent(hash < 0 ? href : href.slice(0, hash));
+    const relative = decodeLocalPath(hash < 0 ? href : href.slice(0, hash));
     const fragment = hash < 0 ? "" : decodeURIComponent(href.slice(hash + 1));
     if (!relative) return { fragment };
-    if (/^\/|[\\\u0000-\u001f]/.test(relative)) return null;
+    if (relative.startsWith("/") || unsafeLink.test(relative)) return null;
     const parts = path.split("/").slice(0, -1);
     for (const part of relative.split("/")) {
       if (part === "..") {

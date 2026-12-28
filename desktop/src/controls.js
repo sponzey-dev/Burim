@@ -158,16 +158,24 @@ export function installIconHints() {
     tip.hidden = true;
   }
   function show(event) {
-    const target = event.target.closest?.(".icon-only");
-    if (!target || active || (event.type === "focusin" && !target.matches(":focus-visible"))) return;
+    const target = event.target.closest?.(".icon-only, [data-sidebar-hint]");
+    if (event.type === "focusin" && target !== button) hide();
+    if (!target || active || event.buttons || (event.type === "focusin" && !target.matches(":focus-visible"))) return;
     if (button === target) return;
     hide();
     button = target;
     title = button.title;
     button.removeAttribute("title");
-    tip.textContent = title || button.getAttribute("aria-label");
+    tip.classList.toggle("sidebar-hint", Boolean(button.dataset.sidebarHint));
+    tip.textContent = button.dataset.sidebarHint || title || button.getAttribute("aria-label");
     tip.hidden = false;
     const rect = target.getBoundingClientRect();
+    const right = rect.right + 6;
+    if (button.dataset.sidebarHint && right + tip.offsetWidth <= innerWidth - 6) {
+      const y = Math.max(6, Math.min(rect.top, innerHeight - tip.offsetHeight - 6));
+      tip.style.inset = `${y}px auto auto ${right}px`;
+      return;
+    }
     const x = Math.max(6, Math.min(rect.left, innerWidth - tip.offsetWidth - 6));
     const below = rect.bottom + 5;
     const y = below + tip.offsetHeight < innerHeight ? below : rect.top - tip.offsetHeight - 5;
@@ -183,8 +191,26 @@ export function installIconHints() {
     if (button?.contains(event.target)) hide();
   });
   document.addEventListener("pointerdown", hide);
+  document.addEventListener("contextmenu", hide);
+  document.addEventListener("beforetoggle", event => {
+    if (event.newState === "open") hide();
+  }, true);
+  document.addEventListener("dragstart", hide);
+  window.addEventListener("blur", hide);
+  window.addEventListener("keydown", event => {
+    if (!button?.dataset.sidebarHint || event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    hide();
+  }, true);
   document.addEventListener("scroll", hide, true);
   window.addEventListener("resize", hide);
+  return {
+    refresh() {
+      if (button?.dataset.sidebarHint && (!button.isConnected || button.closest("[hidden]") ||
+          button.dataset.sidebarHint !== tip.textContent)) hide();
+    },
+  };
 }
 
 let active;

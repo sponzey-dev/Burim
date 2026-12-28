@@ -3,7 +3,7 @@ import { homeDir } from "@tauri-apps/api/path";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { attachTerminalIme } from "./terminal-ime.js";
-import { bindTerminalLinks, terminalTarget, linkWarning } from "./terminal-links.js";
+import { bindTerminalLinks, terminalTarget, namedFileHost, linkWarning } from "./terminal-links.js";
 import { agentTitle } from "./conversation-save.js";
 import { bindTerminalFind } from "./terminal-find.js";
 import { bindTerminalMenu } from "./terminal-menu.js";
@@ -220,16 +220,20 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
       bindMessage(terminal.textarea, "terminal.input", undefined, "aria-label");
       const unbindLinks = bindTerminalLinks(terminal, workspace.path, async (target, raw) => {
         if (!visible() || !canInput()) return;
+        const origin = run;
         try {
-          if (target?.external?.startsWith("~/")) {
+          if (!target && namedFileHost(raw)) {
+            const hostname = await invoke("terminal_hostname").catch(() => null);
+            target = terminalTarget(raw, workspace.path, undefined, hostname);
+          } else if (target?.external?.startsWith("~/")) {
             target = terminalTarget(raw, workspace.path, await homeDir());
-            if (!visible() || !canInput()) return;
           }
+          if (origin !== run || !visible() || !canInput()) return;
           if (!target) return reportLinkError({ key: "editor.preview_web_blocked" });
           warning.hide();
           await openLink(target);
         } catch (error) {
-          if (canInput()) reportLinkError(error);
+          if (origin === run && visible() && canInput()) reportLinkError(error);
         }
       });
       const inPrompt = () => visible() && canInput() && run?.live && isCodexPrompt();

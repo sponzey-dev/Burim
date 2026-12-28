@@ -2780,6 +2780,7 @@ fn main() {
             editor::editor_list,
             tree::tree_target,
             tree::tree_location,
+            tree::terminal_hostname,
             tree::reveal_terminal_file,
             tree::tree_create,
             tree::tree_move,

@@ -1,24 +1,33 @@
-const position = /(?:#L|:)(\d+)(?:(?:C|:)(\d+))?(?:-L?\d+)?$/i;
-const unsafe = /[\\\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/;
+import { decodeLocalPath, unsafeLink, webTarget } from "./link-target.js";
+
+const position = /(?:#L|:)(\d+)(?:(?:C|:)(\d+))?(?:-L?\d+(?:[C:]\d+)?)?$/i;
+
+// Parse before URL normalization can discard parent segments. Resolve named
+// hosts only at activation, never when xterm asks what is under the pointer.
+const fileAddress = /^file:(?:\/\/([a-z\d._-]*))?(\/[^?#]*)$/i;
+export function namedFileHost(raw) {
+  const host = fileAddress.exec(raw.replace(position, ""))?.[1];
+  return host && host.toLowerCase() !== "localhost" ? host : undefined;
+}
 
 // Terminal output is untrusted, including the hidden URI behind an OSC 8 label.
-export function terminalTarget(raw, root, home) {
-  if (!raw || raw.length > 8192 || unsafe.test(raw)) return;
+export function terminalTarget(raw, root, home, localHost) {
+  if (!raw || raw.length > 8192 || unsafeLink.test(raw)) return;
   try {
-    if (/^https?:\/\//i.test(raw)) {
-      const url = new URL(raw);
-      if (!url.username && !url.password && url.hostname) return { web: url.href };
-      return;
-    }
+    if (/^https?:/i.test(raw)) return webTarget(raw);
     const at = position.exec(raw);
     let path = at ? raw.slice(0, at.index) : raw;
     if (/^file:/i.test(path)) {
-      const file = new URL(path);
-      if (file.host || file.search || !/^file:\//i.test(path)) return;
-      path = file.pathname;
-    } else if (/^[a-z][\w+.-]*:/i.test(path)) return;
-    path = decodeURIComponent(path);
-    if (unsafe.test(path) || path.startsWith("//") || path.split("/").includes("..")) return;
+      const file = fileAddress.exec(path);
+      if (!file) return;
+      const host = file[1]?.toLowerCase();
+      if (host && host !== "localhost" && host !== localHost?.toLowerCase()) return;
+      path = decodeURIComponent(file[2]);
+    } else {
+      if (/^[a-z][\w+.-]*:/i.test(path)) return;
+      path = decodeLocalPath(path);
+    }
+    if (unsafeLink.test(path) || path.startsWith("//") || path.split("/").includes("..")) return;
     if (path.startsWith("~/")) {
       if (!home) return { external: path };
       path = home.replace(/\/$/, "") + path.slice(1);
@@ -82,33 +91,58 @@ function trimEnd(text) {
   return text;
 }
 
+// Printed Markdown can contain spaces and nested parentheses. Consume the
+// entire destination before looking for the next link, even if it is blocked.
+function markdownEnd(line, start) {
+  if (line[start] === "<") {
+    const end = line.indexOf(">)", start + 1);
+    return end < 0 ? -1 : end + 1;
+  }
+  let depth = 1;
+  for (let i = start; i < line.length; i++) {
+    if (line[i] === "(") depth++;
+    if (line[i] === ")" && --depth === 0) return i;
+  }
+  return -1;
+}
+
 export function terminalLinks(terminal, y, root) {
   const line = terminalLine(terminal, y);
   if (!line) return [];
   const links = [];
-  let consumed = 0;
-  // Keep paths with spaces together when quoted, in Markdown or under the project root.
-  const tokens = /\[[^\]\n]*\]\(([^)\n]+)\)|([`"'])([^`"']+)\2|[^\s<>"'`]+/gu;
-  for (const match of line.text.matchAll(tokens)) {
-    const quoted = match[1] ?? match[3];
-    let text = quoted ?? match[0].replace(/^[([{]+/, "");
-    const offset = match.index + (match[1] ? match[0].indexOf("](") + 2 : match[3] ? 1 : match[0].length - text.length);
-    if (!quoted) {
-      if (line.text.startsWith(root + "/", offset)) {
-        text = root + line.text.slice(offset + root.length).match(/^[^\s<>"'`]+/u)[0];
+  const tokens = /(\[[^\]\n]*\]\()|([`"'])([^`"']+)\2|[^\s<>"'`]+/gu;
+  let match;
+  while ((match = tokens.exec(line.text))) {
+    let start = match.index, end = tokens.lastIndex;
+    let text = match[0];
+    if (match[1]) {
+      const close = markdownEnd(line.text, end);
+      if (close < 0) break;
+      text = line.text.slice(end, close);
+      if (text.startsWith("<")) text = text.slice(1, -1);
+      tokens.lastIndex = end = close + 1;
+    } else if (match[2]) {
+      text = match[3];
+      start++;
+      end--;
+    } else {
+      text = text.replace(/^[([{]+/, "");
+      start = end - text.length;
+      if (line.text.startsWith(root + "/", start)) {
+        text = root + line.text.slice(start + root.length).match(/^[^\s<>"'`]+/u)[0];
+        tokens.lastIndex = start + text.length;
       }
       text = trimEnd(text);
+      if (/^[^/@]+@[^/]+$/.test(text)) continue;
+      end = start + text.length;
     }
-    if (offset < consumed || (!quoted && /^[^/@]+@[^/]+$/.test(text))) continue;
     const target = terminalTarget(text, root);
-    if (!target) continue;
-    if (target.path && !/^(?:file:|\.?\/)/i.test(text) &&
+    if (!target && !namedFileHost(text)) continue;
+    if (target?.path && !/^(?:file:|\.?\/)/i.test(text) &&
         !/(?:^|\/)(?:Makefile|Dockerfile|README|LICENSE)$|\.[\p{L}][\p{L}\d_-]{0,15}$/u.test(target.path)) continue;
-    // When Markdown is printed literally, both the label and its destination are clickable.
-    const first = line.cells[match[1] ? match.index : offset];
-    const last = line.cells[match[1] ? match.index + match[0].length - 1 : offset + text.length - 1];
+    const first = line.cells[start];
+    const last = line.cells[end - 1];
     if (!first || !last || y < first.y || y > last.y) continue;
-    consumed = offset + text.length;
     links.push({ text, range: {
       start: { x: first.x, y: first.y }, end: { x: last.x + last.width - 1, y: last.y },
     } });

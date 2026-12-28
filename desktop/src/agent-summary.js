@@ -68,7 +68,7 @@ export function createAgentSummary(workspace, picker, allowed) {
   const strip = document.createElement("div");
   strip.className = "agent-counts";
   strip.hidden = true;
-  workspace.agents.before(strip);
+  workspace.button.after(strip);
   const buttons = ["working", "blocked", "done"].map(kind => {
     const button = document.createElement("button");
     const count = document.createElement("span");

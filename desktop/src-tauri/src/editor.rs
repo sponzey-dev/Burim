@@ -574,13 +574,38 @@ pub(super) async fn editor_preview_image(
         .map_err(message)
 }
 
+fn preview_web_url(raw: &str) -> Option<String> {
+    let (_, address) = raw.split_once("://")?;
+    if address.starts_with('/') || raw.contains('\\') || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let url = tauri::Url::parse(raw).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then(|| url.to_string())
+}
+
+#[test]
+fn preview_web_preserves_http_destination_and_rejects_ambiguous_urls() {
+    let address = "https://example.org/a(b)?q=1#part";
+    assert_eq!(preview_web_url(address).as_deref(), Some(address));
+    for invalid in [
+        "https://user:pass@example.org/",
+        "https:///missing",
+        "https://example.org/\npage",
+        "file:///tmp/a",
+    ] {
+        assert_eq!(preview_web_url(invalid), None);
+    }
+}
+
 #[tauri::command]
 pub(super) async fn editor_preview_open_web(url: String) -> Result<(), Text> {
-    let web = tauri::Url::parse(&url)
-        .ok()
-        .filter(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+    let web = preview_web_url(&url)
         .ok_or_else(|| Message::new("editor.preview_web_blocked"))?;
-    super::about::open_in_browser(web.to_string()).await
+    super::about::open_in_browser(web).await
 }
 
 #[tauri::command]

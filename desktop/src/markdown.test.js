@@ -83,3 +83,13 @@ test("a referenced picture refreshes independently, survives removal and ignores
   await obsolete;
   assert.equal(first.src, "restored");
 });
+
+test("Markdown resolves literal percent files and applies the terminal's web destination rules", () => {
+  const resolve = href => markdownTarget("docs/guide.md", href);
+  assert.deepEqual(resolve("https://example.org/a(b)?q=1#part"), {web:"https://example.org/a(b)?q=1#part"});
+  for (const href of ["https://user:pass@example.org/", "https:///missing", "https://example.org/\npage", "x%00.md", "x%E2%80%AE.md"]) {
+    assert.equal(resolve(href), null, href);
+  }
+  assert.deepEqual(resolve("notes/100%.md"), {path:"docs/notes/100%.md",fragment:""});
+  assert.deepEqual(resolve("v2(ko).md#설치-1"), {path:"docs/v2(ko).md",fragment:"설치-1"});
+});

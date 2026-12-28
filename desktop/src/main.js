@@ -29,6 +29,7 @@ import { createWorkspaceSearch } from "./workspace-search.js";
 import { createQuickOpen } from "./quick-open.js";
 import { createConversationQuickOpen } from "./conversation-quick-open.js";
 import { setupSidebar } from "./sidebar-layout.js";
+import { agentLabels, sidebarLabels } from "./sidebar-labels.js";
 import { workspacePanes, surface, directionButtons, fits, revealPane, adjacentPane, bindWorkspaceDrag } from "./split-view.js";
 import { bindMiddleClickClose, closeSavedFiles, otherSavedFiles } from "./tab-strip.js";
 import { createWorkReview, reviewSummary } from "./work-review.js";
@@ -76,7 +77,7 @@ const updateMonitor = createUpdateMonitor(() => invoke("update_check"), release 
   updateButton.hidden = !release;
   if (release) describeButton(updateButton, () => t("update.open_available", { version: release.version }));
 });
-installIconHints();
+const hints = installIconHints();
 const workspaceSearch = createWorkspaceSearch(element("file-search"), invoke, openSearchResult);
 const quickOpen = createQuickOpen(element("quick-open"), invoke, openQuickOpenPath);
 const workspaceFilesToggle = document.querySelector('[aria-controls="trees"]');
@@ -207,8 +208,9 @@ const globalSkills = createSkillsPanel(
 globalSkills.panel.hidden = false;
 globalSkillsView.append(globalSkills.panel);
 const workspaces = new Map();
+const labels = sidebarLabels();
 let visitSequence = 0;
-bindWorkspaceSwitch(element("search-workspaces"), element("workspace-search"), orderedWorkspaces,
+const workspaceSwitcher = bindWorkspaceSwitch(element("search-workspaces"), element("workspace-search"), orderedWorkspaces,
   () => canOpenFolder() && !composing, select);
 const scanCodex = workspace => discover(workspaces, workspace, () =>
   invoke("find_missing_conversations", { id: workspace.id, codexOnly: true }));
@@ -423,7 +425,10 @@ function paintBoard() {
     item.cancelDrag();
     const current = item === selected;
     item.tree.hidden = !current;
-    item.button.setAttribute("aria-current", String(current));
+    if (item.button.getAttribute("aria-current") !== String(current)) {
+      item.button.setAttribute("aria-current", String(current));
+      labels.refresh(item.button.firstChild);
+    }
     item.button.toggleAttribute("data-visible", visible.has(item));
     item.frame.hidden = !visible.has(item);
     item.frame.toggleAttribute("data-current", current);
@@ -1448,6 +1453,7 @@ async function openFile(workspace, path, savedTab, active, onError = report, dro
 }
 
 function updateTabLabels() {
+  labels.update(Array.from(workspaces.values(), w => ({span: w.button.firstChild, name: w.name})));
   const groups = new Map();
   for (const workspace of workspaces.values()) {
     if (!groups.has(workspace.name)) groups.set(workspace.name, []);
@@ -1553,6 +1559,8 @@ function markActiveAgent() {
   if (previous === button) return;
   previous?.removeAttribute("aria-current");
   button?.setAttribute("aria-current", "true");
+  if (previous) labels.refresh(previous.firstChild);
+  if (button) labels.refresh(button.firstChild);
   button?.scrollIntoView({ block: "nearest" });
 }
 
@@ -1637,6 +1645,7 @@ function renderAgents(refreshBadge = false) {
   let waiting = 0;
   for (const w of workspaces.values()) {
     const previous = new Map(Array.from(w.agentRows.children, row => [row.dataset.key, row]));
+    const titles = [];
     const groups = agentBuckets(w.items);
     const matches = filter && new Set(groups[agentFilter]);
     for (const item of w.items) {
@@ -1690,15 +1699,17 @@ function renderAgents(refreshBadge = false) {
       }
       const label = item.agent.name + " · " + item.name();
       updateReviewButton(w, item, row, label);
-      open.firstChild.textContent = label;
+      titles.push({span:open.firstChild, name:label, number:item.number});
       const view = saveView(item.agent, item.agentObserved);
       const reason = t("agent_menu.save_" + view.state + "_hint");
       const error = item.agent.retryError && renderMessage(item.agent.retryError.detail);
       const statusLabel = needsInput ? item.agentStatus.reason ?? state : state;
       open.lastChild.textContent = [t("ui.agent_" + statusLabel), !checkingLink(item.agent) && t("agent_menu.save_" + view.state),
         view.name && t("agent_menu." + view.name), error].filter(Boolean).join(" · ");
-      open.title = label + " · " + reason;
-      open.setAttribute("aria-description", reason);
+      const terminal = t("ui.terminal") + " " + item.number;
+      open.dataset.sidebarHint = [label, w.path, terminal + " · " + open.lastChild.textContent].join("\n");
+      open.setAttribute("aria-label", label + " · " + terminal);
+      open.setAttribute("aria-description", [w.path, open.lastChild.textContent, reason].join(" · "));
       row.dataset.save = view.state;
       recover.hidden = !view.action;
       if (view.action) {
@@ -1714,7 +1725,11 @@ function renderAgents(refreshBadge = false) {
       row.dataset.state = state;
       row.hidden = Boolean(matches && !matches.has(item));
     }
-    for (const row of previous.values()) row.remove();
+    for (const row of previous.values()) {
+      labels.remove(row.firstChild.firstChild);
+      row.remove();
+    }
+    labels.update(titles, agentLabels(titles));
     w.updateCounts(groups);
     waiting += groups.blocked.length;
     const group = agentGroupView(w.agentRows.childElementCount, w.external.folder?.rows?.length,
@@ -1737,6 +1752,8 @@ function renderAgents(refreshBadge = false) {
   if (focusedInList && (!focused.isConnected || focused.closest("[hidden]") ||
       (filter && focused.closest(".external-activity")))) (filter ?? agentFilters.blocked).focus({ preventScroll: true });
   agentPicker.refresh();
+  workspaceSwitcher.refresh();
+  hints.refresh();
   markActiveAgent();
   agentNotifications.sync(agents, waiting, refreshBadge === true);
 }
@@ -1948,7 +1965,7 @@ function createWorkspace(folder) {
   const [title, sidebarPath, externalBadge] = button.children;
   title.textContent = name;
   externalBadge.id = "external-" + folder.id;
-  button.title = folder.path;
+  button.dataset.sidebarHint = name + "\n" + folder.path;
   button.setAttribute("aria-label", folder.path);
   button.setAttribute("aria-describedby", externalBadge.id);
   const menu = createActionMenu("", {
@@ -1984,7 +2001,10 @@ function createWorkspace(folder) {
     () => t("ui.close_workspace_named", { path: folder.path }));
   directClose.type = "button";
   directClose.classList.add("workspace-close");
-  item.append(button, menu.container, directClose, launchError);
+  const titleRow = document.createElement("div");
+  titleRow.className = "workspace-title";
+  titleRow.append(button);
+  item.append(titleRow, menu.container, directClose, launchError);
   list.append(item);
 
   const panel = document.createElement("section");
@@ -2146,6 +2166,8 @@ function createWorkspace(folder) {
   };
   button.onclick = () => select(workspace);
   workspace.dispose = () => {
+    labels.remove(button.firstChild);
+    for (const row of workspace.agentRows.children) labels.remove(row.firstChild.firstChild);
     workspace.cancelDrag();
     workspace.panes.dispose();
     workspace.review.dispose();

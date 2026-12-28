@@ -91,6 +91,33 @@ impl Target {
     }
 }
 
+// OSC 8 file URLs from local CLIs carry gethostname(), not a DNS lookup.
+#[tauri::command]
+pub(crate) fn terminal_hostname() -> Option<String> {
+    let mut bytes = [0u8; 256];
+    // SAFETY: bytes is writable for its full length. Reject a truncated result.
+    if unsafe { libc::gethostname(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+        return None;
+    }
+    let name = std::ffi::CStr::from_bytes_until_nul(&bytes)
+        .ok()?
+        .to_str()
+        .ok()?;
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+#[test]
+fn terminal_hostname_matches_the_machine_without_network_lookup() {
+    let expected = std::process::Command::new("/bin/hostname")
+        .output()
+        .unwrap();
+    assert!(expected.status.success());
+    assert_eq!(
+        terminal_hostname().as_deref(),
+        Some(std::str::from_utf8(&expected.stdout).unwrap().trim())
+    );
+}
+
 // A terminal may print arbitrary paths. Do not even probe external files on hover.
 fn confirmed_external_file(
     root: &Path,

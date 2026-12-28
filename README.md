@@ -6,7 +6,7 @@ Sponzey Burim is a macOS workspace for developers who use AI coding agents acros
 
 ## Install on macOS
 
-**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.2.1_macos_arm64.dmg` and `SHA256SUMS` from the [v0.2.1 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.2.1).
+**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.2.2_macos_arm64.dmg` and `SHA256SUMS` from the [v0.2.2 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.2.2).
 
 This release uses an ad hoc signature and has no Apple notarization or verified Developer ID. macOS may block the first launch. Managed Macs can prohibit an exception.
 
@@ -26,6 +26,8 @@ This release uses an ad hoc signature and has no Apple notarization or verified 
 
 **Search open workspaces.** Click the magnifier beside **Workspaces** and type a project name or path. Choose a result with the arrow keys and Enter, click it, or press Esc to cancel. Use the pin beside a result to keep it at the top of searches. Pinned workspaces appear first, with each group sorted by recent use. Your sidebar order stays the same.
 
+**Needs attention.** In workspace search, choose **Needs attention** to see requests for input followed by unread completions, including those in collapsed workspaces. Search by workspace name, path, conversation name, or agent. Click a row or use the arrow keys and Enter to open that terminal.
+
 **Check agent status.** Click the arrow beside a workspace to collapse its agents. The clock shows how many are working, the speech bubble shows how many need input, and the checkmark shows unread completions. Click a count to open a single match or choose from several. Viewing a completed tab clears only its own marker. Opening a request never sends a reply or an approval.
 
 Beside **Workspaces**, click the funnel for **Needs input only** or the checkmark for **Unread completions only**. Both filters reveal matching agents in collapsed groups. Click the active filter again to restore the previous view. After a normal quit, restored workspaces keep their search pins and collapsed state.
@@ -42,7 +44,7 @@ Burim temporarily stores unsaved text and selections in a folder restricted to y
 
 **Terminal edit menu.** Right-click the terminal to see available commands and shortcuts. Selected output can only be copied. Use ↑ and ↓ to choose a command, Enter to run it, or Esc to return to the input. The menu blocks multiline pastes when the terminal would interpret a line break as Enter.
 
-**Open terminal links.** Click a link or a path such as `src/app.py:12:3` in agent output to open the file at that line and column. Relative paths start at the workspace root. Use quotes, backticks or a Markdown link for paths with spaces. Image and PDF links reuse the matching viewer tab. HTTP and HTTPS links open in your default browser. For absolute paths and `~/` files outside the workspace, confirm the full path to reveal the file in Finder. If a link cannot open, the warning closes automatically five seconds after the last failure. Select **×** to dismiss it sooner.
+**Open terminal links.** Click a link or a path such as `src/app.py:12:3` in agent output to open the file at that line and column. Relative paths start at the workspace root in the terminal and at the document’s folder in Markdown previews. For spaces or parentheses, try `[guide](<docs/my guide (v2).md>)` in terminal output, or quote the path. Burim accepts `file:` links with no host, `localhost` or this Mac’s exact hostname. It blocks other file hosts. Image and PDF links reuse the matching viewer tab. HTTP and HTTPS links open in your default browser. Links containing a username or password are blocked. For absolute paths and `~/` files outside the workspace, confirm the full path to reveal the file in Finder. If a link cannot open, the warning closes automatically five seconds after the last failure. Select **×** to dismiss it sooner.
 
 ### Split workspaces and tabs
 
@@ -145,6 +147,12 @@ Run `codex` or `claude` without arguments in Burim’s built-in zsh to continue 
 **Profiles and plugins.** Personal and Work keep separate repositories, recent folders, and plugin settings. Use **Plugins** to register a trusted local package such as the [project tags example](plugins/project-tags/README.md).
 
 ## Release history
+
+### [v0.2.2](https://github.com/sponzey-dev/Burim/releases/tag/v0.2.2)
+
+- Choose **Needs attention** in workspace search to see requests for input before unread completions across all open projects. If a request changes while you browse, Burim asks you to select again.
+- Fixed file links in agent output that included this Mac’s hostname. Terminal and Markdown links now handle paths with spaces and parentheses more reliably, including links that wrap across terminal lines.
+- The sidebar shows status counts beside each workspace name. Similar names keep their distinguishing characters when space is tight, and conversations with the same name show their terminal numbers. Hover to see the full details.
 
 ### [v0.2.1](https://github.com/sponzey-dev/Burim/releases/tag/v0.2.1)
 
