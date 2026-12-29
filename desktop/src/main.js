@@ -28,7 +28,7 @@ import { RecentFiles, routeFileEvent } from "./recent-files.js";
 import { createWorkspaceSearch } from "./workspace-search.js";
 import { createQuickOpen } from "./quick-open.js";
 import { createConversationQuickOpen } from "./conversation-quick-open.js";
-import { setupSidebar } from "./sidebar-layout.js";
+import { rememberWorkspacePosition, revealWorkspaceTarget, setupSidebar } from "./sidebar-layout.js";
 import { agentLabels, sidebarLabels } from "./sidebar-labels.js";
 import { workspacePanes, surface, directionButtons, fits, revealPane, adjacentPane, bindWorkspaceDrag } from "./split-view.js";
 import { bindMiddleClickClose, closeSavedFiles, otherSavedFiles } from "./tab-strip.js";
@@ -211,7 +211,7 @@ const workspaces = new Map();
 const labels = sidebarLabels();
 let visitSequence = 0;
 const workspaceSwitcher = bindWorkspaceSwitch(element("search-workspaces"), element("workspace-search"), orderedWorkspaces,
-  () => canOpenFolder() && !composing, select);
+  () => canOpenFolder() && !composing, jumpToWorkspace);
 const scanCodex = workspace => discover(workspaces, workspace, () =>
   invoke("find_missing_conversations", { id: workspace.id, codexOnly: true }));
 function prepareConversations(workspace) {
@@ -278,7 +278,7 @@ const cancelSwitch = bindSwitchKeys(window,
   () => {
     const target = recentTabs.finish(selected.active);
     renderSwitch(switchPanel, recentTabs, t);
-    if (target) select(target.workspace, target.item);
+    if (target) jumpToWorkspace(target.workspace, target.item);
   },
   () => {
     recentTabs.cancel();
@@ -334,6 +334,7 @@ function refreshExternalActivity(force = false) {
 }
 
 async function readActivity() {
+  let restorePosition;
   try {
     while (externalRefreshPending && workspaces.size) {
       externalRefreshPending = false;
@@ -343,6 +344,7 @@ async function readActivity() {
         .catch(() => ({ status: "unavailable", folders: {}, terminals: {} }));
       // A newer scan or a change to the open folders supersedes this response.
       if (externalRefreshPending) continue;
+      restorePosition = rememberWorkspacePosition(list);
       for (const [id, workspace] of workspaces) {
         renderExternalActivity(workspace.external, status, folders[id]);
         for (const item of workspace.items) {
@@ -402,7 +404,7 @@ async function readActivity() {
     }
   } finally {
     refreshingExternal = undefined;
-    renderAgents();
+    renderAgents(false, restorePosition);
   }
 }
 
@@ -471,7 +473,6 @@ function select(workspace, target = workspace?.active, focus = true) {
   element("tab-bar").hidden = !updateItem;
   element("empty").hidden = Boolean(workspace);
   if (workspace) {
-    workspace.button.scrollIntoView({ block: "nearest" });
     activate(workspace, target, focus);
   } else {
     if (updateItem) setTabSelected(updateItem, false);
@@ -480,6 +481,14 @@ function select(workspace, target = workspace?.active, focus = true) {
     element("open-empty").focus();
   }
   updateFileWatch();
+}
+
+// Search, notifications and keyboard jumps may target an off-screen row.
+// Ordinary selection and split-pane focus never move the workspace list.
+function jumpToWorkspace(workspace, item) {
+  select(workspace, item);
+  const agent = item && workspace.agentRows.querySelector('.agent-row > button[aria-current="true"]');
+  revealWorkspaceTarget(list, workspace.button, agent);
 }
 
 function toggleGlobalSkills() {
@@ -956,7 +965,8 @@ async function openProjectAgent(workspace, kind, resume, recent) {
       const item = workspace.items.find(item => item.terminalId?.() === conversation.terminal);
       if (!item) throw { key: "agent_menu.conversation_changed" };
       recent?.close();
-      select(workspace, item);
+      if (recent) jumpToWorkspace(workspace, item);
+      else select(workspace, item);
     } else {
       const install = conversation?.confirm_install;
       if (install) {
@@ -974,7 +984,7 @@ async function openProjectAgent(workspace, kind, resume, recent) {
       if (recent?.active()) {
         if (!item) throw { key: "agent_menu.conversation_changed" };
         recent.close();
-        select(workspace, item);
+        jumpToWorkspace(workspace, item);
       }
     }
   } catch (error) {
@@ -1217,7 +1227,7 @@ async function openRecentConversations(workspace, findMissing = false, target = 
             const item = workspace.items.find(i => i.terminalId?.() === terminal);
             if (!item || item.agent?.save?.id !== entry.id) throw { key: "agent_menu.conversation_changed" };
             dialog.close();
-            select(workspace, item);
+            jumpToWorkspace(workspace, item);
             return;
           }
           await openProjectAgent(workspace, entry.agent, true, {
@@ -1561,7 +1571,6 @@ function markActiveAgent() {
   button?.setAttribute("aria-current", "true");
   if (previous) labels.refresh(previous.firstChild);
   if (button) labels.refresh(button.firstChild);
-  button?.scrollIntoView({ block: "nearest" });
 }
 
 const agentPicker = createAgentPicker(element("agent-choices"), w => workspaces.get(w.id) === w, select);
@@ -1623,7 +1632,7 @@ function updateReviewButton(w, item, row, label) {
   renderReviewButton(button, run, label);
 }
 
-function renderAgents(refreshBadge = false) {
+function renderAgents(refreshBadge = false, restorePosition = rememberWorkspacePosition(list)) {
   const filter = agentFilters[agentFilter];
   const focused = document.activeElement;
   const focusedInList = focused.closest(".agent-group");
@@ -1744,6 +1753,7 @@ function renderAgents(refreshBadge = false) {
   workspaceSwitcher.refresh();
   hints.refresh();
   markActiveAgent();
+  restorePosition?.();
   agentNotifications.sync(agents, waiting, refreshBadge === true);
 }
 
@@ -1772,7 +1782,7 @@ async function openNotificationTarget(id) {
   } else {
     report();
     notificationTarget = item;
-    select(workspace, item);
+    jumpToWorkspace(workspace, item);
   }
   await invoke("restore_notification_window");
 }
@@ -1790,7 +1800,7 @@ function nextWaitingTerminal() {
   }
   const current = globalSkillsView.hidden ? selected?.active : undefined;
   const next = nextWaitingAgent(Array.from(owned.keys()), current);
-  if (next && next !== current) select(owned.get(next), next);
+  if (next && next !== current) jumpToWorkspace(owned.get(next), next);
 }
 
 function renderPlugins() {
@@ -2877,7 +2887,7 @@ window.addEventListener("keydown", (event) => {
     if (next) {
       event.target.dispatchEvent(new Event("burim-pane-leave"));
       next.workspace.layout.focus = next.pane;
-      select(next.workspace, next.pane.active);
+      jumpToWorkspace(next.workspace, next.pane.active);
     }
     return;
   }

@@ -90,3 +90,51 @@ test("the combined list inherits both old weights only once", () => {
   assert.deepEqual(mergedWeights(weights), weights);
   assert.equal(mergedWeights(undefined), undefined);
 });
+
+function scrollingList() {
+  const list = {
+    scrollTop: 200, clientHeight: 100, clientTop: 0, max: 500,
+    getBoundingClientRect: () => ({top: 60}),
+    get scrollHeight() { return this.max + this.clientHeight; },
+    querySelectorAll: () => rows,
+  };
+  const rows = [0,190,225,420].map(y => ({
+    y,
+    getBoundingClientRect() {
+      const top = 60 + this.y - list.scrollTop;
+      return this.hidden ? {top:0,bottom:0,height:0} : {top, bottom:top+35, height:35};
+    },
+  }));
+  return {list, rows};
+}
+
+test("agent refresh keeps the same visible row through relayout and a disappearing neighbor", async () => {
+  const { rememberWorkspacePosition } = await import("./sidebar-layout.js");
+  const { list, rows } = scrollingList();
+  const restore = rememberWorkspacePosition(list);
+  rows[1].hidden = true;
+  rows[2].y += 26;
+  list.scrollTop -= 35;
+  restore();
+  assert.equal(list.scrollTop, 226);
+  const again = rememberWorkspacePosition(list);
+  list.max = 103;
+  again();
+  assert.equal(list.scrollTop, 103);
+});
+
+test("explicit jumps reveal only the target inside the workspace list, falling back to a folded title", async () => {
+  const { revealWorkspaceTarget } = await import("./sidebar-layout.js");
+  const { list, rows } = scrollingList();
+  revealWorkspaceTarget(list, rows[0], rows[2]);
+  assert.equal(list.scrollTop, 200);
+  revealWorkspaceTarget(list, rows[0], rows[3]);
+  assert.equal(list.scrollTop, 355);
+  revealWorkspaceTarget(list, rows[0], rows[1]);
+  assert.equal(list.scrollTop, 190);
+  rows[1].hidden = true;
+  revealWorkspaceTarget(list, rows[0], rows[1]);
+  assert.equal(list.scrollTop, 0);
+  revealWorkspaceTarget(list, rows[2]);
+  assert.equal(list.scrollTop, 160);
+});

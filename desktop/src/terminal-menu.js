@@ -15,7 +15,10 @@ export async function pasteTerminalText(terminal, current, read) {
 
 export function bindTerminalMenu(host, terminal, { session, prompt, ime, cut, copy, read, report }) {
   const { textarea } = terminal;
-  const menu = createActionMenu(() => t("terminal.edit"), { contextTarget: textarea });
+  // WebKit opens the menu on press and would auto-dismiss it on the same release.
+  const menu = createActionMenu(() => t("terminal.edit"), {
+    contextTarget: textarea, dismissOnOutsidePointerDown: true,
+  });
   const { popover } = menu;
   popover.classList.add("terminal-menu");
   host.after(menu.container);

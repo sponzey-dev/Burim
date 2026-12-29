@@ -4,6 +4,11 @@
 
 ## English
 
+### [v0.3.2](https://github.com/sponzey-dev/Burim/releases/tag/v0.3.2)
+
+- The terminal’s edit menu stays open when you release the right mouse button. Choose a command, click outside the menu, or press Esc to close it.
+- The workspace list keeps its scroll position when you select a conversation, type in another pane, or receive an agent update. Search, notifications, and keyboard shortcuts scroll just enough to reveal an off-screen target.
+
 ### [v0.3.1](https://github.com/sponzey-dev/Burim/releases/tag/v0.3.1)
 
 - Reloading the window reconnects each tab to its running terminal. This fixes duplicate Codex sessions that hid conversation names and prevented you from saving a new name.
@@ -144,6 +149,11 @@
 - The first Apple Silicon release brought folder tabs, an integrated terminal, text editing, Codex questions and approvals, skill management, and local plugins into one window.
 
 ## 한국어
+
+### [v0.3.2](https://github.com/sponzey-dev/Burim/releases/tag/v0.3.2)
+
+- 터미널 프롬프트에서 마우스 오른쪽 버튼을 놓아도 편집 메뉴가 열린 상태로 유지됩니다. 항목을 선택하거나 메뉴 밖을 클릭하거나 Esc를 누르면 닫힙니다.
+- 대화를 선택하거나 다른 분할 창에 입력할 때, 에이전트 상태가 바뀔 때 작업 공간 목록이 맨 위로 튀지 않습니다. 검색·알림·단축키로 화면 밖 항목에 이동할 때만 해당 항목이 보일 만큼 스크롤합니다.
 
 ### [v0.3.1](https://github.com/sponzey-dev/Burim/releases/tag/v0.3.1)
 

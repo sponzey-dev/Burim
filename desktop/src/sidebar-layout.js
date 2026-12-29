@@ -263,3 +263,43 @@ export function setupSidebarLayout(container, weights, save = () => {}) {
   }
   render();
 }
+
+// Snapshot only across a synchronous repaint. A later frame could undo a
+// newer wheel gesture. Agent rows are reused by tab ID, even after a rename.
+export function rememberWorkspacePosition(list) {
+  const before = list.scrollTop;
+  if (before <= 0) return;
+  const start = list.getBoundingClientRect().top + list.clientTop;
+  const end = start + list.clientHeight;
+  const anchors = [];
+  for (const row of list.querySelectorAll(".workspace-title, .agent-row, .external-activity")) {
+    const box = row.getBoundingClientRect();
+    if (!box.height || box.bottom <= start) continue;
+    anchors.push({row, offset:box.top - start});
+    if (box.bottom >= end) break;
+  }
+  return () => {
+    const origin = list.getBoundingClientRect().top + list.clientTop;
+    let target = before;
+    for (const {row, offset} of anchors) {
+      const box = row.getBoundingClientRect();
+      if (!box.height) continue;
+      target = list.scrollTop + (box.top - origin - offset);
+      break;
+    }
+    const top = Math.max(0, Math.min(target, list.scrollHeight - list.clientHeight));
+    if (top !== list.scrollTop) list.scrollTop = top;
+  };
+}
+
+// A direct jump has one destination. Never scroll an ancestor of the list.
+export function revealWorkspaceTarget(list, title, agent) {
+  const row = agent?.getBoundingClientRect();
+  const target = row?.height ? row : title.getBoundingClientRect();
+  if (!target.height) return;
+  const top = list.getBoundingClientRect().top + list.clientTop;
+  const bottom = top + list.clientHeight;
+  if (target.top < top && target.bottom > bottom) return;
+  if (target.top < top) list.scrollTop += target.top - top;
+  else if (target.bottom > bottom) list.scrollTop += target.bottom - bottom;
+}

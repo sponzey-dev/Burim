@@ -6,7 +6,7 @@ Sponzey Burim은 여러 프로젝트에서 AI 코딩 에이전트를 쓰는 개�
 
 ## macOS에 설치
 
-**Apple Silicon(M 시리즈), macOS 15 이상.** [v0.3.1 릴리스](https://github.com/sponzey-dev/Burim/releases/tag/v0.3.1)에서 `Burim_0.3.1_macos_arm64.dmg`와 `SHA256SUMS`를 받으세요.
+**Apple Silicon(M 시리즈), macOS 15 이상.** [v0.3.2 릴리스](https://github.com/sponzey-dev/Burim/releases/tag/v0.3.2)에서 `Burim_0.3.2_macos_arm64.dmg`와 `SHA256SUMS`를 받으세요.
 
 이 배포본은 ad hoc 서명을 사용합니다. Apple 공증과 Developer ID를 통한 신원 확인이 없어 macOS가 첫 실행을 차단할 수 있습니다. 조직에서 관리하는 Mac은 앱 예외를 제한할 수 있습니다.
 
@@ -155,6 +155,11 @@ Burim은 Codex가 압축한 `.jsonl.zst` 대화와 기존 `.jsonl` 대화를 모
 **프로필과 플러그인.** 개인용·업무용 프로필은 저장소, 최근 폴더, 플러그인 설정을 따로 관리합니다. **플러그인**에서 [프로젝트 표식 예제](plugins/project-tags/README.md) 같은 신뢰하는 로컬 패키지를 등록할 수 있습니다.
 
 ## 릴리스 변경 내역
+
+### [v0.3.2](https://github.com/sponzey-dev/Burim/releases/tag/v0.3.2)
+
+- 터미널 프롬프트에서 마우스 오른쪽 버튼을 놓아도 편집 메뉴가 열린 상태로 유지됩니다. 항목을 선택하거나 메뉴 밖을 클릭하거나 Esc를 누르면 닫힙니다.
+- 대화를 선택하거나 다른 분할 창에 입력할 때, 에이전트 상태가 바뀔 때 작업 공간 목록이 맨 위로 튀지 않습니다. 검색·알림·단축키로 화면 밖 항목에 이동할 때만 해당 항목이 보일 만큼 스크롤합니다.
 
 ### [v0.3.1](https://github.com/sponzey-dev/Burim/releases/tag/v0.3.1)
 
