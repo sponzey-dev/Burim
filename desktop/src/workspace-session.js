@@ -177,3 +177,44 @@ export async function restoreWorkspaces(session, openFolder, openTab, activate, 
   return board ? restoreBoard(board, session.layout, restored, selected)
     : selected ?? restored.values().next().value;
 }
+
+// A WebView reload leaves the native workspace alive. Layout is only a hint:
+// neither a stale tab number nor a saved Codex ID may start another process.
+export function reloadSession(live, layout, retained) {
+  const folders = new Map(live.map(folder => [folder.path, folder]));
+  const workspaces = [];
+  function restore(entry) {
+    const folder = folders.get(entry.path);
+    if (!folder) return;
+    folders.delete(entry.path);
+    const remaining = new Map(folder.tabs.map(tab => [tab.terminal, tab]));
+    const tabs = [];
+    let active = null;
+    for (const [index, tab] of (entry.tabs ?? []).entries()) {
+      if (tab.kind === "terminal") {
+        const current = remaining.get(tab.terminal);
+        if (!current) continue;
+        remaining.delete(tab.terminal);
+        tabs.push({kind:"terminal", ...current, name:tab.name, codexDraft:tab.codexDraft});
+      } else if (tab.kind === "editor") {
+        tabs.push({kind:"editor", path:tab.path});
+      } else continue;
+      if (index === entry.active) active = tabs.length - 1;
+    }
+    for (const tab of remaining.values()) tabs.push({kind:"terminal", ...tab});
+    workspaces.push({...entry, active, tabs});
+  }
+  for (const entry of layout?.workspaces ?? []) restore(entry);
+  for (const path of folders.keys()) restore({path});
+  const recovered = [...(retained?.recovered ?? [])];
+  for (const entry of retained?.workspaces ?? []) {
+    const workspace = workspaces.find(w => w.path === entry.path);
+    for (const tab of entry.tabs) {
+      if (tab.kind !== "editor" || !tab.draft) continue;
+      const opened = workspace?.tabs.find(t => t.kind === "editor" && t.path === tab.path);
+      if (opened) opened.draft = tab.draft;
+      else recovered.push({ path: `${entry.path}/${tab.path}`, draft: tab.draft });
+    }
+  }
+  return {version:1, selected:layout?.selected, layout:layout?.layout, recovered, workspaces};
+}

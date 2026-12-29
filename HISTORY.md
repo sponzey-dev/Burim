@@ -4,6 +4,11 @@
 
 ## English
 
+### [v0.3.1](https://github.com/sponzey-dev/Burim/releases/tag/v0.3.1)
+
+- Reloading the window reconnects each tab to its running terminal. This fixes duplicate Codex sessions that hid conversation names and prevented you from saving a new name.
+- The macOS title bar now shows the percentage of each service limit **remaining** by default. Click the summary to switch between **Remaining** and **Used**. Burim remembers your choice across projects and restarts.
+
 ### [v0.3.0](https://github.com/sponzey-dev/Burim/releases/tag/v0.3.0)
 
 - The macOS title bar shows the percentage of each service’s limit you’ve used. Click for reset times and the last update. Burim keeps custom Claude Code status lines intact and shows a dash when usage is unavailable.
@@ -139,6 +144,11 @@
 - The first Apple Silicon release brought folder tabs, an integrated terminal, text editing, Codex questions and approvals, skill management, and local plugins into one window.
 
 ## 한국어
+
+### [v0.3.1](https://github.com/sponzey-dev/Burim/releases/tag/v0.3.1)
+
+- 창을 다시 불러오면 각 탭이 실행 중인 터미널에 다시 연결됩니다. 같은 Codex 대화가 중복 실행돼 기존 대화명이 사라지고 새 이름을 저장할 수 없던 문제를 수정했습니다.
+- macOS 제목 막대에 서비스별 한도의 **남은 양**을 기본으로 표시합니다. 한도 표시를 클릭해 **남은 양**과 **사용률** 중 하나를 선택하면 다른 프로젝트와 다음 실행에도 적용됩니다.
 
 ### [v0.3.0](https://github.com/sponzey-dev/Burim/releases/tag/v0.3.0)
 

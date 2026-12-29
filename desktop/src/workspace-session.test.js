@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { layout, put, show, move, leaves } from "./split-layout.js";
-import { captureWorkspaces, restoreWorkspaces } from "./workspace-session.js";
+import { captureWorkspaces, reloadSession, restoreWorkspaces } from "./workspace-session.js";
 
 test("workspace search pins restore independently of folding, visits and tab pins", async () => {
   const a = {path:"/a/api", items:[], agentsCollapsed:true, lastVisit:7};
@@ -249,4 +249,47 @@ test("reordering tabs preserves the active session, pin groups and order on rest
   assert.deepEqual(current.layout.focus.items.map(t=>t.path??t.number),["pin.md",1,"b.png",2,"a.md"]);
   assert.deepEqual(current.layout.focus.items.map(t=>!!t.pinned),[true,true,false,false,false]);
   assert.equal(current.layout.focus.active.number,2);
+});
+
+test("Reload binds each project to its own running terminals, never disk resume commands", () => {
+  const live = [1, 2, 3, 4].map(id => ({
+    path: "/" + id + "/api", tabs: [{terminal: id, number: 1}]
+  }));
+  live[0].tabs.push({terminal: 5, number: 2});
+  const saved = {selected: "/1/api", workspaces: [
+    {path:"/1/api", active:1, tabs:[
+      {kind:"terminal", terminal:2, number:1, name:"wrong"},
+      {kind:"terminal", terminal:5, number:2, name:"second", codex:{id:"old"}},
+      {kind:"terminal", terminal:5, number:3},
+      {kind:"editor", path:"src/main.rs"},
+    ]},
+    {path:"/closed", tabs:[{kind:"terminal", terminal:99}]}
+  ]};
+  const current = reloadSession(live, saved);
+  assert.equal(current.workspaces.length, 4);
+  assert.equal(current.workspaces[0].tabs[current.workspaces[0].active].name, "second");
+  assert.equal(current.workspaces[0].tabs[1].path, "src/main.rs");
+  for (const frame of [current, reloadSession(live), reloadSession(live, current)]) {
+    const ids = frame.workspaces.flatMap(w=>w.tabs.filter(t=>t.kind==="terminal").map(t=>{
+      assert.equal(t.codex, undefined);
+      assert.notEqual(t.name, "wrong");
+      return t.terminal;
+    }));
+    assert.deepEqual(ids.sort(), [1,2,3,4,5]);
+  }
+  assert.deepEqual(reloadSession([], saved).workspaces, []);
+});
+
+test("Reload keeps retained file drafts without reviving saved terminals", () => {
+  const live = [{path:"/one", tabs:[]}];
+  const layout = {workspaces:[{path:"/one", tabs:[{kind:"editor",path:"a"}]}]};
+  const draft = {text:"retained"};
+  const retained = {workspaces:[{path:"/one", tabs:[
+    {kind:"terminal", number:1, codex:{id:"old"}},
+    {kind:"editor", path:"a", draft},
+    {kind:"editor", path:"b", draft},
+  ]}], recovered:[{path:"/other/c", draft}]};
+  const frame = reloadSession(live, layout, retained);
+  assert.deepEqual(frame.workspaces[0].tabs, [{kind:"editor", path:"a", draft}]);
+  assert.deepEqual(frame.recovered, [{path:"/other/c", draft}, {path:"/one/b", draft}]);
 });

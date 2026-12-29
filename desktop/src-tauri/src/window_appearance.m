@@ -10,6 +10,12 @@ void burim_main_window_appearance(void *nativeWindow) {
 @property(nonatomic,strong) NSPopover *popup;
 @property(nonatomic,strong) NSTextField *details;
 @property(nonatomic,copy) NSString *summary;
+@property(nonatomic,strong) NSPopUpButton *modeButton;
+@property(nonatomic,strong) NSTextField *modeLabel;
+@property(nonatomic,strong) NSDictionary *values;
+@property(nonatomic,copy) NSString *preferencePath;
+@property(nonatomic) BOOL showUsed;
+@property(nonatomic) BOOL saveFailed;
 @property(nonatomic,weak) NSWindow *host;
 @property(nonatomic,strong) id escapeMonitor;
 @property(nonatomic) void (*refreshUsage)(void);
@@ -34,7 +40,7 @@ void burim_main_window_appearance(void *nativeWindow) {
     [self.popup showRelativeToRect:self.button.bounds ofView:self.button preferredEdge:NSRectEdgeMinY];
     if (!self.popup.shown || self.escapeMonitor) return;
     // The editor or terminal can still be first responder while this
-    // read-only popover is visible. Don't send its dismissal to the PTY.
+    // popover is visible. Don't send its dismissal to the PTY.
     __weak BurimUsage *weakSelf = self;
     self.escapeMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
         handler:^NSEvent *(NSEvent *event) {
@@ -71,6 +77,24 @@ void burim_main_window_appearance(void *nativeWindow) {
     self.popup.delegate = self;
     self.popup.behavior = NSPopoverBehaviorTransient;
     self.popup.contentViewController = [NSViewController new];
+    // Match the per-user settings root used by the Rust desktop preferences.
+    NSDictionary *env = NSProcessInfo.processInfo.environment;
+    NSString *home = env[@"BURIM_SKILLS_HOME"] ?: env[@"HOME"];
+    if (home.isAbsolutePath) {
+        self.preferencePath = [home stringByAppendingPathComponent:@"Library/Application Support/Burim/usage-mode"];
+        self.showUsed = [[NSString stringWithContentsOfFile:self.preferencePath
+            encoding:NSUTF8StringEncoding error:nil] isEqualToString:@"used"];
+    }
+    NSView *panel = [[NSView alloc] initWithFrame:NSMakeRect(0,0,344,144)];
+    self.modeLabel = [NSTextField labelWithString:@""];
+    self.modeLabel.frame = NSMakeRect(16,113,146,18);
+    self.modeLabel.autoresizingMask = NSViewMinYMargin;
+    [panel addSubview:self.modeLabel];
+    self.modeButton = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(168,108,162,26) pullsDown:NO];
+    self.modeButton.autoresizingMask = NSViewMinYMargin;
+    self.modeButton.target = self;
+    self.modeButton.action = @selector(changeMode:);
+    [panel addSubview:self.modeButton];
     NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,344,100)];
     scroll.hasVerticalScroller = YES;
     scroll.autohidesScrollers = YES;
@@ -80,32 +104,61 @@ void burim_main_window_appearance(void *nativeWindow) {
     NSView *content = [[NSView alloc] initWithFrame:scroll.bounds];
     [content addSubview:self.details];
     scroll.documentView = content;
-    self.popup.contentViewController.view = scroll;
+    [panel addSubview:scroll];
+    self.popup.contentViewController.view = panel;
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(windowResized:) name:NSWindowDidResizeNotification object:window];
 }
 - (void)windowResized:(NSNotification *)notification { [self resize]; }
-- (void)update:(NSArray<NSString *> *)values {
+- (void)changeMode:(NSPopUpButton *)sender {
+    BOOL used = sender.indexOfSelectedItem == 1;
+    if (used == self.showUsed) return;
+    NSString *path = self.preferencePath;
+    BOOL saved = path && [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent
+        withIntermediateDirectories:YES attributes:nil error:nil] &&
+        [(used ? @"used" : @"remaining") writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    self.saveFailed = !saved;
+    if (saved) self.showUsed = used;
+    [self render];
+}
+- (void)update:(NSDictionary *)values {
+    self.values = values;
+    self.modeLabel.stringValue = values[@"label"];
+    [self.modeButton setAccessibilityLabel:values[@"label"]];
+    if (![self.modeButton.itemTitles isEqual:values[@"choices"]]) {
+        [self.modeButton removeAllItems];
+        [self.modeButton addItemsWithTitles:values[@"choices"]];
+    }
+    [self render];
+}
+- (void)render {
+    [self.modeButton selectItemAtIndex:self.showUsed ? 1 : 0];
+    NSArray *values = self.values[self.showUsed ? @"used" : @"remaining"];
     self.summary = values[0];
     self.button.toolTip = values[1];
     [self.button setAccessibilityLabel:values[1]];
-    self.details.stringValue = values[1];
+    self.details.stringValue = self.saveFailed
+        ? [NSString stringWithFormat:@"%@\n\n%@", self.values[@"save_error"], values[1]] : values[1];
     CGFloat height = ceil([self.details sizeThatFits:NSMakeSize(312, CGFLOAT_MAX)].height);
     self.details.frame = NSMakeRect(16,14,312,height);
     self.details.superview.frame = NSMakeRect(0,0,344,height + 28);
-    self.popup.contentSize = NSMakeSize(344,MIN(height + 28,300));
+    CGFloat bodyHeight = MIN(height + 28,300);
+    self.popup.contentSize = NSMakeSize(344,bodyHeight + 44);
+    self.details.enclosingScrollView.frame = NSMakeRect(0,0,344,bodyHeight);
+    [self.details scrollPoint:NSMakePoint(0,0)];
     [self resize];
 }
 @end
 
 void burim_usage(void *nativeWindow, const char *json, void (*refresh)(void)) {
     NSWindow *window = (__bridge NSWindow *)nativeWindow;
-    NSArray *values = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:strlen(json)] options:0 error:nil];
-    if (values.count != 2) return;
+    NSDictionary *values = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:strlen(json)] options:0 error:nil];
+    if (![values isKindOfClass:NSDictionary.class] || [values[@"choices"] count] != 2 ||
+        [values[@"remaining"] count] != 2 || [values[@"used"] count] != 2) return;
     BurimUsage *bar = nil;
     for (NSTitlebarAccessoryViewController *item in window.titlebarAccessoryViewControllers) {
         if ([item isKindOfClass:BurimUsage.class]) { bar = (BurimUsage *)item; break; }
     }
-    if (![values[0] length]) {
+    if (![values[@"remaining"][0] length]) {
         [bar.popup close];
         [bar removeFromParentViewController];
         return;

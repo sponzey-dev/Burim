@@ -237,11 +237,17 @@ fn write(path: &Path, session: &Session) -> io::Result<()> {
 }
 
 #[tauri::command]
-pub(super) fn load_workspace_session() -> Result<Option<Session>, Text> {
+pub(super) fn load_workspace_session(drafts_only: Option<bool>) -> Result<Option<Session>, Text> {
     read(&location()?)
         .map(|session| {
             session.map(|mut session| {
-                session.reconcile_named_tabs();
+                if drafts_only == Some(true) {
+                    for workspace in &mut session.workspaces {
+                        workspace.tabs.retain(|tab| matches!(tab, Tab::Editor { draft: Some(_), .. }));
+                    }
+                } else {
+                    session.reconcile_named_tabs();
+                }
                 session
             })
         })

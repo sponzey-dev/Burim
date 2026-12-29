@@ -92,6 +92,32 @@ fn codex(input: &Value) -> Report {
     report
 }
 
+#[derive(Clone, Copy)]
+enum DisplayMode {
+    Remaining,
+    Used,
+}
+
+impl DisplayMode {
+    fn percent(self, used: f64, locale: Locale) -> String {
+        let (value, key) = match self {
+            Self::Remaining => (100.0 - used, "usage.left_percent"),
+            Self::Used => (used, "usage.used_percent"),
+        };
+        // Avoid subtraction artifacts and never round partial usage to an endpoint.
+        let rounded = format!("{value:.6}");
+        let number = match rounded.trim_end_matches('0').trim_end_matches('.') {
+            "0" if used > 0.0 && used < 100.0 => "<0.000001",
+            "100" if used > 0.0 && used < 100.0 => ">99.999999",
+            "-0" => "0",
+            n => n,
+        };
+        Message::new(key)
+            .with("n", number.to_owned())
+            .render(locale)
+    }
+}
+
 #[derive(Default)]
 struct Service {
     report: Report,
@@ -124,7 +150,7 @@ impl Service {
             .iter()
             .any(|w| w.reset.is_some_and(|t| t <= now))
     }
-    fn display(&self, name: &str, locale: Locale, now: i64) -> (String, String) {
+    fn display(&self, name: &str, locale: Locale, now: i64, mode: DisplayMode) -> (String, String) {
         let time = |t| {
             DateTime::from_timestamp(t, 0)
                 .map(|d| d.with_timezone(&Local).format("%m/%d %H:%M").to_string())
@@ -153,7 +179,7 @@ impl Service {
             let expired = w.reset.is_some_and(|t| t <= now);
             let pct = w
                 .used
-                .map(|p| format!("{p}%"))
+                .map(|p| mode.percent(p, locale))
                 .unwrap_or_else(|| "—".into());
             if summary.is_none()
                 && self.note.is_none()
@@ -206,7 +232,7 @@ pub(super) struct Monitor {
     pending: Option<(mpsc::Sender<()>, mpsc::Receiver<Option<Report>>)>,
     last_fetch: Option<Instant>,
     requested: bool,
-    last_display: Option<(String, String)>,
+    last_display: Option<UsageDisplay>,
 }
 
 impl Monitor {
@@ -482,6 +508,43 @@ impl Active {
     }
 }
 
+// Keep both views of the same sample together so a late response cannot
+// undo a menu selection or trigger another provider query.
+#[derive(Serialize, PartialEq)]
+struct UsageDisplay {
+    remaining: (String, String),
+    used: (String, String),
+    label: &'static str,
+    choices: [&'static str; 2],
+    save_error: &'static str,
+}
+
+impl UsageDisplay {
+    fn new(rows: &[(String, &Service)], locale: Locale, now: i64) -> Self {
+        let render = |mode| {
+            let mut summary = String::new();
+            let mut detail = String::new();
+            for (name, service) in rows {
+                let (title, body) = service.display(name, locale, now, mode);
+                if !summary.is_empty() {
+                    summary.push_str("   ·   ");
+                    detail.push_str("\n\n");
+                }
+                summary.push_str(&title);
+                detail.push_str(&body);
+            }
+            (summary, detail)
+        };
+        Self {
+            remaining: render(DisplayMode::Remaining),
+            used: render(DisplayMode::Used),
+            label: locale.text("usage.mode"),
+            choices: [locale.text("usage.remaining"), locale.text("usage.used")],
+            save_error: locale.text("usage.save_failed"),
+        }
+    }
+}
+
 impl Monitor {
     pub(super) fn update(&mut self, app: &AppHandle, active: Active) {
         let locale = app.state::<crate::language::Language>().locale();
@@ -489,11 +552,12 @@ impl Monitor {
         self.observe_codex(active.codex, active.roots, now);
         let mut rows = Vec::new();
         if !self.active.is_empty() {
-            rows.push(self.codex.display("Codex", locale, now))
+            rows.push(("Codex".to_owned(), &self.codex))
         }
+        let unknown;
         if !active.claude.is_empty() {
             let mut groups = BTreeMap::new();
-            let unknown = Service {
+            unknown = Service {
                 note: Some("usage.unavailable"),
                 ..Default::default()
             };
@@ -513,21 +577,10 @@ impl Monitor {
                 } else {
                     format!("Claude {}", idx + 1)
                 };
-                rows.push(service.display(&title, locale, now));
+                rows.push((title, service));
             }
         }
-        let summary = rows
-            .iter()
-            .map(|r| r.0.as_str())
-            .collect::<Vec<_>>()
-            .join("   ·   ");
-        let detail = rows
-            .iter()
-            .map(|r| r.1.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let detail = format!("{}\n\n{detail}", locale.text("usage.title"));
-        let pair = (summary, detail);
+        let pair = UsageDisplay::new(&rows, locale, now);
         if self.last_display.as_ref() == Some(&pair) {
             return;
         }
@@ -579,6 +632,61 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn title_bar_defaults_to_remaining_for_the_first_valid_window() {
+        let mut service = Service::default();
+        service.accept(
+            Some(codex(&json!({"rateLimits":{
+                "primary":{"usedPercent":20,"windowDurationMins":300,"resetsAt":200},
+                "secondary":{"usedPercent":88,"windowDurationMins":10080}
+            }}))),
+            100,
+        );
+        let (summary, details) = service.display("Codex", Locale::Ko, 150, DisplayMode::Remaining);
+        assert_eq!(summary, "Codex 5시간 80% 남음");
+        assert!(details.contains("12% 남음"));
+        let view = UsageDisplay::new(&[("Codex".into(), &service)], Locale::Ko, 150);
+        assert_eq!(view.remaining.0, summary);
+        assert_eq!(view.remaining.1, details);
+        assert_eq!(view.used.0, "Codex 5시간 20% 사용");
+        assert!(view.used.1.contains("88% 사용"));
+        assert!(view.used.1.contains("초기화 시각 미제공"));
+        assert_eq!(
+            service
+                .display("Codex", Locale::Ko, 200, DisplayMode::Remaining)
+                .0,
+            "Codex 7일 12% 남음"
+        );
+    }
+
+    #[test]
+    fn both_modes_preserve_boundaries_and_missing_values() {
+        for (used, left) in [(0., "100"), (100., "0"), (42.5, "57.5"), (99.9, "0.1")] {
+            assert_eq!(
+                DisplayMode::Remaining.percent(used, Locale::En),
+                format!("{left}% left")
+            );
+            assert_eq!(
+                DisplayMode::Used.percent(used, Locale::En),
+                format!("{used}% used")
+            );
+        }
+        for n in [json!(-1), json!(101), Value::Null] {
+            let mut s = Service::default();
+            s.accept(
+                Some(claude(
+                    &json!({"rate_limits":{"five_hour":{"used_percentage":n,"resets_at":300}}}),
+                )),
+                100,
+            );
+            for mode in [DisplayMode::Used, DisplayMode::Remaining] {
+                let (summary, detail) = s.display("Claude", Locale::En, 200, mode);
+                assert_eq!(summary, "Claude —");
+                assert!(!detail.contains('%'));
+            }
+        }
+    }
+
+    #[test]
     fn quota_preserves_zero_and_distinct_windows_without_duplicating_default() {
         let primary = json!({"usedPercent":0,"windowDurationMins":300,"resetsAt":1900000000});
         let bucket =
@@ -606,14 +714,34 @@ mod provider_tests {
         let mut service = Service::default();
         service.accept(Some(claude(&data)), 1899999900);
         assert_eq!(
-            service.display("Claude", Locale::En, 1899999999).0,
-            "Claude 7d 42.5%"
+            service
+                .display("Claude", Locale::En, 1899999999, DisplayMode::Remaining)
+                .0,
+            "Claude 7d 57.5% left"
         );
         assert_eq!(
-            service.display("Claude", Locale::En, 1900000000).0,
+            service
+                .display("Claude", Locale::En, 1900000000, DisplayMode::Remaining)
+                .0,
             "Claude —"
         );
-        service.accept(None, 1900000001);
+        assert_eq!(
+            service
+                .display("Claude", Locale::En, 1899999999, DisplayMode::Used)
+                .0,
+            "Claude 7d 42.5% used"
+        );
+        service.accept(None, 1899999999);
+        let (summary, last) =
+            service.display("Claude", Locale::En, 1899999999, DisplayMode::Remaining);
+        assert_eq!(summary, "Claude —");
+        assert!(last.contains("57.5% left") && last.contains("last known"));
+        assert!(
+            !service
+                .display("Claude", Locale::En, 1900000000, DisplayMode::Used)
+                .1
+                .contains('%')
+        );
         assert_eq!(service.note, Some("usage.stale"));
         assert!(
             claude(&json!({"rate_limits":{"spend_limit":{"used_percentage":88}}}))

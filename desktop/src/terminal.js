@@ -77,7 +77,7 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
     workspace.review?.signal(item, event);
   });
   terminal.parser.registerOscHandler(7501, payload => {
-    codexStatus.update(payload);
+    if (!run?.replaying) codexStatus.update(payload);
     return true;
   });
   // The PTY reader validates resume reports before sending output to xterm.
@@ -85,7 +85,7 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
   function finishShell(current) {
     if (!current.starting && !disposed && current === run) shellExited();
   }
-  async function start(codex = null, preserveOutput = false, candidate = null, projectAgent = null, location = null) {
+  async function start(codex = null, preserveOutput = false, candidate = null, projectAgent = null, location = null, attach = null) {
     if (disposed || run?.starting || (run?.live && !candidate)) return;
     const previous = run;
     if (projectAgent?.source) {
@@ -126,7 +126,11 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
         changed();
         return;
       }
-      if (event === "output") terminal.write(new Uint8Array(data));
+      if (event === "replay") {
+        // Do not answer past device queries or re-emit Codex status events.
+        current.replaying = true;
+        terminal.write(new Uint8Array(data), () => { current.replaying = false; });
+      } else if (event === "output") terminal.write(new Uint8Array(data));
       else if (event === "ended") {
         current.ended = true;
         current.live = false;
@@ -141,9 +145,11 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
     };
     try {
       const { cols, rows } = terminal;
-      current.ready = invoke("start_terminal", {
-        id, cols, rows, output, codex, previous: previous?.id ?? null, candidate, projectAgent, location,
-      });
+      current.ready = attach != null
+        ? invoke("attach_terminal", { id, terminal: attach, cols, rows, output })
+        : invoke("start_terminal", {
+            id, number, cols, rows, output, codex, previous: previous?.id ?? null, candidate, projectAgent, location,
+          });
       const result = await current.ready;
       current.id = result.terminal;
       current.codex = result.codex;
@@ -159,7 +165,7 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
       if (canInput() && (document.activeElement === document.body || status.contains(document.activeElement))) focus();
     } catch (detail) {
       current.ended = true;
-      if (projectAgent || location) {
+      if (projectAgent || location || attach != null) {
         throw detail;
       } else if (candidate && current === run && !disposed) {
         run = previous;
@@ -200,7 +206,7 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
   });
   let pending = Promise.resolve();
   terminal.onData((data) => {
-    if (!visible() || !canInput() || !run?.live) return;
+    if (!visible() || !canInput() || !run?.live || run.replaying) return;
     const current = run;
     pending = pending.then(() => {
       if (!disposed && current === run && current.live) {
@@ -223,7 +229,7 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
       return conversationName ?? item.customName ?? defaultName();
     },
     terminalId: () => run?.id, running: () => run?.live, busy: () => run?.starting || choosingRetry,
-    mount(codex, isCodexPrompt, projectAgent, location) {
+    mount(codex, isCodexPrompt, projectAgent, location, attach) {
       terminal.open(host);
       bindMessage(terminal.textarea, "terminal.input", undefined, "aria-label");
       const unbindLinks = bindTerminalLinks(terminal, workspace.path, async (target, raw) => {
@@ -266,7 +272,7 @@ export function createTerminal(workspace, number, canInput, changed, shellExited
       };
       observer.observe(host);
       if (canInput()) focus();
-      return start(codex, false, null, projectAgent, location);
+      return start(codex, false, null, projectAgent, location, attach);
     },
     close() {
       if (run?.id == null) return;

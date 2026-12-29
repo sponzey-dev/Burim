@@ -19,6 +19,7 @@ mod codex_history;
 mod codex_resume;
 mod codex_title;
 mod usage;
+mod terminal_reload;
 mod conversation_recovery;
 mod editor;
 mod tree;
@@ -70,6 +71,7 @@ struct Desktop {
 
 #[derive(Default)]
 struct Workspaces {
+    view_loaded: bool,
     next_id: u32,
     next_session: u32,
     next_item: u32,
@@ -144,6 +146,9 @@ struct TerminalAgent {
 }
 
 struct Shell {
+    number: u32,
+    output: terminal_reload::Output,
+    source_missing: bool,
     submitted: Option<codex_resume::Owner>,
     agent: Option<TerminalAgent>,
     resume: codex_resume::Reports,
@@ -157,7 +162,7 @@ struct Shell {
 
 enum ShellExit {
     Agent,
-    Watching(Channel<TerminalEvent>),
+    Watching,
     Exited,
 }
 
@@ -179,6 +184,7 @@ struct RecentFolders {
 #[serde(tag = "event", content = "data", rename_all = "camelCase")]
 enum TerminalEvent {
     Output(Vec<u8>),
+    Replay(Vec<u8>),
     CodexLinked,
     Ended(Option<String>),
     ShellExited,
@@ -226,10 +232,10 @@ impl Workspaces {
             .values_mut()
             .flat_map(|folder| folder.shells.values_mut())
         {
-            if let ShellExit::Watching(output) = &shell.exit
+            if let ShellExit::Watching = &shell.exit
                 && matches!(shell.child.try_wait(), Ok(Some(_)))
             {
-                let _ = output.send(TerminalEvent::ShellExited);
+                shell.output.send(TerminalEvent::ShellExited);
                 shell.exit = ShellExit::Exited;
             }
         }
@@ -810,6 +816,7 @@ fn spawn_terminal(
     size: PtySize,
     output: Channel<TerminalEvent>,
     launched_agent: Option<agent_launch::Agent>,
+    number: u32,
 ) -> Result<Shell, Text> {
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
@@ -822,7 +829,7 @@ fn spawn_terminal(
     let exit = if launched_agent.is_some() {
         ShellExit::Agent
     } else {
-        ShellExit::Watching(output.clone())
+        ShellExit::Watching
     };
     drop(pair.slave);
     let (input, writes) = sync_channel::<String>(64);
@@ -833,6 +840,8 @@ fn spawn_terminal(
             }
         }
     });
+    let stream = terminal_reload::Output::new(output);
+    let output = stream.clone();
     std::thread::spawn(move || {
         let mut reports = codex_resume::ReportStream::default();
         let mut bytes = [0; 8192];
@@ -843,25 +852,23 @@ fn spawn_terminal(
                     reports.feed(&bytes[..n], |report| {
                         record_codex_resume(&app, id, terminal, report, &output)
                     });
-                    if output
-                        .send(TerminalEvent::Output(bytes[..n].to_vec()))
-                        .is_err()
-                    {
-                        return;
-                    }
+                    output.send(TerminalEvent::Output(bytes[..n].to_vec()));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 // The master can report EIO after the slave side closes.
                 Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
                 Err(e) => {
-                    let _ = output.send(TerminalEvent::Ended(Some(e.to_string())));
+                    output.send(TerminalEvent::Ended(Some(e.to_string())));
                     return;
                 }
             }
         }
-        let _ = output.send(TerminalEvent::Ended(None));
+        output.send(TerminalEvent::Ended(None));
     });
     Ok(Shell {
+        number,
+        output: stream,
+        source_missing: false,
         submitted: None,
         agent: None,
         resume,
@@ -1567,6 +1574,7 @@ fn start_terminal(
     cols: u16,
     rows: u16,
     output: Channel<TerminalEvent>,
+    number: u32,
     codex: Option<codex_resume::Resume>,
     previous: Option<u32>,
     candidate: Option<codex_resume::Candidate>,
@@ -1698,7 +1706,9 @@ fn start_terminal(
         pty_size(cols, rows)?,
         output,
         running_agent,
+        number,
     )?;
+    shell.source_missing = source_missing;
     let retry = pending_codex.is_some();
     shell.pending_codex = pending_codex;
     folder.shells.insert(terminal, shell);
@@ -1719,7 +1729,7 @@ fn record_codex_resume(
     id: u32,
     terminal: u32,
     report: &str,
-    output: &Channel<TerminalEvent>,
+    output: &terminal_reload::Output,
 ) {
     let desktop = app.state::<Desktop>();
     let revision = {
@@ -1757,7 +1767,7 @@ fn record_codex_resume(
             }
             match check_codex(&desktop, id, terminal, revision, None) {
                 Ok(Some(_)) => {
-                    let _ = output.send(TerminalEvent::CodexLinked);
+                    output.send(TerminalEvent::CodexLinked);
                     break;
                 }
                 Ok(None) => continue,
@@ -2114,6 +2124,9 @@ fn manual_codex_link_requires_the_same_tab_profile_and_local_source() {
     let desktop = Desktop::default();
     let runtime = agent_launch::Runtime::new().unwrap();
     let mut shell = Shell {
+        number: 1,
+        output: Default::default(),
+        source_missing: false,
         submitted,
         agent: None,
         resume: Default::default(),
@@ -2285,6 +2298,24 @@ fn manual_codex_link_requires_the_same_tab_profile_and_local_source() {
     let agent = live.agent.as_mut().unwrap();
     agent.conversation = conversation;
     agent.save = save;
+    // Reload preserves the foreground owner and confirmed conversation, even
+    // when the terminal was not part of a previous on-disk session.
+    let attach = |w: &mut Workspaces, folder, tab| {
+        w.attach_output(folder, tab, PtySize::default(), Channel::new(|_| Ok(())))
+    };
+    assert!(attach(&mut w, id + 1, 1).is_err());
+    assert!(attach(&mut w, id, 99).is_err());
+    for _ in 0..2 {
+        let tabs = serde_json::to_value(w.reload_tabs().unwrap()).unwrap();
+        assert_eq!(tabs, serde_json::json!([{"path":root,"tabs":[{"terminal":1,"number":1}]}]));
+        assert_eq!(attach(&mut w, id, 1).unwrap().terminal, 1);
+        let live = w.shell_mut(id, 1).unwrap();
+        assert_eq!(live.child.process_id(), Some(pid as u32));
+        assert_eq!(
+            live.current_conversation(1, Agent::Codex, Some(&runtime)),
+            Some((root.clone(), key.into()))
+        );
+    }
     let mut session: workspace_session::Session = serde_json::from_value(serde_json::json!({
         "version":1, "selected":root, "workspaces":[{"path":root,"active":0,
             "tabs":[{"kind":"terminal","number":1,"terminal":1}]}]
@@ -2330,6 +2361,9 @@ fn manual_codex_link_requires_the_same_tab_profile_and_local_source() {
         drop(pair.slave);
         let pid = child.process_id().unwrap() as i32;
         let mut next = Shell {
+            number: 2,
+            output: Default::default(),
+            source_missing: false,
             submitted: None,
             agent: None,
             resume: Default::default(),
@@ -2756,6 +2790,8 @@ fn main() {
             register_folder,
             restore_folder,
             workspace_session::load_workspace_session,
+            terminal_reload::live_workspace_tabs,
+            terminal_reload::attach_terminal,
             workspace_session::retire_kept_draft,
             recovery::checkpoint_editor,
             recovery::load_recovery,

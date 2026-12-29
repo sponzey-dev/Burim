@@ -36,7 +36,7 @@ import { createWorkReview, completedReview, renderReviewButton } from "./work-re
 import { ClosedFiles, Locations } from "./navigation.js";
 import { tabSwitch, bindSwitchKeys, renderSwitch } from "./tab-switch.js";
 import { layout, move, put, remove, owner, togglePin, leaves, show, dismiss, displayRoot, equalize, toggleZoom } from "./split-layout.js";
-import { captureWorkspaces, restoreWorkspaces } from "./workspace-session.js";
+import { captureWorkspaces, reloadSession, restoreWorkspaces } from "./workspace-session.js";
 import { bindWorkspaceSwitch } from "./workspace-switch.js";
 import { discover, additions, uniqueCandidate, visibleForAssignment } from "./conversation-discovery.js";
 import { destination as recoveryDestination } from "./recovery.js";
@@ -919,9 +919,9 @@ function newTerminal(workspace, savedTab, projectAgent, location) {
   });
   addItem(workspace, item, savedNumber == null && !projectAgent?.fromRecent);
   return item.mount(codex, () => isCurrentAgent(item) && item.agentObserved &&
-    item.agent.name === "Codex" && !item.agentStatus?.blocked, projectAgent, location)
+    item.agent.name === "Codex" && !item.agentStatus?.blocked, projectAgent, location, savedTab?.terminal)
     .then(() => workspace.items.includes(item) ? item : undefined, error => {
-      if (projectAgent || location) removeItem(workspace, item, true);
+      if (projectAgent || location || savedTab?.terminal != null) removeItem(workspace, item, true);
       throw error;
     });
 }
@@ -2308,12 +2308,37 @@ function renderWorkspaceRecovery() {
   }
 }
 
+// This WebView's tab layout is disposable. Do not put file contents, terminal
+// output, process arguments or a conversation resume command in browser storage.
+const reloadKey = "burim.reload-layout";
+window.addEventListener("pagehide", () => {
+  if (restoring || closing) return;
+  try {
+    const frame = captureWorkspaces(orderedWorkspaces(), selected, new Set(), [], slots);
+    sessionStorage.setItem(reloadKey, JSON.stringify(frame));
+  } catch { /* Native tabs can still be attached without a layout. */ }
+});
+
+async function sessionForWindow() {
+  const live = await invoke("live_workspace_tabs");
+  if (live == null) return invoke("load_workspace_session");
+  const retained = await invoke("load_workspace_session", { draftsOnly: true }).catch(error => {
+    restoreReadFailed = true;
+    restorationFailures.push({ error });
+  });
+  try {
+    return reloadSession(live, JSON.parse(sessionStorage.getItem(reloadKey)), retained);
+  } catch {
+    return reloadSession(live, null, retained);
+  }
+}
+
 async function restoreLastWorkspace() {
   restoring = true;
   const surfaces = [document.querySelector("aside"), document.querySelector("main")];
   for (const surface of surfaces) surface.inert = true;
   try {
-    const session = await invoke("load_workspace_session");
+    const session = await sessionForWindow();
     if (!session) return;
     recoveredDrafts = session.recovered;
     const workspace = await restoreWorkspaces(session, async path => {
