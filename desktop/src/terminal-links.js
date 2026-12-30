@@ -138,7 +138,8 @@ export function terminalLinks(terminal, y, root) {
     }
     const target = terminalTarget(text, root);
     if (!target && !namedFileHost(text)) continue;
-    if (target?.path && !/^(?:file:|\.?\/)/i.test(text) &&
+    // A Markdown destination is explicit even without an extension (e.g. SHA256SUMS).
+    if (target?.path && !match[1] && !/^(?:file:|\.?\/)/i.test(text) &&
         !/(?:^|\/)(?:Makefile|Dockerfile|README|LICENSE)$|\.[\p{L}][\p{L}\d_-]{0,15}$/u.test(target.path)) continue;
     const first = line.cells[start];
     const last = line.cells[end - 1];

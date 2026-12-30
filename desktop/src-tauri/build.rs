@@ -9,6 +9,8 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=CoreServices");
         println!("cargo:rerun-if-changed=src/tree_trash.m");
+        println!("cargo:rerun-if-changed=src/terminal_file.m");
+        println!("cargo:rustc-link-lib=framework=UniformTypeIdentifiers");
         println!("cargo:rerun-if-changed=src/pdf_preview.m");
         println!("cargo:rustc-link-lib=framework=CoreGraphics");
         println!("cargo:rustc-link-lib=framework=ImageIO");
@@ -19,6 +21,7 @@ fn main() {
                 "src/window_appearance.m",
                 "src/file_events.m",
                 "src/tree_trash.m",
+                "src/terminal_file.m",
                 "src/pdf_preview.m",
             ])
             .flag("-fobjc-arc")

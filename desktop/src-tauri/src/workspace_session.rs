@@ -64,6 +64,13 @@ enum Tab {
             deserialize_with = "read_tab_name"
         )]
         codex_draft: Option<String>,
+        #[serde(
+            default,
+            rename = "nameDraft",
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "read_name_draft"
+        )]
+        name_draft: Option<NameDraft>,
         #[serde(default, skip_serializing)]
         terminal: Option<u32>,
         #[serde(
@@ -77,6 +84,24 @@ enum Tab {
         path: PathBuf,
         draft: Option<Draft>,
     },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct NameDraft {
+    agent: String,
+    id: Option<String>,
+    value: String,
+}
+
+fn read_name_draft<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<NameDraft>, D::Error> {
+    let value = serde_json::Value::deserialize(input)?;
+    Ok(serde_json::from_value::<NameDraft>(value).ok().filter(|d| {
+        matches!(d.agent.as_str(), "Codex" | "Claude Code")
+            && d.id.as_deref().is_none_or(crate::codex_resume::session_id)
+            && !d.value.trim().is_empty()
+    }))
 }
 
 fn read_tab_name<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
@@ -260,7 +285,7 @@ pub(super) fn load_workspace_session(drafts_only: Option<bool>) -> Result<Option
 
 // A second window may have replaced the normal session since launch. Serialize
 // the read/modify/write with normal quits and compare the original draft.
-fn session_lock(path: &Path) -> io::Result<fs::File> {
+pub(super) fn session_lock(path: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     fs::create_dir_all(path.parent().unwrap())?;
     let lock = fs::File::options()
@@ -314,6 +339,19 @@ pub(super) fn save(session: &Session) -> Result<(), Text> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_names_stay_with_the_original_agent_and_conversation() {
+        for agent in ["Codex", "Claude Code"] {
+            let draft = serde_json::json!({"agent":agent,"id":"019b1c60-8fb6-7520-8f49-5a970cebce51","value":"초안"});
+            let mut tab = serde_json::json!({"kind":"terminal","number":1,"nameDraft":draft});
+            let round_trip =
+                |tab| serde_json::to_value(serde_json::from_value::<Tab>(tab).unwrap()).unwrap();
+            assert_eq!(round_trip(tab.clone()), tab);
+            tab["nameDraft"]["id"] = serde_json::json!("broken");
+            assert!(round_trip(tab).get("nameDraft").is_none());
+        }
+    }
 
     #[test]
     fn optional_workspace_flags_preserve_v1_tabs_and_ignore_bad_values() {

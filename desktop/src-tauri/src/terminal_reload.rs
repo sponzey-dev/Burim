@@ -146,6 +146,8 @@ pub(super) fn live_workspace_tabs(
     let mut workspaces = desktop.workspaces.lock().map_err(message)?;
     let live = workspaces.reload_tabs();
     if live.is_some() {
+        workspaces.review_generation += 1;
+        desktop.languages.close(None);
         // These handles belonged to the discarded view. Drop locks without
         // retiring checkpoints so load_recovery can offer them again.
         *desktop.recovery.lock().map_err(message)? = Default::default();

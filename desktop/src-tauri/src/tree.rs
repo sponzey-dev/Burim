@@ -145,6 +145,18 @@ fn confirmed_external_file(
     Ok(Some(path.to_owned()))
 }
 
+pub(crate) fn reveal_file(file: &Path) -> Result<(), Text> {
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(file)
+        .status()
+        .map_err(message)?;
+    if !status.success() {
+        return Err(Message::new("editor.reveal_failed").into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn reveal_terminal_file(
     window: tauri::Window,
@@ -180,14 +192,7 @@ pub(crate) async fn reveal_terminal_file(
                 .blocking_show()
         })?;
         if let Some(file) = selected {
-            let status = std::process::Command::new("/usr/bin/open")
-                .arg("-R")
-                .arg(file)
-                .status()
-                .map_err(message)?;
-            if !status.success() {
-                return Err(Message::new("editor.reveal_failed").into());
-            }
+            reveal_file(&file)?;
         }
         Ok(())
     })

@@ -274,6 +274,25 @@ pub(super) enum Change {
     Conflict { disk: String },
 }
 
+pub(super) fn save_replacement(
+    root: &Path,
+    path: &Path,
+    before: &str,
+    after: String,
+    same_file: impl Fn() -> bool,
+) -> std::io::Result<bool> {
+    let mut document = Document::open(root, path)?;
+    if document.text != before || !same_file() {
+        return Ok(false);
+    }
+    // Replacements preserve each original line ending, including mixed files.
+    document.text = after;
+    Ok(matches!(
+        document.save_checked(None, same_file)?,
+        SaveResult::Saved
+    ))
+}
+
 pub(super) fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text))
 }
@@ -554,6 +573,88 @@ pub(super) async fn editor_pdf_page(
         .map_err(message);
     #[cfg(not(target_os = "macos"))]
     Ok(None)
+}
+
+fn stylesheet(root: &Path, path: &Path) -> Option<String> {
+    const MAX_CSS: u64 = 1024 * 1024;
+    let target = document::resolve(root, path).ok()?;
+    if target != root.join(path) || !target.extension()?.eq_ignore_ascii_case("css") {
+        return None;
+    }
+    let file = open_project_file(&target).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut css = String::new();
+    file.take(MAX_CSS + 1).read_to_string(&mut css).ok()?;
+    (css.len() as u64 <= MAX_CSS && document::validate_text(&css).is_ok()).then_some(css)
+}
+
+#[test]
+fn html_stylesheets_are_bounded_project_css() {
+    use std::{fs, os::unix::fs::symlink};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::write(root.join("page.CSS"), "body{}").unwrap();
+    assert_eq!(
+        stylesheet(&root, Path::new("page.CSS")).as_deref(),
+        Some("body{}")
+    );
+    fs::write(root.join("other.txt"), "body{}").unwrap();
+    symlink(root.join("other.txt"), root.join("alias.css")).unwrap();
+    fs::File::create(root.join("large.css"))
+        .unwrap()
+        .set_len(1024 * 1024 + 1)
+        .unwrap();
+    for path in ["other.txt", "alias.css", "large.css"] {
+        assert!(stylesheet(&root, Path::new(path)).is_none());
+    }
+}
+
+#[tauri::command]
+pub(super) async fn editor_preview_css(
+    desktop: State<'_, Desktop>,
+    id: u32,
+    path: PathBuf,
+) -> Result<Option<String>, Text> {
+    let root = desktop
+        .workspaces
+        .lock()
+        .map_err(message)?
+        .folder_mut(id)?
+        .path
+        .clone();
+    tauri::async_runtime::spawn_blocking(move || stylesheet(&root, &path))
+        .await
+        .map_err(message)
+}
+
+#[tauri::command]
+pub(super) async fn editor_open_html(
+    window: tauri::Window,
+    desktop: State<'_, Desktop>,
+    id: u32,
+    document_id: u32,
+    base: String,
+) -> Result<(), Text> {
+    if window.label() != "main" {
+        return Err(Message::new("editor.preview_web_blocked").into());
+    }
+    let (root, path) = {
+        let mut workspaces = desktop.workspaces.lock().map_err(message)?;
+        let doc = workspaces
+            .folder_mut(id)?
+            .editor
+            .get(&document_id)
+            .and_then(|editor| editor.current.as_ref())
+            .ok_or(Message::new("error.file_closed"))?;
+        (doc.folder.clone(), doc.relative.clone())
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::terminal_file::open_html(&root, id, path, &base)
+    })
+    .await
+    .map_err(message)?
 }
 
 #[tauri::command]

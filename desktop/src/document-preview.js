@@ -1,9 +1,14 @@
+import { isHtml } from "./html-preview.js";
+import { isMarkdown } from "./markdown.js";
+
 export function fileView(path) {
   if (/\.pdf$/i.test(path)) return "pdf";
   if (/\.(png|jpe?g|webp|gif)$/i.test(path)) return "image";
 }
 
-export const hasPreview = path => /\.(svg|csv|json)$/i.test(path);
+export const hasPreview = path => isHtml(path) || /\.(svg|csv|json)$/i.test(path);
+
+export const hasTextPreview = path => isMarkdown(path) || hasPreview(path);
 
 // Bound DOM work independently of the editor's byte limit.
 const limit = 30000;

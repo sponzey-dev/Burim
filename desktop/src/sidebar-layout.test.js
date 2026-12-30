@@ -138,3 +138,47 @@ test("explicit jumps reveal only the target inside the workspace list, falling b
   revealWorkspaceTarget(list, rows[2]);
   assert.equal(list.scrollTop, 160);
 });
+
+test("the workspace heading counts registered projects once, regardless of tabs or visibility", async () => {
+  const { updateWorkspaceCount } = await import("./sidebar-layout.js");
+  const heading = {
+    lastElementChild: {}, toggleAttribute() {},
+    setAttribute(key, value) { this[key] = value; },
+  };
+  const open = new Map();
+  const counts = [];
+  const render = () => {
+    updateWorkspaceCount(heading, open);
+    counts.push(heading.lastElementChild.textContent);
+    assert.match(heading["aria-label"], new RegExp("\\b" + open.size + "\\b"));
+  };
+  render();
+  const first = {path:"/a/api", items:[{}, {}], agentsCollapsed:true};
+  open.set(1, first);
+  render();
+  open.set(1, first);
+  render();
+  open.set(2, {path:"/b/api", items:[]});
+  render();
+  first.hidden = true;
+  render();
+  open.delete(1);
+  render();
+  open.delete(2);
+  render();
+  assert.deepEqual(counts, ["0", "1", "1", "2", "2", "1", "0"]);
+});
+
+test("folding all agents retains the project of the first visible agent", async () => {
+  const { rememberWorkspacePosition } = await import("./sidebar-layout.js");
+  const {list, rows} = scrollingList();
+  const [title, agent, next] = rows;
+  title.y = 155;
+  agent.closest = () => ({querySelector: () => title});
+  const restore = rememberWorkspacePosition(list, true);
+  title.y = 75;
+  agent.hidden = true;
+  next.y = 110;
+  restore();
+  assert.equal(list.scrollTop, 75);
+});

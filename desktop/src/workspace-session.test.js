@@ -293,3 +293,25 @@ test("Reload keeps retained file drafts without reviving saved terminals", () =>
   assert.deepEqual(frame.workspaces[0].tabs, [{kind:"editor", path:"a", draft}]);
   assert.deepEqual(frame.recovered, [{path:"/other/c", draft}, {path:"/one/b", draft}]);
 });
+
+test("Reload keeps the exact owner of an interrupted title, including Claude", () => {
+  for (const name of ["Codex", "Claude Code"]) {
+    const live = [{ path: "/a/api", tabs: [{ terminal: 11, number: 1 }] }];
+    const item = { kind:"terminal", number:1, terminalId:()=>11,
+      agent:{name, pid:45, started:"first", save:{id:"x"}, pendingName:"초안", pendingTarget:"x"} };
+    const capture = () => {
+      const layout = captureWorkspaces([{path:"/a/api",items:[item]}]);
+      return reloadSession(live,layout).workspaces[0].tabs[0];
+    };
+    for (const field of ["pendingName", "heldName", "writingName", "confirmName", "pausedName", "failedName"]) {
+      if (field !== "pendingName") item.agent[field] = {id:"x",value:"초안"};
+      const tab = capture();
+      assert.equal(tab.nameDraft?.id,"x",field);
+      assert.equal(tab.nameDraft.agent,name);
+      assert.equal(tab.nameDraft.value,"초안");
+      assert.equal(tab.codexDraft,undefined);
+      delete item.agent[field];
+      delete item.agent.pendingName;
+    }
+  }
+});

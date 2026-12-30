@@ -8,7 +8,10 @@
   <body>
     <aside id="sidebar" class="sidebar" aria-label="Workspaces" data-i18n-aria="ui.workspaces">
       <div class="sidebar-heading">
-        <h1 data-i18n="ui.workspaces">Workspaces</h1>
+        <div class="workspace-caption">
+          <h1><span data-i18n="ui.workspaces">Workspaces</span><span id="workspace-count" aria-hidden="true"></span></h1>
+          <button id="fold-agents" type="button" aria-controls="workspaces" hidden></button>
+        </div>
         <div class="sidebar-actions">
           <button id="search-workspaces" type="button" aria-haspopup="dialog" hidden></button>
           <button id="agent-input-filter" type="button" aria-pressed="false" aria-controls="workspaces" hidden></button>
@@ -39,6 +42,14 @@
               <input type="search" spellcheck="false" data-i18n-aria="file_search.query" data-i18n-placeholder="file_search.query">
               <button type="button" data-i18n="file_search.submit" disabled>Search</button>
             </div>
+            <details id="replace-options">
+              <summary data-i18n="batch.open"></summary>
+              <div class="file-search-input">
+                <input type="text" spellcheck="false" data-i18n-aria="batch.with" data-i18n-placeholder="batch.with">
+                <button type="button" data-i18n="batch.preview" disabled></button>
+              </div>
+            </details>
+            <button id="replace-report" type="button" hidden></button>
             <p role="status"></p>
             <p class="file-search-notice"></p>
             <p role="alert"></p>
@@ -120,6 +131,20 @@
         </div>
       </section>
     </template>
+    <dialog id="workspace-replace" aria-labelledby="replace-title">
+      <h2 id="replace-title"></h2>
+      <div class="replace-root"></div>
+      <div class="replace-terms"></div>
+      <p role="status"></p>
+      <label><input type="checkbox"> <span data-i18n="batch.all"></span></label>
+      <small class="replace-scope" data-i18n="batch.scope"></small>
+      <div class="replace-files"></div>
+      <footer>
+        <strong aria-live="polite"></strong>
+        <button type="button" class="dismiss" data-i18n="ui.cancel"></button>
+        <button type="button" class="primary" disabled></button>
+      </footer>
+    </dialog>
     <dialog id="workspace-search" data-i18n-aria="workspace_search.title">
       <header>
         <input type="text" autofocus spellcheck="false" autocomplete="off" aria-controls="workspace-results"

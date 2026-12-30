@@ -60,6 +60,8 @@ function foldMarker(open) {
 
 export function createCodeEditor(parent, path, text, draft, changed, openLine, leaveEditor, record) {
   const grammar = new Compartment();
+  const tools = new Compartment();
+  let language = [];
   let revision = 0;
   const lock = new Compartment();
   const locked = busy => [EditorState.readOnly.of(busy), EditorView.editable.of(!busy)];
@@ -67,7 +69,7 @@ export function createCodeEditor(parent, path, text, draft, changed, openLine, l
     return codeState(doc, selection, [
       lock.of(locked(busy)),
       EditorState.tabSize.of(4),
-      grammar.of([]), syntaxHighlighting(colors), bracketMatching({ renderMatch: bracketDecorations }),
+      tools.of(language), grammar.of([]), syntaxHighlighting(colors), bracketMatching({ renderMatch: bracketDecorations }),
       lineNumbers(), foldGutter({ markerDOM: foldMarker }), indentation(doc), highlightActiveLineGutter(), highlightActiveLine(),
       EditorView.lineWrapping,
       EditorView.contentAttributes.of({ spellcheck: "false", autocorrect: "off", autocapitalize: "off" }),
@@ -126,6 +128,11 @@ export function createCodeEditor(parent, path, text, draft, changed, openLine, l
 
   return {
     view,
+    language(extensions) {
+      if (!language.length && !extensions.length) return;
+      language = extensions;
+      view.dispatch({ effects: tools.reconfigure(language) });
+    },
     setPath(next) {
       path = next;
       void applySyntax(view.state.sliceDoc());

@@ -1,3 +1,4 @@
+import { createReplacePanel } from "./workspace-replace.js";
 import { foldAscii } from "./editor-find.js";
 import { bindMessage } from "./i18n.js";
 
@@ -17,15 +18,16 @@ export function searchResultRange(text, { line, column }, query) {
 }
 
 export function createSearchRequest(invoke, render) {
-  let latest = 0;
+  // The native cancellation counter survives a WebView reload.
+  let latest = Date.now();
   let pending = false;
   return {
-    async run(id, query) {
+    async run(id, query, preview) {
       const request = ++latest;
       pending = true;
       render("loading");
       try {
-        const result = await invoke("editor_search", { id, query, request });
+        const result = await invoke(preview ? "editor_replace_preview" : "editor_search", { id, query, request, ...preview });
         if (request === latest) render("results", result);
       } catch {
         if (request === latest) render("failed");
@@ -43,7 +45,7 @@ export function createSearchRequest(invoke, render) {
   };
 }
 
-export function createWorkspaceSearch(panel, invoke, navigate) {
+export function createWorkspaceSearch(panel, invoke, navigate, editing) {
   const input = panel.querySelector("input");
   const submit = panel.querySelector("button");
   const status = panel.querySelector("[role=status]");
@@ -53,7 +55,15 @@ export function createWorkspaceSearch(panel, invoke, navigate) {
   let workspace;
   let query;
   let opening;
+  const replace = createReplacePanel(panel, invoke, editing, () => workspace, reset,
+    options => request.run(workspace.id, input.value, options));
   const request = createSearchRequest(invoke, (state, result) => {
+    if (state !== "loading") replace.syncPanel();
+    if (state === "results" && result.files) {
+      bindMessage(status, null);
+      replace.review(result);
+      return;
+    }
     list.replaceChildren();
     bindMessage(status, state === "results" ? (result.hits.length ? "file_search.results" : "file_search.empty")
       : `file_search.${state}`, { count: result?.hits.length });
@@ -89,6 +99,7 @@ export function createWorkspaceSearch(panel, invoke, navigate) {
   function reset() {
     opening = undefined;
     request.invalidate();
+    replace.reset();
     list.replaceChildren();
     bindMessage(status, null);
     bindMessage(notice, null);
@@ -99,6 +110,7 @@ export function createWorkspaceSearch(panel, invoke, navigate) {
   function search() {
     if (!workspace || !input.value) return;
     opening = undefined;
+    reset();
     query = input.value;
     void request.run(workspace.id, query);
   }
@@ -115,6 +127,7 @@ export function createWorkspaceSearch(panel, invoke, navigate) {
     show(project) {
       workspace = project;
       panel.hidden = false;
+      replace.reset();
       input.focus();
     },
     close() {

@@ -8,6 +8,8 @@ use std::{
 };
 use tauri::{AppHandle, Manager, State};
 
+pub(super) mod replace;
+
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_RESULTS: usize = 200;
 const EXCERPT_CONTEXT: usize = 72;
@@ -69,30 +71,30 @@ fn excerpt(line: &str, column: usize) -> String {
     )
 }
 
-fn search(root: &Path, query: &str, current: impl Fn() -> bool) -> io::Result<SearchResults> {
-    let mut result = SearchResults::default();
-    if query.is_empty() || !current() {
-        return Ok(result);
-    }
-    let query = query.to_ascii_lowercase();
+fn walk_files(
+    root: &Path,
+    current: &impl Fn() -> bool,
+    mut visit: impl FnMut(&str) -> io::Result<bool>,
+) -> io::Result<usize> {
+    let mut skipped = 0;
     let mut directories = vec![fs::read_dir(root)?];
-    'search: while let Some(entries) = directories.last_mut() {
+    while let Some(entries) = directories.last_mut() {
         if !current() {
-            return Ok(SearchResults::default());
+            break;
         }
         let Some(entry) = entries.next() else {
             directories.pop();
             continue;
         };
         let Ok(entry) = entry else {
-            result.skipped += 1;
+            skipped += 1;
             continue;
         };
         if entry.file_name() == ".git" {
             continue;
         }
         let Ok(kind) = entry.file_type() else {
-            result.skipped += 1;
+            skipped += 1;
             continue;
         };
         let full_path = entry.path();
@@ -100,48 +102,63 @@ fn search(root: &Path, query: &str, current: impl Fn() -> bool) -> io::Result<Se
             .strip_prefix(root)
             .expect("entry under search root");
         let Some(label) = path.to_str() else {
-            result.skipped += 1;
+            skipped += 1;
             continue;
         };
         if kind.is_dir() {
             match editor::document::resolve(root, path) {
                 Ok(resolved) if resolved == full_path => match fs::read_dir(resolved) {
                     Ok(children) => directories.push(children),
-                    Err(_) => result.skipped += 1,
+                    Err(_) => skipped += 1,
                 },
-                _ => result.skipped += 1,
+                _ => skipped += 1,
             }
         } else if kind.is_file() {
-            let text = match read_text(root, path) {
-                Ok(Some(text)) => text,
-                Ok(None) => continue,
-                Err(_) => {
-                    result.skipped += 1;
-                    continue;
-                }
-            };
-            let mut base = None;
-            for (line_number, line) in text.lines().enumerate() {
-                if !current() {
-                    return Ok(SearchResults::default());
-                }
-                let lower = line.to_ascii_lowercase();
-                let Some(offset) = lower.find(&query) else {
-                    continue;
-                };
-                if result.hits.len() == MAX_RESULTS {
-                    result.limited = true;
-                    break 'search;
-                }
-                result.hits.push(Hit {
-                    path: label.to_owned(),
-                    line: line_number + 1,
-                    column: line[..offset].encode_utf16().count(),
-                    excerpt: excerpt(line, offset),
-                    base: base.get_or_insert_with(|| editor::digest(&text)).clone(),
-                });
+            match visit(label) {
+                Ok(true) => (),
+                Ok(false) => break,
+                Err(_) => skipped += 1,
             }
         }
+    }
+    Ok(skipped)
+}
+
+fn search(root: &Path, query: &str, current: impl Fn() -> bool) -> io::Result<SearchResults> {
+    let mut result = SearchResults::default();
+    if query.is_empty() || !current() {
+        return Ok(result);
+    }
+    let query = query.to_ascii_lowercase();
+    result.skipped = walk_files(root, &current, |label| {
+        let Some(text) = read_text(root, Path::new(label))? else {
+            return Ok(true);
+        };
+        let mut base = None;
+        for (line_number, line) in text.lines().enumerate() {
+            if !current() {
+                return Ok(false);
+            }
+            let lower = line.to_ascii_lowercase();
+            let Some(offset) = lower.find(&query) else {
+                continue;
+            };
+            if result.hits.len() == MAX_RESULTS {
+                result.limited = true;
+                return Ok(false);
+            }
+            result.hits.push(Hit {
+                path: label.to_owned(),
+                line: line_number + 1,
+                column: line[..offset].encode_utf16().count(),
+                excerpt: excerpt(line, offset),
+                base: base.get_or_insert_with(|| editor::digest(&text)).clone(),
+            });
+        }
+        Ok(true)
+    })?;
+    if !current() {
+        return Ok(SearchResults::default());
     }
     result
         .hits
@@ -158,7 +175,7 @@ pub(super) async fn editor_search(
     app: AppHandle,
     id: u32,
     query: String,
-    request: u32,
+    request: u64,
 ) -> Result<SearchResults, Text> {
     let state = app.state::<Desktop>();
     let root = state
@@ -181,7 +198,7 @@ pub(super) async fn editor_search(
 }
 
 #[tauri::command]
-pub(super) fn editor_cancel_search(state: State<'_, Desktop>, request: u32) {
+pub(super) fn editor_cancel_search(state: State<'_, Desktop>, request: u64) {
     state.editor_search_request.fetch_max(request, Relaxed);
 }
 
@@ -266,5 +283,19 @@ mod tests {
         let result = search(&root, "missing", || true).unwrap();
         assert_eq!(result.skipped, 1);
         assert!(result.hits.is_empty());
+    }
+
+    #[test]
+    fn preview_counts_every_occurrence() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let original = format!("foo foo\n{}", "foo\n".repeat(200));
+        fs::write(root.join("many.txt"), &original).unwrap();
+        let ordinary = search(&root, "foo", || true).unwrap();
+        assert!(ordinary.limited);
+        assert_eq!(ordinary.hits.len(), 200);
+        let result = replace::preview(&root, "foo", "bar", None, || true).unwrap();
+        assert_eq!(result.files[0].changes, 202);
+        assert_eq!(fs::read_to_string(root.join("many.txt")).unwrap(), original);
     }
 }

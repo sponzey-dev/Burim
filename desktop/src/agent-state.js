@@ -221,9 +221,13 @@ export function agentInteraction(item, event) {
     !["Control", "Shift", "Alt", "Meta", "Tab"].includes(event.key);
 }
 
-export function agentGroupView(rows, external, waiting, folded, filter) {
+export function agentGroupView(rows, external, waiting, folded, filter, foldAll = false) {
   const present = filter ? waiting > 0 : Boolean(rows || external);
-  return { present, visible: present && (filter || !folded), toggle: present && !filter };
+  return {
+    present,
+    visible: present && (filter || (!foldAll && !folded)),
+    toggle: present && !filter && !foldAll,
+  };
 }
 
 export function agentEvents(status) {

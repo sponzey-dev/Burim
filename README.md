@@ -6,7 +6,7 @@ Sponzey Burim is a macOS workspace for developers who use AI coding agents acros
 
 ## Install on macOS
 
-**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.3.2_macos_arm64.dmg` and `SHA256SUMS` from the [v0.3.2 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.3.2).
+**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.4.0_macos_arm64.dmg` and `SHA256SUMS` from the [v0.4.0 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.0).
 
 This release uses an ad hoc signature and has no Apple notarization or verified Developer ID. macOS may block the first launch. Managed Macs can prohibit an exception.
 
@@ -46,7 +46,7 @@ Burim temporarily stores unsaved text and selections in a folder restricted to y
 
 **Terminal edit menu.** Right-click the terminal to see available commands and shortcuts. Selected output can only be copied. Use ↑ and ↓ to choose a command, Enter to run it, or Esc to return to the input. The menu blocks multiline pastes when the terminal would interpret a line break as Enter.
 
-**Open terminal links.** Click a link or a path such as `src/app.py:12:3` in agent output to open the file at that line and column. Relative paths start at the workspace root in the terminal and at the document’s folder in Markdown previews. For spaces or parentheses, try `[guide](<docs/my guide (v2).md>)` in terminal output, or quote the path. Burim accepts `file:` links with no host, `localhost` or this Mac’s exact hostname. It blocks other file hosts. Image and PDF links reuse the matching viewer tab. HTTP and HTTPS links open in your default browser. Links containing a username or password are blocked. For absolute paths and `~/` files outside the workspace, confirm the full path to reveal the file in Finder. If a link cannot open, the warning closes automatically five seconds after the last failure. Select **×** to dismiss it sooner.
+**Open terminal links.** Click a link or a path such as `src/app.py:12:3` in agent output to open the file at that line and column. Relative paths start at the workspace root in the terminal and at the document’s folder in Markdown previews. For spaces or parentheses, try `[guide](<docs/my guide (v2).md>)` in terminal output, or quote the path. Burim accepts `file:` links with no host, `localhost` or this Mac’s exact hostname. It blocks other file hosts. In the terminal, workspace text and Markdown files open in Burim. Disk images (DMG), images, PDFs, and other documents open in the default macOS app. If no app is associated or macOS rejects the request, Burim selects the item in Finder. Folders, apps, executables, and installer packages are only revealed in Finder. The file tree and Markdown preview still use Burim’s built-in viewers. HTTP and HTTPS links open in your default browser. Links containing a username or password are blocked. For absolute paths and `~/` files outside the workspace, confirm the full path to reveal the file in Finder. If a link cannot open, the warning closes automatically five seconds after the last failure. Select **×** to dismiss it sooner.
 
 ### Split workspaces and tabs
 
@@ -58,6 +58,7 @@ Burim temporarily stores unsaved text and selections in a folder restricted to y
 - **Move between panes.** Hold **⌘⌥** and press an arrow key to focus a neighboring pane. The file tree follows you across projects. Navigation skips panes hidden by a maximized view.
 - **Distribute evenly.** Use **⊞** in the split header for workspaces or **◫ → Distribute panes evenly** within one workspace. Restore the relevant level before distributing it. After a normal quit, Burim keeps the adjusted layout and clears temporary maximization.
 - **Resize and return.** Drag a divider or focus it and use the arrow keys. Scroll inside a split if the window gets too small. The **×** in the split header hides the workspace and keeps its tasks running. The sidebar **×** closes the workspace. After a normal quit, Burim restores both layouts and their selections.
+- **Layout presets.** Right-click the project name or choose **⋯ → Layout presets → Save current layout…** to name your splits and tab order. Select a name to rearrange the open tabs in that project. Closed tabs stay closed, and new tabs and unsaved edits are kept. Plain shells and comparison tabs match only while the original tabs stay open. After restarting, Burim matches files and verified conversations. Saving under an existing name asks for confirmation. The × beside a name deletes only that preset.
 
 ### Manage tabs
 
@@ -67,7 +68,9 @@ Burim temporarily stores unsaved text and selections in a folder restricted to y
 
 ### Open files and search
 
-Press **⌘P** to open a file in the selected project by its name or relative path. Use the search icon in the **Workspace files** heading or **⋯** menu to search saved text and jump to a matching line. Use **⌘F** in an editor tab to find and replace text in the current file, including unsaved edits. In a terminal or agent tab, **⌘F** searches the current screen and scrollback. Move with **Enter** or **Shift+Enter**, then press **Esc** to return to the terminal.
+Press **⌘P** to open a file in the selected project by its name or relative path. The file tree and **⌘P** open text, Markdown, supported images and PDFs in Burim. Other documents, including DMG files, open in the default macOS app. If no app is associated or the open request fails, Burim selects the file in Finder. Executables and installer packages are only shown in Finder.
+
+Use the search icon in the **Workspace files** heading or **⋯** menu to search saved text and jump to a matching line. Use **⌘F** in an editor tab to find and replace text in the current file, including unsaved edits. In a terminal or agent tab, **⌘F** searches the current screen and scrollback. Move with **Enter** or **Shift+Enter**, then press **Esc** to return to the terminal.
 
 In the source editor, press **⌃G** or choose **Go to Line** and enter a line number. Press Enter to jump or Esc to cancel. Use the arrows beside line numbers to fold code. Searching or jumping to a hidden line reveals it. Tab and Shift+Tab change the indentation of the current or selected lines. Enter indents the new line. Press Esc in the editor to focus the toolbar and Esc again to return.
 
@@ -88,13 +91,25 @@ The source editor highlights these formats without a language server or extra se
 
 When you open a script without a file extension, Burim checks its first line for a Python or shell interpreter such as `#!/usr/bin/env python3` or `#!/bin/zsh`. It treats `.h` as C and `.hpp` as C++. Unrecognized formats open as plain text.
 
+**Code completion and definitions.** Burim uses a locally installed Pyright server for Python and `typescript-language-server` with TypeScript for JavaScript and TypeScript. Each workspace connects on the first edit or when you **⌘-click** a symbol or press **F12** to find its definition. Use **←** to return.
+
+Choose a suggestion with **↑** or **↓** and press **Enter**, or click it. **Esc** dismisses suggestions and **⌘Z** undoes the completion. Hover over an underline to read the error or warning. If a server is unavailable, you can keep editing and saving. Click its status above the editor for installation help or to retry.
+
 **Navigate files.** Opening a file reveals its path in the tree. Click an ancestor above the editor to locate that folder. Use ← and → to revisit edit positions in the same project. Drag a file into the middle of a pane to open it there, or onto an edge to split the pane. An existing tab moves with its draft. Use **Collapse all folders** to fold the tree.
+
+**Switch between viewer and source.** Right-click Markdown, HTML, SVG, CSV or JSON in Workspace Files and choose **Open in Viewer** or **Open in Text Editor**. Switching reuses the same tab and preserves unsaved changes.
+
+**HTML.** Files ending in `.html` or `.htm` open in page view. Use **Source** to edit and **Page view** to preview unsaved changes. The built-in view displays project stylesheets and local images while blocking scripts and remote resources. For pages that need JavaScript or external resources, save a trusted file and choose **Open in browser**.
 
 **Preview documents.** Read-only tabs support PNG, JPEG, GIF and WebP up to 8 MiB and unencrypted PDF up to 32 MiB. Zoom, return to 100%, fit to the pane or turn PDF pages. Use **Preview** in SVG, CSV and JSON editors to view unsaved changes. SVG previews block scripts and external references.
 
 **Review work.** When Burim sees a task start and finish normally in an embedded Codex terminal, the agent row shows an **overlapping documents icon and a changed file count**. Click it or focus it and press Enter to review changes during that task. `…` means preparing, `*` marks partial results, and `!` indicates a failed comparison. Opening the comparison or a file leaves the reply unread. After reading the reply in the terminal, you can still reopen the result until the next task starts or the record expires.
 
 For unread replies, open **Workspaces → Search → Needs attention**. Choose the review icon on the right to inspect that task’s changes, or select the conversation name to read the reply in the terminal.
+
+Select a file in a work comparison to see which conversations made verified edits during that interval, along with their agents and terminal numbers. **Shared** means at least two conversations edited the file. **Unverified** means Burim could not confirm a conversation for the edit. These labels apply to the file as a whole. Other edits may be present.
+
+Click **View current Git changes** beside the path to open the Git tab. If the file has both staged and unstaged changes, choose which to inspect. The work comparison tab keeps the original diff.
 
 **Manual comparisons and history.** Manual comparisons also work with Claude Code or when task signals are missing. To choose your own interval, click ▶ (Compare from now) beside **Workspace files**. Begin work once the hourglass becomes a square. Click ■ (Finish comparison) to compare the two versions on disk side by side. Use the clock icon (Review changes during work) to switch between intervals and files. Concurrent edits by other tools are included. Line totals exclude files with missing baselines, binary content or exceeded limits. Closing the workspace clears its comparisons.
 
@@ -155,6 +170,15 @@ Burim checks both `.jsonl` and compressed `.jsonl.zst` Codex conversations. Afte
 **Profiles and plugins.** Personal and Work keep separate repositories, recent folders, and plugin settings. Use **Plugins** to register a trusted local package such as the [project tags example](plugins/project-tags/README.md).
 
 ## Release history
+
+### [v0.4.0](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.0)
+
+- Save named layouts for each workspace and switch between them from the project menu. Burim rearranges open tabs and keeps your running shells and unsaved edits. The sidebar shows the number of open projects and lets you collapse all agent rows at once.
+- Preview replacements across the workspace and choose which files to save. Burim skips unsaved or externally changed files and lets you retry them.
+- Get completions, diagnostics and go-to-definition for Python, TypeScript and JavaScript with installed local language servers.
+- Open HTML as a page and switch between preview and source from the file tree. DMGs and other unsupported documents open in the default macOS app, with Finder as a fallback.
+- See which conversations made verified changes to each file and open the current Git diff alongside the original work comparison.
+- Burim rechecks delayed Codex and Claude Code connections and keeps pending conversation names with the right conversation.
 
 ### [v0.3.2](https://github.com/sponzey-dev/Burim/releases/tag/v0.3.2)
 

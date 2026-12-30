@@ -182,3 +182,26 @@ test("file neighbors use current path and group, including unreadable and untrac
     assert.deepEqual(fileNeighbors(subset,y),[undefined,undefined]);
   }
 });
+
+test("a review path can follow a rename, but an old choice cannot replace a newer interval", async t => {
+  const {setupGitReview} = await import("./git-review.js");
+  const element=()=>({setAttribute(){},append(...children){this.children=children;},
+    replaceChildren(...children){this.children=children;},getClientRects(){return [1];},
+    remove(){this.removed=true;},focus(){document.activeElement=this;}});
+  const trigger=element(),line=element(),tab={kind:"review"};
+  globalThis.document={createElement:element,hidden:false,activeElement:trigger};
+  t.after(()=>{delete globalThis.document;});
+  const workspace={id:1,items:[tab],active:tab,explorer:{setGitStatus(){}}};
+  const review=setupGitReview({tree:{hidden:false},list:{hidden:true},toggle:{},current:()=>workspace,
+    invoke:async()=>({entries:[true,false].map(staged=>({path:"new",previous:"old",staged,status:"renamed"}))})});
+  review.refresh();
+  let valid=true;
+  review.compare(workspace,"old",line,trigger,()=>valid);
+  await new Promise(setImmediate);
+  const note=line.children[0];
+  assert.equal(note.children.length,2);
+  valid=false;
+  note.children[0].onclick();
+  assert.ok(note.removed);
+  assert.equal(workspace.active,tab);
+});

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { draftAction, saveView, risks, needsConfirmation, mergeSave, recoverCodex, agentTitle, checkingLink, changedCodexChat } from "./conversation-save.js";
+import { draftAction, saveView, risks, needsConfirmation, mergeSave, recoverCodex, recheckLink, restoreNameDraft, agentTitle, checkingLink, changedCodexChat } from "./conversation-save.js";
 
 test("a blocked request survives an interrupted link but does not follow a switch", () => {
   const a = observed("saved", { revision: 3 });
@@ -165,4 +165,87 @@ test("only a known target or an uninterrupted first prompt qualifies for automat
   assert.equal(draftAction(agent), "apply");
   agent.pendingTarget = "y";
   assert.equal(draftAction(agent), "confirm");
+});
+
+test("an interrupted approval cannot disappear or overwrite a different chat", () => {
+  for (const name of ["Codex","Claude Code"]) {
+    const a = {...observed("saved", {revision:1}),name,writingName:{id:"x",value:"draft"}};
+    mergeSave(a, observed("saved",{id:"y",revision:2}));
+    assert.equal(a.heldName?.value,"draft");
+    assert.equal(a.confirmName,undefined);
+    delete a.writingName;
+    const back=observed("saved",{revision:3});
+    back.conversation={id:"x",name:"old"};
+    mergeSave(a, back);
+    assert.deepEqual(a.confirmName,{id:"x",previous:"old",value:"draft"});
+  }
+});
+
+test("late originals need a recheck even with a known id, never for empty or failed tabs", async () => {
+  for (const name of ["Codex","Claude Code"]) {
+    const agent = {...observed("unknown",{revision:1}),name};
+    let count = 0;
+    const verify = async () => {count++;return false};
+    await Promise.all([recheckLink(agent,verify),recheckLink(agent,verify)]);
+    assert.equal(count,1);
+    await recheckLink(agent,verify);
+    assert.equal(count,1);
+    await recheckLink(agent,verify,true);
+    assert.equal(count,2);
+    for (const state of ["pending","failed","saved","checking","last"]) {
+      agent.save.state = state;
+      await recheckLink(agent,verify,true);
+    }
+    assert.equal(count,2);
+  }
+});
+
+test("Reload reconciles completed writes and only offers unresolved names on their own chat", () => {
+  for (const name of ["Codex", "Claude Code"]) {
+    const restored = (id, title) => {
+      const a = { ...observed("saved", { id }), name, conversation: { id, name: title } };
+      const tab = { nameDraft: { agent: name, id: "x", value: "초안" } };
+      restoreNameDraft(tab, a);
+      assert.equal(tab.nameDraft, undefined);
+      assert.equal(agentTitle(a), title);
+      assert.equal(a.pendingName, undefined);
+      return a;
+    };
+    assert.deepEqual(risks(restored("x", "초안"), true), []);
+    const chat = restored("y", "other");
+    assert.equal(chat.confirmName, undefined);
+    const back = restored("x", "original");
+    mergeSave(chat, back);
+    assert.deepEqual(chat.confirmName, { id: "x", previous: "original", value: "초안" });
+    assert.equal(saveView(chat, true).name, "name_confirm");
+    mergeSave(chat, { ...observed("saved", { id: "y" }), conversation: { id: "y" } });
+    assert.equal(chat.heldName.value, "초안");
+    assert.equal(chat.confirmName, undefined);
+  }
+});
+
+test("record verification, ambiguous assignment and failed saves have distinct recovery actions", () => {
+  const record = observed("unknown");
+  const choose = observed("unknown", { id: null, canAssign: true });
+  assert.deepEqual(saveView(record, true), { state: "record", action: "find", name: null });
+  assert.deepEqual(saveView(choose, true), { state: "choose", action: "find", name: null });
+  assert.equal(saveView(observed("pending"), true).action, null);
+  assert.equal(saveView(observed("failed", {retry: "key"}), true).action, "retry");
+  assert.equal(saveView(record, false).state, "unknown");
+  restoreNameDraft({ codexDraft: "legacy" }, record);
+  assert.equal(draftAction(record), "confirm");
+  const claude = { ...observed("saved"), name: "Claude Code", pendingName: "new" };
+  assert.equal(draftAction(claude), "confirm");
+  claude.pendingTarget = "x";
+  assert.equal(draftAction(claude), "check-age");
+});
+
+test("a record appearing after an unsuccessful manual check enables automatic recovery", async () => {
+  const agent = { ...observed("unknown", { awaitingRecord: true }), name: "Claude Code" };
+  let calls = 0;
+  const verify = async () => ++calls === 2;
+  assert.equal(await recheckLink(agent, verify, true), false);
+  mergeSave(agent, observed("unknown", { awaitingRecord: false }));
+  assert.equal(await recheckLink(agent, verify), true);
+  assert.equal(calls, 2);
 });

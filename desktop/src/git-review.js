@@ -277,9 +277,9 @@ export function setupGitReview({ toggle, list, tree, invoke, current, showTab, o
   }
   const lookup = reviewQueue(
     ({ workspace }) => invoke("git_review", { id: workspace.id, selected: null, probe: false }),
-    ({ workspace, path, note, tab, trigger, fromTree }, result) => {
+    ({ workspace, path, note, tab, trigger, fromTree, valid }, result) => {
       const active = () => owner === workspace && current() === workspace && workspace.active === tab &&
-        recentNote === note && note.getClientRects().length && !document.hidden;
+        recentNote === note && note.getClientRects().length && !document.hidden && (!valid || valid());
       if (!active()) return note.remove();
       const matches = changesForPath(result?.entries ?? [], path, {fromTree});
       function openMatch(entry) {
@@ -303,8 +303,8 @@ export function setupGitReview({ toggle, list, tree, invoke, current, showTab, o
         if (document.activeElement === trigger) note.children[0].focus();
       }
     });
-  function compare(workspace, path, row, badge) {
-    if (owner !== workspace || workspace !== current()) return;
+  function compare(workspace, path, row, badge, valid) {
+    if (owner !== workspace || workspace !== current() || (valid && !valid())) return;
     recentNote?.remove();
     const note = recentNote = node("div");
     note.className = "recent-comparison";
@@ -322,7 +322,8 @@ export function setupGitReview({ toggle, list, tree, invoke, current, showTab, o
     };
     note.append(message("loading", "span"));
     row.append(note);
-    lookup({ workspace, path, note, tab: workspace.active, trigger, fromTree: Boolean(badge) });
+    // A work interval contains historical paths, just like Recent changes.
+    lookup({ workspace, path, note, tab: workspace.active, trigger, fromTree: Boolean(badge && !valid), valid });
   }
   function open() {
     list.hidden = false;

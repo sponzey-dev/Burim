@@ -57,6 +57,15 @@ test("plain output, Markdown, quoted spaces and paired URL punctuation", async t
   assert.deepEqual(await read(t, '1.2.3 foo@example.org ftp://bad/foo.png javascript:bad.js'), []);
 });
 
+test("release links keep both the disk image and the extensionless checksum destination", async t => {
+  const dir = "target/local-release/v0.3.2/";
+  const dmg = dir + "Burim_0.3.2_macos_arm64.dmg";
+  const sums = dir + "SHA256SUMS";
+  const links = await read(t, `[DMG 다운로드](${dmg}) · [체크섬](${sums})`, 140);
+  assert.deepEqual(links.map(link => terminalTarget(link.text, root)), [{path:dmg}, {path:sums}]);
+  assert.deepEqual(await read(t, "[외부](../other) [명령](javascript:alert(1))"), []);
+});
+
 test("a wrapped link maps UTF-16 and wide glyphs to inclusive xterm cells", async t => {
   const [link] = await read(t, "한글 src/가.js:2", 8, 2);
   assert.equal(link.text, "src/가.js:2");

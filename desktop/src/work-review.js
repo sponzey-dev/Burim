@@ -94,12 +94,33 @@ function lineCounts({plus,minus}) {
   return counts;
 }
 
-function paintComparison(panel,file,jump,openCurrent,finished) {
+export function participation({participants = []}) {
+  const details = participants.map(({agent,name,number}) =>
+    [agent, name, t("ui.terminal")+" "+number].filter(Boolean).join(" · "));
+  if (participants.length === 1) return {label:participants[0].agent,details};
+  return {key:participants.length ? "review.shared" : "review.unknown",details};
+}
+
+function paintComparison(panel,file,jump,openCurrent,finished,compare) {
   panel.replaceChildren();
   if (!file) return;
   const head=node("div",null,"review-head");
-  head.append(node("strong",file.path));
+  const location=node("div",null,"review-location");
+  const git=node("button");
+  git.type="button";
+  fileTool(git,"branch",()=>t("review.git",{path:file.path}));
+  git.onclick=()=>compare(head,git);
+  git.onkeydown=activateOnEnter;
+  location.append(node("strong",file.path),git);
+  head.append(location);
   panel.append(head);
+  const {details}=participation(file);
+  if (details.length) {
+    const people=node("div",null,"review-people");
+    people.append(node("small",t("review.participants")));
+    for (const label of details) people.append(node("span",label));
+    panel.append(people);
+  }
   if (file.status !== "deleted") head.append(button("current", () => openCurrent(file.path)));
   if (!file.diff) {panel.append(node("p",t(file.reason || "review.unavailable")));return;}
   const grid=node("div",null,"review-grid");
@@ -136,7 +157,7 @@ function paintComparison(panel,file,jump,openCurrent,finished) {
   prev.disabled=next.disabled=!positions.length;
 }
 
-export function createWorkReview(workspace, invoke, show, jump, openCurrent, changed=()=>{}) {
+export function createWorkReview(workspace, invoke, show, jump, openCurrent, changed=()=>{}, compare) {
   const runs=[], active=new Map();
   // Keep only a key here so eviction releases the snapshot even on a long-lived tab.
   const latest=new WeakMap();
@@ -217,7 +238,9 @@ export function createWorkReview(workspace, invoke, show, jump, openCurrent, cha
     const choose = file => {
       run.path=file.path;
       for (const b of list.children) b.setAttribute("aria-pressed",String(b.dataset.path===file.path));
-      paintComparison(diff,file,line=>jump(line,()=>chosen===run && run.path===file.path && workspace.active===tab && diff.isConnected),openCurrent,run.state!=="active");
+      const current=()=>!disposed && chosen===run && run.path===file.path && workspace.active===tab && diff.isConnected;
+      paintComparison(diff,file,line=>jump(line,current),openCurrent,run.state!=="active",
+        (head,trigger)=>compare(file.path,head,trigger,()=>current() && trigger.isConnected));
     };
     for (const file of files) {
       const b=node("button");
@@ -225,6 +248,8 @@ export function createWorkReview(workspace, invoke, show, jump, openCurrent, cha
       const path=node("span",null,"review-path");
       path.append(node("strong",file.path.slice(split)));
       if (split) path.append(node("small",file.path.slice(0,split)));
+      const {key,label}=participation(file);
+      path.append(node("span",label ?? t(key),"review-credit"+(key==="review.unknown" ? " unknown" : "")));
       b.append(node("span",t("git."+file.status),"review-kind"),path,
         file.diff ? lineCounts(file) : node("span","—"));
       b.title=file.path;

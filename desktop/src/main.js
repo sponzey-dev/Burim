@@ -6,7 +6,7 @@ import { createAgentPicker, createAgentSummary } from "./agent-summary.js";
 import {
   advanceAgentState, agentBuckets, agentGroupView, agentInteraction, isCurrentAgent, nextWaitingAgent, terminalState,
 } from "./agent-state.js";
-import { changedCodexChat, checkingLink, draftAction, mergeSave, recoverCodex, saveView, risks, needsConfirmation } from "./conversation-save.js";
+import { changedCodexChat, checkingLink, draftAction, mergeSave, recoverCodex, recheckLink, restoreNameDraft, saveView, risks, needsConfirmation } from "./conversation-save.js";
 import { createAgentNotifications } from "./agent-notifications.js";
 import { createTerminal } from "./terminal.js";
 import { createUpdateMonitor, createUpdatePanel } from "./update.js";
@@ -16,6 +16,7 @@ import { createViewer } from "./viewer.js";
 import { fileView } from "./document-preview.js";
 import { affectsDocument } from "./editor-refresh.js";
 import { createEditor } from "./editor.js";
+import { offset as languageOffset } from "./language-server.js";
 import { createEditorFontSettings } from "./editor-font.js";
 import { confirmAgentInstall, confirmDocument, confirmTrash } from "./file-dialogs.js";
 import { renderExternalActivity } from "./external.js";
@@ -23,12 +24,15 @@ import { createRecentFolders } from "./recent.js";
 import { findGithubSkill } from "./github-skill.js";
 import { createSkillDiagnostics } from "./skill-diagnostics.js";
 import { createSkillsPanel } from "./skills.js";
+import { openPresets } from "./preset-dialog.js";
 import { createExplorer } from "./explorer.js";
 import { RecentFiles, routeFileEvent } from "./recent-files.js";
+import { editState } from "./workspace-replace.js";
 import { createWorkspaceSearch } from "./workspace-search.js";
+import { openSelectedFile } from "./workspace-file.js";
 import { createQuickOpen } from "./quick-open.js";
 import { createConversationQuickOpen } from "./conversation-quick-open.js";
-import { rememberWorkspacePosition, revealWorkspaceTarget, setupSidebar } from "./sidebar-layout.js";
+import { rememberWorkspacePosition, revealWorkspaceTarget, setupSidebar, updateWorkspaceCount } from "./sidebar-layout.js";
 import { agentLabels, sidebarLabels } from "./sidebar-labels.js";
 import { workspacePanes, surface, directionButtons, fits, revealPane, adjacentPane, bindWorkspaceDrag } from "./split-view.js";
 import { bindMiddleClickClose, closeSavedFiles, otherSavedFiles } from "./tab-strip.js";
@@ -78,7 +82,10 @@ const updateMonitor = createUpdateMonitor(() => invoke("update_check"), release 
   if (release) describeButton(updateButton, () => t("update.open_available", { version: release.version }));
 });
 const hints = installIconHints();
-const workspaceSearch = createWorkspaceSearch(element("file-search"), invoke, openSearchResult);
+const workspaceSearch = createWorkspaceSearch(element("file-search"), invoke, openSearchResult,
+  (origin, path) => closing || workspaces.get(origin.id) !== origin
+    ? { reason: "busy" }
+    : editState(origin, path, workspaces.values(), [...recoveredDrafts, ...recoveryCopies]));
 const quickOpen = createQuickOpen(element("quick-open"), invoke, openQuickOpenPath);
 const workspaceFilesToggle = document.querySelector('[aria-controls="trees"]');
 const workspaceSearchToggle = element("search-workspace-files");
@@ -208,6 +215,8 @@ const globalSkills = createSkillsPanel(
 globalSkills.panel.hidden = false;
 globalSkillsView.append(globalSkills.panel);
 const workspaces = new Map();
+const workspaceHeading = document.querySelector(".sidebar-heading h1");
+updateWorkspaceCount(workspaceHeading, workspaces);
 const labels = sidebarLabels();
 let visitSequence = 0;
 const workspaceSwitcher = bindWorkspaceSwitch(element("search-workspaces"), element("workspace-search"), orderedWorkspaces,
@@ -326,6 +335,41 @@ async function probeAfterResume(workspace, item) {
   }
 }
 
+function observedChat(agent) {
+  return { pid: agent.pid, started: agent.started, id: agent.save.id };
+}
+
+function recheckReported(workspace, item, retry = false) {
+  const agent = item.agent;
+  return recheckLink(agent, async save => {
+    const args = { id: workspace.id, terminal: agent.terminalId, observer: observedChat(agent) };
+    const linked = agent.name === "Codex"
+      ? await invoke("recheck_codex", { ...args, revision: save.revision, selection: null })
+          .then(tab => tab === agent.terminalId)
+      : await invoke("recheck_claude", args);
+    if (item.agent !== agent || agent.save.id !== save.id || agent.save.revision !== save.revision) return false;
+    if (linked) await refreshExternalActivity(true);
+    return linked;
+  }, retry);
+}
+
+async function waitForRecord(workspace, item) {
+  const agent = item.agent;
+  const { id, revision } = agent.save;
+  // A transcript may appear after SessionStart. Bound the retries, including
+  // the case where the history was removed after a successful link.
+  for (const delay of [0, 2500, 10000, 20000]) {
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    if (item.agent !== agent || !liveAgent(workspace, item) ||
+        agent.save.state !== "unknown" || agent.save.awaitingRecord || agent.save.id !== id || agent.save.revision !== revision) return;
+    try {
+      if (await recheckReported(workspace, item, delay > 0)) return;
+    } catch (error) {
+      if (error?.key !== "agent_menu.conversation_missing") return;
+    }
+  }
+}
+
 function refreshExternalActivity(force = false) {
   externalRefreshPending = true;
   rescan ||= force === true;
@@ -363,11 +407,7 @@ async function readActivity() {
             if (item.agent?.name === "Codex") item.codexStatus.reset();
             item.agentStatus = undefined;
             item.agent = agent && { ...agent, terminalId };
-            if (agent?.name === "Codex" && item.codexDraft) {
-              // A restored draft is never evidence for automatically renaming a thread.
-              item.agent.pendingName = item.codexDraft;
-              delete item.codexDraft;
-            }
+            if (item.agent) restoreNameDraft(item, item.agent);
           } else if (agent) {
             // A single Codex process can switch conversations. Discard
             // the old request without removing a newly arrived one.
@@ -383,6 +423,9 @@ async function readActivity() {
             if (hadFailedName && !item.agent.failedName) item.launchError.hidden = true;
           }
           item.agentObserved = Boolean(agent);
+          if (agent?.save?.id && agent.save.state === "unknown" && !agent.save.awaitingRecord && !item.agent.linkProbe) {
+            void waitForRecord(workspace, item);
+          }
           if (agent?.save?.canAssign && item.agent.probe?.revision !== agent.save.revision) {
             void probeAfterResume(workspace, item).catch(() => {});
           }
@@ -713,9 +756,10 @@ function editTerminalName(workspace, item) {
   });
 }
 
-function saveConversationName(workspace, conversation, name, terminal = null, deferred = false, revision = null, expectedName = null) {
+function saveConversationName(workspace, conversation, name, agent = null, deferred = false, revision = null, expectedName = null) {
   return invoke("set_recent_conversation_name", {
-    id: workspace.id, agent: conversation.agent, conversationId: conversation.id, name, terminal, deferred, revision, expectedName, cwd: conversation.cwd ?? null,
+    id: workspace.id, agent: conversation.agent, conversationId: conversation.id, name, deferred, revision, expectedName,
+    terminal: agent?.terminalId ?? null, observer: agent && observedChat(agent), cwd: conversation.cwd ?? null,
   });
 }
 
@@ -731,13 +775,14 @@ async function applyPendingName(workspace, item, approval = null) {
   const draft = { id: conversation.id, previous: conversation.name ?? "", value };
   delete agent.confirmName;
   agent.savingName = true;
+  agent.writingName = { id: conversation.id, value };
   try {
     if (action === "unchanged") return;
     if (action === "confirm") {
       agent.confirmName = draft;
       return;
     }
-    const name = await saveConversationName(workspace, conversation, value, item.terminalId(),
+    const name = await saveConversationName(workspace, conversation, value, agent,
       action === "check-age", save.revision, approval?.previous ?? null);
     if (current()) {
       agent.conversation.name = name;
@@ -758,7 +803,9 @@ async function applyPendingName(workspace, item, approval = null) {
       delete agent.pendingName;
       delete agent.pendingTarget;
       delete agent.pendingBlank;
+      delete agent.restoredName;
     }
+    delete agent.writingName;
     agent.savingName = false;
     if (item.agent === agent) {
       updateTab(item);
@@ -772,7 +819,10 @@ function confirmDraft(workspace, item, apply) {
   const draft = agent?.confirmName;
   if (!draft || !liveAgent(workspace, item) || agent.savingName || agent.conversation?.id !== draft.id) return;
   if (apply) agent.nameRequest = applyPendingName(workspace, item, draft);
-  else delete agent.confirmName;
+  else {
+    agent.pausedName = draft;
+    delete agent.confirmName;
+  }
   renderAgents();
 }
 
@@ -786,7 +836,8 @@ function editAgentConversationName(workspace, item) {
   const failed = conversation && agent.failedName?.id === conversation.id ? agent.failedName.value : null;
   openNameEditor(item, {
     title: "agent_menu.history_name_label",
-    value: failed ?? agent.confirmName?.value ?? agent.pendingName ?? conversation?.name ?? conversation?.legacyName,
+    value: failed ?? agent.confirmName?.value ?? agent.pausedName?.value ?? agent.pendingName ??
+      conversation?.name ?? conversation?.legacyName,
     previousName: conversation?.legacyName,
     hint: conversation ? null : agent.save.canAssign ? "agent_menu.assign_hint"
       : target ? "agent_menu.name_after_link" : "agent_menu.name_first_message",
@@ -796,15 +847,15 @@ function editAgentConversationName(workspace, item) {
           agent.save?.revision !== revision || agent.save?.id !== target ||
           (agent.save?.state === "saved" ? agent.conversation?.id : undefined) !== conversation?.id) throw { key: "agent_menu.conversation_changed" };
       if (!conversation) {
+        delete agent.restoredName;
         agent.pendingName = value.trim() || undefined;
         agent.pendingTarget = target;
         agent.pendingBlank = agent.save.empty ? revision : null;
         updateTab(item);
         renderAgents();
-        if (agent.name === "Codex" && agent.pendingName && agent.save.state === "unknown") {
+        if (agent.pendingName && agent.save.state === "unknown") {
           if (target) {
-            await invoke("recheck_codex", { id: workspace.id, terminal, revision, selection: null });
-            await refreshExternalActivity(true);
+            await recheckReported(workspace, item, true);
           } else if (agent.save.canAssign) {
             if (await probeCodex(workspace, item, true)) return;
             if (item.agent !== agent || agent.save.revision !== revision) return;
@@ -813,13 +864,29 @@ function editAgentConversationName(workspace, item) {
         }
         return;
       }
-      await saveConversationName(workspace, conversation, value.trim() || null, terminal, false, revision);
-      delete agent.confirmName;
-      if (agent.failedName) {
-        delete agent.failedName;
-        item.launchError.hidden = true;
+      const name = value.trim();
+      agent.savingName = true;
+      agent.writingName = { id: conversation.id, value: name };
+      try {
+        await saveConversationName(workspace, conversation, name || null, agent, false, revision, conversation.name ?? "");
+        if (item.agent !== agent || agent.save?.revision !== revision || agent.save.id !== target) return;
+        delete agent.confirmName;
+        delete agent.pausedName;
+        if (agent.failedName) {
+          delete agent.failedName;
+          item.launchError.hidden = true;
+        }
+        void refreshExternalActivity();
+      } catch (error) {
+        if (item.agent === agent && agent.save?.revision === revision && agent.save.id === target && name) {
+          agent.failedName = agent.writingName;
+        }
+        throw error;
+      } finally {
+        delete agent.writingName;
+        agent.savingName = false;
+        if (item.agent === agent) renderAgents();
       }
-      void refreshExternalActivity();
     },
   });
 }
@@ -915,14 +982,15 @@ function newTerminal(workspace, savedTab, projectAgent, location) {
     if (external) return invoke("reveal_terminal_file", { id: workspace.id, path: external });
     if (web) return invoke("editor_preview_open_web", { url: web });
     const active = () => receivesInput() && workspaces.get(workspace.id) === workspace;
+    if (!active() || await invoke("open_terminal_file", { id: workspace.id, path }) !== "editor") return;
     const file = await openFile(workspace, path, undefined, active, error => { throw error; });
     if (file && selected === workspace && workspace.active === file) {
       if (line) file.revealLocation?.(line, column);
-      else if (/\.svg$/i.test(path)) file.showPreview?.();
     }
   });
   item.customName = terminalTabName(name);
   item.codexDraft = savedTab?.codexDraft;
+  item.nameDraft = savedTab?.nameDraft;
   item.terminal.onWriteParsed(() => {
     if (isCurrentAgent(item) && updateAgentState(workspace, item)) renderAgents();
   });
@@ -1346,12 +1414,13 @@ function showConversationQuickOpen() {
 
 async function openQuickOpenPath(workspace, path, current) {
   const active = () => current() && workspace === selected && canOpenFolder() && !updateTabActive();
-  if (!active() || !await invoke("editor_quick_open_exists", { id: workspace.id, path })) return false;
-  const item = await openFile(workspace, path, undefined, active, () => {});
-  if (!item || !active() || workspace.active !== item) return false;
-  // WebKit otherwise restores the previous pane's focus when the picker closes.
-  item.tab.focus({ preventScroll: true });
-  return true;
+  return openSelectedFile(workspace, path, active, invoke, async () => {
+    const item = await openFile(workspace, path, undefined, active, () => {});
+    if (!item || !active() || workspace.active !== item) return false;
+    // WebKit otherwise restores the previous pane's focus when the picker closes.
+    item.tab.focus({ preventScroll: true });
+    return true;
+  });
 }
 
 async function changeTreePath(workspace, target, destination, name) {
@@ -1419,12 +1488,16 @@ function reopenFile(workspace, pane) {
   }).catch(report);
 }
 
-async function openFile(workspace, path, savedTab, active, onError = report, drop) {
+async function openFile(workspace, path, savedTab, active, onError = report, { drop, mode, definition } = {}) {
   if (closing || workspace.mutating || workspace.opening.has(path) || active?.() === false) return;
+  if (definition && fileView(path)) return;
   const previous = workspace.items.find(item => item.path === path);
   if (previous) {
+    if (definition && !previous.canDefine?.(definition)) return;
     if (drop) move(workspace.layout, previous, drop.pane, drop.side, {fromTree:true});
     if (!savedTab) select(workspace, previous);
+    if (mode === "source") previous.showSource?.();
+    if (mode === "preview") previous.showPreview?.();
     return previous;
   }
   workspace.opening.set(path, false);
@@ -1435,15 +1508,17 @@ async function openFile(workspace, path, savedTab, active, onError = report, dro
     const draftBase = savedDraft ? { target: savedDraft.target, base: savedDraft.base } : null;
     const viewer = !savedDraft && fileView(path) ? await createViewer(workspace, path) : null;
     const doc = viewer ? null : await invoke("editor_open", { id: workspace.id, path, draftBase });
-    if (workspaces.get(workspace.id) !== workspace || active?.() === false || !leaves(workspace.layout.root).includes(destination)) {
+    if (workspaces.get(workspace.id) !== workspace || active?.() === false || !leaves(workspace.layout.root).includes(destination) ||
+        (definition && languageOffset(doc.text, definition) == null)) {
       if (viewer) viewer.dispose();
       else if (workspaces.get(workspace.id) === workspace) await invoke("editor_close", { id: workspace.id, documentId: doc.id });
       return;
     }
     const item = viewer ?? createEditor(workspace, doc, () => updateTab(item), savedDraft,
-      target => openFile(workspace, target, undefined, () =>
-        workspace === selected && workspace.active === item && !updateTabActive() && globalSkillsView.hidden),
-      () => !workspace.frame.hidden && !document.hidden);
+      (target, current, definition) => openFile(workspace, target, undefined, () =>
+        workspace === selected && workspace.active === item && !updateTabActive() && globalSkillsView.hidden &&
+        (!current || current()), definition ? () => {} : report, { definition }),
+      () => !workspace.frame.hidden && !document.hidden, mode);
     if (drop) {
       addItem(workspace,item,false,destination);
       if (drop.side) move(workspace.layout, item, destination, drop.side, {fromTree:true});
@@ -1576,6 +1651,15 @@ function markActiveAgent() {
 const agentPicker = createAgentPicker(element("agent-choices"), w => workspaces.get(w.id) === w, select);
 const agentFilters = {blocked: element("agent-input-filter"), done: element("agent-done-filter")};
 let agentFilter;
+// Keep the temporary view out of each workspace's saved collapse preference.
+const foldAgents = element("fold-agents");
+let foldAll = false;
+foldAgents.onmousedown = event => event.preventDefault();
+foldAgents.onkeydown = activateOnEnter;
+foldAgents.onclick = () => {
+  foldAll = !foldAll;
+  renderAgents(false, rememberWorkspacePosition(list, foldAll));
+};
 fileTool(agentFilters.blocked, "filter", () => t("ui.agent_input_filter"));
 fileTool(agentFilters.done, "done", () => t("ui.agent_done_filter"));
 for (const [kind, button] of Object.entries(agentFilters)) {
@@ -1592,7 +1676,21 @@ async function recoverSave(workspace, item) {
   if (!canOpenFolder() || !isCurrentAgent(item)) return;
   const agent = item.agent;
   const { action } = saveView(agent, item.agentObserved);
-  if (action === "find") return openRecentConversations(workspace, true, agent.name === "Codex" ? item : null);
+  if (action === "find") {
+    if (agent.save?.state === "unknown" && agent.save.id && item.agentObserved) {
+      const { id, revision } = agent.save;
+      try {
+        if (await recheckReported(workspace, item, true)) return;
+      } catch (error) {
+        if (!liveAgent(workspace, item) || item.agent !== agent || agent.save.id !== id ||
+            agent.save.revision !== revision || agent.save.state !== "unknown") return;
+        if (!["agent_menu.conversation_missing", "agent_menu.codex_not_current"].includes(error?.key)) return report(error);
+      }
+      if (!liveAgent(workspace, item) || item.agent !== agent || agent.save.id !== id ||
+          agent.save.revision !== revision || agent.save.state !== "unknown") return;
+    }
+    return openRecentConversations(workspace, true, agent.name === "Codex" ? item : null);
+  }
   if (action !== "retry" || agent.retrying) return;
   const { retry, id: conversationId, failedAt } = agent.save;
   delete agent.retryError;
@@ -1634,6 +1732,12 @@ function updateReviewButton(w, item, row, label) {
 
 function renderAgents(refreshBadge = false, restorePosition = rememberWorkspacePosition(list)) {
   const filter = agentFilters[agentFilter];
+  updateWorkspaceCount(workspaceHeading, workspaces);
+  if (!workspaces.size) foldAll = false;
+  foldAgents.hidden = !workspaces.size;
+  foldAgents.disabled = Boolean(filter);
+  fileTool(foldAgents, foldAll ? "restoreAgents" : "foldAgents",
+    () => t(foldAll ? "ui.restore_agent_groups" : "ui.fold_all_agents"));
   const focused = document.activeElement;
   const focusedInList = focused.closest(".agent-group");
   list.toggleAttribute("data-agent-filter", Boolean(filter));
@@ -1705,7 +1809,8 @@ function renderAgents(refreshBadge = false, restorePosition = rememberWorkspaceP
       open.lastChild.textContent = [t("ui.agent_" + statusLabel), !checkingLink(item.agent) && t("agent_menu.save_" + view.state),
         view.name && t("agent_menu." + view.name), error].filter(Boolean).join(" · ");
       const terminal = t("ui.terminal") + " " + item.number;
-      open.dataset.sidebarHint = [label, w.path, terminal + " · " + open.lastChild.textContent].join("\n");
+      open.dataset.sidebarHint = [label, w.path, terminal + " · " + open.lastChild.textContent,
+        view.action && reason].filter(Boolean).join("\n");
       open.setAttribute("aria-label", label + " · " + terminal);
       open.setAttribute("aria-description", [w.path, open.lastChild.textContent, reason].join(" · "));
       row.dataset.save = view.state;
@@ -1731,7 +1836,7 @@ function renderAgents(refreshBadge = false, restorePosition = rememberWorkspaceP
     w.updateCounts(groups);
     waiting += groups.blocked.length;
     const group = agentGroupView(w.agentRows.childElementCount, w.external.folder?.rows?.length,
-      matches?.size, w.agentsCollapsed, Boolean(filter));
+      matches?.size, w.agentsCollapsed, Boolean(filter), foldAll);
     w.agents.hidden = !group.visible;
     hasAgents ||= group.present;
     const toggle = w.agentToggle;
@@ -1748,7 +1853,7 @@ function renderAgents(refreshBadge = false, restorePosition = rememberWorkspaceP
   const text = status.hidden ? "" : t(emptyMessage);
   if (status.textContent !== text) status.textContent = text;
   if (focusedInList && (!focused.isConnected || focused.closest("[hidden]") ||
-      (filter && focused.closest(".external-activity")))) (filter ?? agentFilters.blocked).focus({ preventScroll: true });
+      (filter && focused.closest(".external-activity")))) (filter ?? (foldAll ? foldAgents : agentFilters.blocked)).focus({ preventScroll: true });
   agentPicker.refresh();
   workspaceSwitcher.refresh();
   hints.refresh();
@@ -1982,7 +2087,22 @@ function createWorkspace(folder) {
   const recentConversations = document.createElement("button");
   bindMessage(recentConversations, "agent_menu.history");
   recentConversations.onclick = () => void openRecentConversations(workspace);
-  addActionGroup(menu.popover, name, terminal, recentConversations, skills, close);
+  const presets = document.createElement("button");
+  bindMessage(presets, "preset.title");
+  presets.setAttribute("aria-haspopup", "dialog");
+  presets.onkeydown = activateOnEnter;
+  presets.onclick = () => {
+    if (!canOpenFolder() || composing) return;
+    const origin = selected, active = origin?.active;
+    const valid = () => workspaces.get(workspace.id) === workspace && selected === origin && !closing;
+    openPresets(workspace, invoke, valid, () => {
+      if (!valid() || !canInput() || selected !== origin || origin?.active !== active ||
+          !globalSkillsView.hidden || updateTabActive()) return;
+      active?.focus?.();
+      if (origin) revealPane(origin.panes.element(origin.layout.focus));
+    });
+  };
+  addActionGroup(menu.popover, name, terminal, recentConversations, presets, skills, close);
   for (const [kind, label] of [["codex", "Codex"], ["claude", "Claude Code"]]) {
     const resume = document.createElement("button");
     const fresh = document.createElement("button");
@@ -2113,12 +2233,20 @@ function createWorkspace(folder) {
   }, workspace.recent, (path, row, badge) => {
     if (canOpenFolder()) gitReview.compare(workspace, path, row, badge);
   }, {
+    openSelected(path, stillSelected, mode) {
+      const active = () => selected === workspace && canOpenFolder() && !tree.hidden && stillSelected();
+      void openSelectedFile(workspace, path, active, invoke,
+        () => openFile(workspace, path, undefined, active, report, { mode })
+      ).catch(detail => {
+        if (active()) report({ key: "editor.open_failed", args: { path, detail } });
+      });
+    },
     bindFile(button, path) {
       workspace.panes.bindFile(button,(pane,side,valid) => {
         const origin = workspace.active;
         const current = () => selected === workspace && workspace.active === origin &&
           !workspace.tree.hidden && canOpenFolder() && !workspace.mutating && valid();
-        void openFile(workspace,path,undefined,current,report,{pane,side});
+        void openFile(workspace,path,undefined,current,report,{drop:{pane,side}});
       });
     },
     selectedId: () => selected?.id,
@@ -2146,7 +2274,9 @@ function createWorkspace(folder) {
   }, (line,current)=>openGitLine(workspace,line,()=>selected===workspace && current()), path => {
     const origin = workspace.active;
     void openFile(workspace,path,undefined,() => selected===workspace && workspace.active===origin && canOpenFolder());
-  }, () => renderAgents());
+  }, () => renderAgents(), (path, head, trigger, current) => {
+    gitReview.compare(workspace, path, head, trigger, () => canOpenFolder() && current());
+  });
   setupAgents(workspace, externalBadge);
   terminal.onclick = () => {
     if (!canOpenFolder() || workspaces.get(workspace.id) !== workspace) return;
@@ -2376,6 +2506,7 @@ async function restoreLastWorkspace() {
     restoreReadFailed = true;
     restorationFailures.push({ error });
   } finally {
+    updateWorkspaceCount(workspaceHeading, workspaces);
     await readRecoveryCopies();
     renderWorkspaceRecovery();
     if (recoveryCopies.length) element("workspace-recovery").open = true;
@@ -2616,8 +2747,8 @@ async function quitRisks(candidates) {
   // A resumed process can finish reading its history between scheduled probes.
   // Join any active check before deciding which tabs still need a warning.
   await Promise.allSettled(candidates.flatMap(workspace => workspace.items
-    .filter(item => liveAgent(workspace, item) && item.agent.save?.canAssign)
-    .map(item => probeCodex(workspace, item, true))));
+    .filter(item => liveAgent(workspace, item) && item.agent.save?.state === "unknown")
+    .map(item => item.agent.save.id ? recheckReported(workspace, item, true) : probeCodex(workspace, item, true))));
   const names = items.map(item => item.agent?.nameRequest).filter(Boolean);
   if (names.length) await Promise.allSettled(names);
   return candidates.flatMap(w => w.items.flatMap(item => {

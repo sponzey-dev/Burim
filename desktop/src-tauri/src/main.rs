@@ -20,6 +20,7 @@ mod codex_resume;
 mod codex_title;
 mod usage;
 mod terminal_reload;
+mod terminal_file;
 mod conversation_recovery;
 mod editor;
 mod tree;
@@ -32,6 +33,7 @@ mod git_review;
 #[path = "../../../src/i18n.rs"]
 mod i18n;
 mod language;
+mod language_server;
 mod notifications;
 mod plugin_alerts;
 mod project_skills;
@@ -39,6 +41,7 @@ mod skill_window;
 mod update;
 mod recovery;
 mod workspace_session;
+mod layout_presets;
 // Share the on-disk Skills Manager implementation with the terminal dashboard.
 #[path = "../../../src/local.rs"]
 mod local;
@@ -59,6 +62,7 @@ mod watch;
 
 #[derive(Default)]
 struct Desktop {
+    languages: language_server::Servers,
     recovery: std::sync::Arc<Mutex<recovery::Store>>,
     workspaces: Mutex<Workspaces>,
     agent_launch: Mutex<Option<agent_launch::Runtime>>,
@@ -66,12 +70,13 @@ struct Desktop {
     external_stop: Mutex<Option<Sender<()>>>,
     plugin_stop: Mutex<Option<Sender<()>>>,
     file_events: Mutex<file_events::FileEvents>,
-    editor_search_request: std::sync::atomic::AtomicU32,
+    editor_search_request: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
 struct Workspaces {
     view_loaded: bool,
+    review_generation: u64,
     next_id: u32,
     next_session: u32,
     next_item: u32,
@@ -106,6 +111,7 @@ struct SaveObservation {
     manual: bool,
     recovered: bool,
     can_assign: bool,
+    awaiting_record: bool,
     #[serde(skip)]
     assignment_owner: Option<codex_resume::Owner>,
     state: &'static str,
@@ -123,6 +129,7 @@ impl Default for SaveObservation {
             manual: false,
             recovered: false,
             can_assign: false,
+            awaiting_record: false,
             assignment_owner: None,
             state: "unknown",
             empty: false,
@@ -949,7 +956,16 @@ impl Shell {
                 if !live.cwd.starts_with(root) {
                     return (None, save);
                 }
-                if !live.transcript_path.is_file() {
+                let record = live.transcript_path.metadata();
+                if !record
+                    .as_ref()
+                    .is_ok_and(|file| file.is_file() && file.len() > 0)
+                {
+                    // A file appearing later changes the existing activity snapshot.
+                    save.awaiting_record = record.as_ref().is_ok_and(|file| file.is_file())
+                        || record
+                            .as_ref()
+                            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
                     save.empty = live.fresh
                         && self.submitted.as_ref() != Some(&live.owner)
                         && matches!(live.transcript_path.try_exists(), Ok(false));
@@ -1416,11 +1432,158 @@ async fn retry_conversation_save(
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct ObservedChat {
+    pid: i32,
+    started: String,
+    id: String,
+}
+
+impl ObservedChat {
+    fn matches(&self, shell: &Shell, agent: agent_launch::Agent) -> bool {
+        shell.agent.as_ref().is_some_and(|a| {
+            a.name == agent.label()
+                && a.pid == self.pid
+                && a.started == self.started
+                && codex_resume::Owner::foreground(self.pid, shell.pty.as_ref()).is_some()
+        })
+    }
+}
+
+// SessionStart can precede creation of the transcript. No later hook is
+// guaranteed. Verify the original outside the workspace lock, then serialize
+// the final ownership check and write with Claude's session-switch hook.
+fn with_live_claude<T>(
+    desktop: &Desktop,
+    id: u32,
+    terminal: u32,
+    conversation: &str,
+    observed: &ObservedChat,
+    write: impl FnOnce(
+        &Path,
+        &agent_launch::Runtime,
+        agent_launch::ClaudeSession,
+        &codex_resume::Owner,
+    ) -> Result<T, Text>,
+) -> Result<T, Text> {
+    use agent_launch::{Agent, ClaudeSession};
+    let changed = || Message::new("agent_menu.conversation_changed");
+    let missing = || Message::new("agent_menu.conversation_missing");
+    let matches =
+        |shell: &Shell| observed.id == conversation && observed.matches(shell, Agent::Claude);
+    let live = {
+        let spaces = desktop.workspaces.lock().map_err(message)?;
+        let shell = spaces
+            .folders
+            .get(&id)
+            .and_then(|w| w.shells.get(&terminal))
+            .filter(|s| matches(s))
+            .ok_or_else(changed)?;
+        desktop
+            .agent_launch
+            .lock()
+            .map_err(message)?
+            .as_ref()
+            .and_then(|runtime| runtime.live_claude(terminal, shell.pty.as_ref()))
+            .filter(|live| live.session_id == conversation)
+            .ok_or_else(changed)?
+    };
+    let session = ClaudeSession {
+        cwd: live.cwd,
+        session_id: live.session_id,
+        transcript_path: live.transcript_path,
+        install: live.install,
+    };
+    let path = agent_launch::claude_transcript(&session).ok_or_else(missing)?;
+    let stamp = conversation_recovery::file_key(&path).map_err(message)?;
+    if !conversation_recovery::matches_source(&path, Agent::Claude, &session.cwd, conversation) {
+        return Err(missing().into());
+    }
+    let spaces = desktop.workspaces.lock().map_err(message)?;
+    let folder = spaces.folders.get(&id).ok_or_else(changed)?;
+    let projects = spaces
+        .folders
+        .values()
+        .map(|w| w.path.clone())
+        .collect::<Vec<_>>();
+    let shell = folder
+        .shells
+        .get(&terminal)
+        .filter(|s| matches(s))
+        .ok_or_else(changed)?;
+    let runtime = desktop.agent_launch.lock().map_err(message)?;
+    let runtime = runtime.as_ref().ok_or_else(changed)?;
+    let _guard = runtime
+        .lock_live(terminal, shell.pty.as_ref())
+        .ok_or_else(changed)?;
+    let now = runtime
+        .live_claude(terminal, shell.pty.as_ref())
+        .ok_or_else(changed)?;
+    if now.owner != live.owner
+        || now.session_id != conversation
+        || now.cwd != session.cwd
+        || now.transcript_path != session.transcript_path
+        || agent_launch::claude_transcript(&session).as_ref() != Some(&path)
+        || !conversation_recovery::belongs(&folder.path, &session.cwd, &projects)
+        || conversation_recovery::file_key(&path).ok().as_ref() != Some(&stamp)
+    {
+        return Err(changed().into());
+    }
+    write(&folder.path, runtime, session, &now.owner)
+}
+
+#[tauri::command]
+async fn recheck_claude(
+    app: AppHandle,
+    id: u32,
+    terminal: u32,
+    observer: ObservedChat,
+) -> Result<bool, Text> {
+    tauri::async_runtime::spawn_blocking(move || {
+        recover_claude(&app.state::<Desktop>(), id, terminal, &observer)
+    })
+    .await
+    .map_err(message)?
+}
+
+fn recover_claude(
+    desktop: &Desktop,
+    id: u32,
+    terminal: u32,
+    observer: &ObservedChat,
+) -> Result<bool, Text> {
+    use agent_launch::{Agent, Conversation, SaveTime};
+    let key = observer.id.as_str();
+    with_live_claude(
+        desktop,
+        id,
+        terminal,
+        key,
+        observer,
+        |root, runtime, session, owner| {
+            let marker = runtime.failure(root, Agent::Claude, terminal, owner, &session.cwd, key);
+            if agent_launch::failure_time(&marker).is_some() {
+                return Ok(false);
+            }
+            if Conversation::label(root, &session.cwd, Agent::Claude, key, &Default::default())
+                .is_none()
+            {
+                let time = SaveTime::now();
+                let result = agent_launch::remember_claude(root, session, time);
+                agent_launch::mark_save_result(&marker, result.is_err(), time.at);
+                result.map_err(|_| Message::new("agent_menu.history_save_failed"))?;
+            }
+            Ok(true)
+        },
+    )
+}
+
 #[tauri::command]
 async fn set_recent_conversation_name(
     app: AppHandle,
     revision: Option<u64>,
     expected_name: Option<String>,
+    observer: Option<ObservedChat>,
     desktop: State<'_, Desktop>,
     id: u32,
     agent: agent_launch::Agent,
@@ -1455,6 +1618,11 @@ async fn set_recent_conversation_name(
             folder
                 .shells
                 .get(&terminal)
+                .filter(|shell| {
+                    observer
+                        .as_ref()
+                        .is_some_and(|o| o.id == conversation_id && o.matches(shell, agent))
+                })
                 .and_then(|shell| shell.current_conversation(terminal, agent, runtime.as_ref()))
                 .filter(|(cwd, id)| cwd.starts_with(&project) && id == &conversation_id)
                 .map(|(cwd, _)| cwd)
@@ -1474,6 +1642,36 @@ async fn set_recent_conversation_name(
         (project, cwd, projects, started)
     };
     tauri::async_runtime::spawn_blocking(move || {
+        if agent == agent_launch::Agent::Claude
+            && let Some(terminal) = terminal
+        {
+            let observer = observer
+                .as_ref()
+                .ok_or_else(|| Message::new("agent_menu.conversation_changed"))?;
+            return with_live_claude(
+                &app.state::<Desktop>(),
+                id,
+                terminal,
+                &conversation_id,
+                observer,
+                |root, _, session, _| {
+                    if root != project || session.cwd != cwd {
+                        return Err(Message::new("agent_menu.conversation_changed").into());
+                    }
+                    agent_launch::Conversation::set_name(
+                        root,
+                        &cwd,
+                        agent,
+                        &conversation_id,
+                        name.as_deref(),
+                        &projects,
+                        started,
+                        expected_name.as_deref(),
+                        |_, _| false,
+                    )
+                },
+            );
+        }
         agent_launch::Conversation::set_name(
             &project,
             &cwd,
@@ -1482,6 +1680,7 @@ async fn set_recent_conversation_name(
             name.as_deref(),
             &projects,
             started,
+            expected_name.as_deref(),
             |exe, current| {
                 let Some(terminal) = terminal else {
                     return true;
@@ -1502,6 +1701,18 @@ async fn set_recent_conversation_name(
                     return false;
                 };
                 folder.path == project
+                    && conversation_recovery::belongs(
+                        &project,
+                        &cwd,
+                        &workspaces
+                            .folders
+                            .values()
+                            .map(|w| w.path.clone())
+                            .collect::<Vec<_>>(),
+                    )
+                    && observer
+                        .as_ref()
+                        .is_some_and(|o| o.id == conversation_id && o.matches(shell, agent))
                     && Some(shell.resume.generation()) == revision
                     && expected_name
                         .as_ref()
@@ -1799,10 +2010,18 @@ async fn recheck_codex(
     terminal: u32,
     revision: u64,
     selection: Option<CodexSelection>,
+    observer: Option<ObservedChat>,
 ) -> Result<u32, Text> {
     tauri::async_runtime::spawn_blocking(move || {
-        check_codex(&app.state::<Desktop>(), id, terminal, revision, selection)?
-            .ok_or_else(|| Message::new("agent_menu.conversation_missing").into())
+        check_observed_codex(
+            &app.state::<Desktop>(),
+            id,
+            terminal,
+            revision,
+            selection,
+            observer.as_ref(),
+        )?
+        .ok_or_else(|| Message::new("agent_menu.conversation_missing").into())
     })
     .await
     .map_err(message)?
@@ -1886,11 +2105,23 @@ fn check_codex(
     revision: u64,
     selection: Option<CodexSelection>,
 ) -> Result<Option<u32>, Text> {
+    check_observed_codex(desktop, id, terminal, revision, selection, None)
+}
+
+fn check_observed_codex(
+    desktop: &Desktop,
+    id: u32,
+    terminal: u32,
+    revision: u64,
+    selection: Option<CodexSelection>,
+    observer: Option<&ObservedChat>,
+) -> Result<Option<u32>, Text> {
     use agent_launch::{Agent, SaveTime};
     let changed = || Message::new("agent_menu.conversation_changed");
     let unknown = || Message::new("agent_menu.codex_not_current");
     let matches_tab = |shell: &Shell| {
         shell.resume.generation() == revision
+            && observer.is_none_or(|o| o.matches(shell, Agent::Codex))
             && selection.as_ref().is_none_or(|s| {
                 shell.agent.as_ref().is_some_and(|a| {
                     a.pid == s.pid
@@ -1930,6 +2161,9 @@ fn check_codex(
             key,
         )
     };
+    if observer.is_some_and(|o| o.id != key) {
+        return Err(changed().into());
+    }
     if !conversation_recovery::belongs(&root, &cwd, &projects) {
         return Err(unknown().into());
     }
@@ -1963,6 +2197,14 @@ fn check_codex(
         let marker = runtime
             .as_ref()
             .map(|r| r.failure(&root, Agent::Codex, terminal, owner, &cwd, &key));
+        if observer.is_some()
+            && marker
+                .as_ref()
+                .and_then(|p| agent_launch::failure_time(p))
+                .is_some()
+        {
+            return Err(Message::new("agent_menu.history_save_failed").into());
+        }
         let time = SaveTime::now();
         let result = agent_launch::remember_codex(&root, resume, time);
         if let Some(marker) = marker {
@@ -2214,7 +2456,21 @@ fn manual_codex_link_requires_the_same_tab_profile_and_local_source() {
     assert!(history.canonicalize().unwrap().starts_with(&home));
     std::fs::rename(&history, home.join("old.json")).unwrap();
     assert!(Conversation::latest(&root, Agent::Codex).is_err());
-    assert_eq!(check_codex(&desktop, id, 1, 1, None).unwrap(), Some(1));
+    let mut observer = ObservedChat {
+        pid,
+        started: "stale".into(),
+        id: key.into(),
+    };
+    assert!(check_observed_codex(&desktop, id, 1, 1, None, Some(&observer)).is_err());
+    observer.started = "test".into();
+    observer.id = "another".into();
+    assert!(check_observed_codex(&desktop, id, 1, 1, None, Some(&observer)).is_err());
+    assert!(Conversation::latest(&root, Agent::Codex).is_err());
+    observer.id = key.into();
+    assert_eq!(
+        check_observed_codex(&desktop, id, 1, 1, None, Some(&observer)).unwrap(),
+        Some(1)
+    );
     assert_eq!(Conversation::latest(&root, Agent::Codex).unwrap().id(), key);
     let mut w = desktop.workspaces.lock().unwrap();
     let live = w.shell_mut(id, 1).unwrap();
@@ -2298,6 +2554,7 @@ fn manual_codex_link_requires_the_same_tab_profile_and_local_source() {
     let agent = live.agent.as_mut().unwrap();
     agent.conversation = conversation;
     agent.save = save;
+    assert_eq!(layout_presets::confirmed_id(live, &runtime, &root).as_deref(), Some(key));
     // Reload preserves the foreground owner and confirmed conversation, even
     // when the terminal was not part of a previous on-disk session.
     let attach = |w: &mut Workspaces, folder, tab| {
@@ -2621,6 +2878,7 @@ fn close_workspace(app: AppHandle, desktop: State<'_, Desktop>, id: u32) -> Resu
     if let Some(window) = label.and_then(|name| app.get_webview_window(&name)) {
         let _ = window.destroy();
     }
+    desktop.languages.close(Some(id));
     drop(folder);
     Ok(())
 }
@@ -2790,6 +3048,7 @@ fn main() {
             register_folder,
             restore_folder,
             workspace_session::load_workspace_session,
+            layout_presets::layout_presets,
             terminal_reload::live_workspace_tabs,
             terminal_reload::attach_terminal,
             workspace_session::retire_kept_draft,
@@ -2806,6 +3065,7 @@ fn main() {
             set_recent_conversation_pinned,
             codex_retry_candidate,
             recheck_codex,
+            recheck_claude,
             recover_codex,
             close_terminal,
             write_terminal,
@@ -2828,22 +3088,32 @@ fn main() {
             tree::tree_target,
             tree::tree_location,
             tree::terminal_hostname,
+            terminal_file::open_terminal_file,
             tree::reveal_terminal_file,
             tree::tree_create,
             tree::tree_move,
             tree::tree_copy,
             tree::tree_trash,
             editor_quick_open::editor_quick_open_paths,
-            editor_quick_open::editor_quick_open_exists,
+            editor_quick_open::inspect_workspace_file,
             git_review::git_review,
             git_review::work_review::work_interval,
             editor_search::editor_search,
+            editor_search::replace::editor_replace_preview,
+            editor_search::replace::editor_replace_detail,
+            editor_search::replace::editor_replace_file,
             editor_search::editor_cancel_search,
             editor_search::editor_check_search_result,
             file_events::watch_workspace_files,
             editor::editor_preview_image,
+            editor::editor_preview_css,
+            editor::editor_open_html,
             editor::editor_pdf_page,
             editor::editor_preview_open_web,
+            language_server::language_start,
+            language_server::language_send,
+            language_server::language_stop,
+            language_server::language_target,
             editor::editor_open,
             editor::editor_disk,
             editor::editor_save,
@@ -2907,6 +3177,7 @@ fn main() {
         .expect("could not launch Burim")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                app.state::<Desktop>().languages.close(None);
                 if let Ok(mut watch) = app.state::<Desktop>().file_events.lock() {
                     watch.stop();
                 }

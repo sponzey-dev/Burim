@@ -263,7 +263,7 @@ pub(super) struct RecentConversation {
 pub(super) struct ConversationLabel {
     agent: Agent,
     id: String,
-    name: Option<String>,
+    pub(super) name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     legacy_name: Option<String>,
 }
@@ -447,6 +447,7 @@ impl Conversation {
         name: Option<&str>,
         projects: &[PathBuf],
         started: Option<u64>,
+        expected_name: Option<&str>,
         before_write: impl FnOnce(&Path, Option<&str>) -> bool,
     ) -> Result<Option<String>, Text> {
         let name = name.map(str::trim);
@@ -487,7 +488,7 @@ impl Conversation {
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                 .is_some_and(|age| age.as_secs() >= started)
             {
-                return Err(Message::new("agent_menu.conversation_changed").into());
+                return Err(Message::new("agent_menu.name_confirm").into());
             }
         }
         Self::change_details(
@@ -497,7 +498,11 @@ impl Conversation {
             id,
             "agent_menu.history_name_save_failed",
             |details| {
+                if expected_name.is_some_and(|old| details.name.as_deref().unwrap_or("") != old) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
                 details.name = name.map(str::to_owned);
+                Ok(())
             },
         )?;
         Ok(name.map(str::to_owned))
@@ -518,6 +523,7 @@ impl Conversation {
             "agent_menu.history_pin_save_failed",
             |details| {
                 details.pinned = pinned;
+                Ok(())
             },
         )
     }
@@ -528,7 +534,7 @@ impl Conversation {
         agent: Agent,
         id: &str,
         failed: &'static str,
-        update: impl FnOnce(&mut ConversationDetails),
+        update: impl FnOnce(&mut ConversationDetails) -> io::Result<()>,
     ) -> Result<(), Text> {
         if !session_id(id) {
             return Err(Message::new("agent_menu.conversation_missing").into());
@@ -547,7 +553,9 @@ impl Conversation {
             ),
         };
         result.map_err(|error| {
-            let key = if error.kind() == io::ErrorKind::NotFound {
+            let key = if error.kind() == io::ErrorKind::Interrupted {
+                "agent_menu.conversation_changed"
+            } else if error.kind() == io::ErrorKind::NotFound {
                 "agent_menu.conversation_missing"
             } else {
                 failed
@@ -674,7 +682,7 @@ pub(super) fn history_path(workspace: &Path, cwd: &Path, agent: Agent) -> Option
 fn update_details<T: Serialize + DeserializeOwned>(
     path: &Path,
     matches: impl Fn(&T) -> bool,
-    update: impl FnOnce(&mut ConversationDetails),
+    update: impl FnOnce(&mut ConversationDetails) -> io::Result<()>,
 ) -> io::Result<()> {
     let _guard = lock_history(path)?;
     let mut history = History::<T>::read(path)?;
@@ -688,7 +696,7 @@ fn update_details<T: Serialize + DeserializeOwned>(
             .ok_or(io::ErrorKind::NotFound)?
             .details
     };
-    update(saved);
+    update(saved)?;
     write_record(path, &history)
 }
 
@@ -1407,6 +1415,168 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delayed_claude_record_requires_the_same_live_session() {
+        use crate::{Desktop, Shell, ShellExit, TerminalAgent, recover_claude};
+        use portable_pty::{PtySize, native_pty_system};
+        let Some(home) = env::var_os("BURIM_TEST_DELAYED_HOME") else {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().canonicalize().unwrap();
+            assert!(
+                Command::new(env::current_exe().unwrap())
+                    .arg("delayed_claude_record_requires_the_same_live_session")
+                    .env("BURIM_TEST_DELAYED_HOME", &home)
+                    .env("HOME", &home)
+                    .env("BURIM_SKILLS_HOME", &home)
+                    .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        };
+        let home = PathBuf::from(home);
+        assert_eq!(Repository::skills_home().unwrap(), home);
+        let project = home.join("a/api");
+        let other = home.join("b/api");
+        let store = home.join(".claude/projects/api");
+        for dir in [&project, &other, &store] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let key = "019b1c60-8fb6-7520-8f49-5a970cebce51";
+        let transcript = store.join(format!("{key}.jsonl"));
+        let runtime = Runtime::new().unwrap();
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut cmd = CommandBuilder::new("/bin/sleep");
+        cmd.cwd(&project);
+        cmd.arg("30");
+        let child = pair.slave.spawn_command(cmd).unwrap();
+        let pid = child.process_id().unwrap() as i32;
+        drop(pair.slave);
+        let owner = (0..100)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                Owner::foreground(pid, pair.master.as_ref())
+            })
+            .unwrap();
+        let live = live_path(runtime.directory.path(), 1, pid);
+        let report = |session_id: &str| {
+            write_record(
+                &live,
+                &ClaudeLive {
+                    owner: owner.clone(),
+                    fresh: false,
+                    cwd: project.clone(),
+                    session_id: session_id.into(),
+                    transcript_path: transcript.clone(),
+                    install: None,
+                },
+            )
+            .unwrap()
+        };
+        report(key);
+        let desktop = Desktop::default();
+        let shell = Shell {
+            number: 1,
+            output: Default::default(),
+            source_missing: false,
+            submitted: None,
+            agent: Some(TerminalAgent {
+                pid,
+                started: "initial".into(),
+                name: Agent::Claude.label(),
+                conversation: None,
+                history_modified: None,
+                save: Default::default(),
+            }),
+            resume: Default::default(),
+            pending_codex: None,
+            pty: pair.master,
+            child,
+            input: std::sync::mpsc::sync_channel(1).0,
+            exit: ShellExit::Agent,
+            launched_agent: Some(Agent::Claude),
+        };
+        let (_, pending) = shell.save_observation(1, pid, Agent::Claude, Some(&runtime), &project);
+        assert_eq!(pending.state, "unknown");
+        assert!(pending.awaiting_record);
+        assert_eq!(pending.id.as_deref(), Some(key));
+        *desktop.agent_launch.lock().unwrap() = Some(runtime);
+        let mut spaces = desktop.workspaces.lock().unwrap();
+        let id = spaces.register_path(project.clone()).unwrap().id;
+        let second = spaces.register_path(other.clone()).unwrap().id;
+        spaces.folder_mut(id).unwrap().shells.insert(1, shell);
+        drop(spaces);
+        let observed = |started: &str| crate::ObservedChat {
+            pid,
+            started: started.into(),
+            id: key.into(),
+        };
+        let check = || recover_claude(&desktop, id, 1, &observed("initial"));
+        assert!(check().is_err());
+        for cwd in [&other, &project] {
+            fs::write(
+                &transcript,
+                serde_json::json!({"sessionId":key,"cwd":cwd}).to_string(),
+            )
+            .unwrap();
+            assert!(recover_claude(&desktop, second, 1, &observed("initial")).is_err());
+            assert!(recover_claude(&desktop, id, 1, &observed("stale")).is_err());
+            assert!(recover_claude(&desktop, id, 2, &observed("initial")).is_err());
+            let spaces = desktop.workspaces.lock().unwrap();
+            let shell = &spaces.folders[&id].shells[&1];
+            let runtime = desktop.agent_launch.lock().unwrap();
+            let (_, ready) =
+                shell.save_observation(1, pid, Agent::Claude, runtime.as_ref(), &project);
+            assert!(!ready.awaiting_record);
+            drop(runtime);
+            drop(spaces);
+            assert_eq!(check().is_ok(), cwd == &project);
+        }
+        let rename = |title, expected| {
+            Conversation::set_name(
+                &project,
+                &project,
+                Agent::Claude,
+                key,
+                Some(title),
+                &[],
+                None,
+                expected,
+                |_, _| false,
+            )
+        };
+        rename("original", None).unwrap();
+        assert!(rename("wrong", Some("obsolete")).is_err());
+        let history = history_path(&project, &project, Agent::Claude).unwrap();
+        let before = fs::read(&history).unwrap();
+        assert!(check().unwrap());
+        {
+            let mut spaces = desktop.workspaces.lock().unwrap();
+            let shell = spaces.shell_mut(id, 1).unwrap();
+            let runtime = desktop.agent_launch.lock().unwrap();
+            let runtime = runtime.as_ref().unwrap();
+            shell.agent.as_mut().unwrap().conversation =
+                shell.save_observation(1, pid, Agent::Claude, Some(runtime), &project).0;
+            assert_eq!(crate::layout_presets::confirmed_id(shell, runtime, &project).as_deref(), Some(key));
+            report("019b1c60-8fb6-7520-8f49-5a970cebce52");
+            assert!(crate::layout_presets::confirmed_id(shell, runtime, &project).is_none());
+        }
+        assert!(check().is_err());
+        assert_eq!(before, fs::read(history).unwrap());
+        assert_eq!(
+            desktop
+                .workspaces
+                .lock()
+                .unwrap()
+                .shell_mut(id, 1)
+                .unwrap()
+                .child
+                .process_id(),
+            Some(pid as u32)
+        );
+    }
+
+    #[test]
     fn install_confirmation_does_not_override_conversation_identity() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1616,6 +1786,7 @@ mod tests {
             |entry: &TestRecord| entry.id == id,
             |details| {
                 details.name = value.map(str::to_owned);
+                Ok(())
             },
         )
     }
@@ -1626,6 +1797,7 @@ mod tests {
             |entry: &TestRecord| entry.id == id,
             |details| {
                 details.pinned = pinned;
+                Ok(())
             },
         )
     }

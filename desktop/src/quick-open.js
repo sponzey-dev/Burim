@@ -129,9 +129,10 @@ export function createQuickOpen(panel, invoke, openFile) {
       if (restore?.isConnected) restore.focus({ preventScroll: true });
     } else if (event.key === "Enter") {
       event.preventDefault();
-      void choose(matches[selected]);
+      if (!event.repeat) void choose(matches[selected]);
     } else if (matches.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
       event.preventDefault();
+      attempt = undefined;
       const direction = event.key === "ArrowDown" ? 1 : -1;
       select((selected + direction + matches.length) % matches.length, true);
     }

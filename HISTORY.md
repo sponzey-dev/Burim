@@ -4,6 +4,15 @@
 
 ## English
 
+### [v0.4.0](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.0)
+
+- Save named layouts for each workspace and switch between them from the project menu. Burim rearranges open tabs and keeps your running shells and unsaved edits. The sidebar shows the number of open projects and lets you collapse all agent rows at once.
+- Preview replacements across the workspace and choose which files to save. Burim skips unsaved or externally changed files and lets you retry them.
+- Get completions, diagnostics and go-to-definition for Python, TypeScript and JavaScript with installed local language servers.
+- Open HTML as a page and switch between preview and source from the file tree. DMGs and other unsupported documents open in the default macOS app, with Finder as a fallback.
+- See which conversations made verified changes to each file and open the current Git diff alongside the original work comparison.
+- Burim rechecks delayed Codex and Claude Code connections and keeps pending conversation names with the right conversation.
+
 ### [v0.3.2](https://github.com/sponzey-dev/Burim/releases/tag/v0.3.2)
 
 - The terminal’s edit menu stays open when you release the right mouse button. Choose a command, click outside the menu, or press Esc to close it.
@@ -149,6 +158,15 @@
 - The first Apple Silicon release brought folder tabs, an integrated terminal, text editing, Codex questions and approvals, skill management, and local plugins into one window.
 
 ## 한국어
+
+### [v0.4.0](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.0)
+
+- 프로젝트 메뉴에서 작업공간별 배치에 이름을 붙여 저장하고 전환할 수 있습니다. 열린 탭만 재배치하고 실행 중인 셸과 미저장 편집은 유지합니다. 왼쪽 목록에서 열린 프로젝트 수를 확인하고 에이전트 행을 한 번에 접을 수 있습니다.
+- 작업공간 전체에서 바꿀 내용을 미리 보고 저장할 파일을 선택할 수 있습니다. 미저장 편집이 있거나 외부에서 변경된 파일은 건너뛰고 다시 시도할 수 있습니다.
+- 설치된 로컬 언어 서버를 통해 Python·TypeScript·JavaScript 코드 완성, 오류 표시와 정의 이동을 지원합니다.
+- HTML을 페이지로 열고 파일 트리에서 뷰어와 원문 편집기를 선택할 수 있습니다. DMG 등 미지원 문서는 macOS 기본 앱으로 열고, 열 수 없으면 Finder에서 선택합니다.
+- 파일별로 수정에 참여한 대화를 확인하고, 작업 당시의 비교를 유지한 채 현재 Git 차이를 열 수 있습니다.
+- Codex와 Claude Code의 대화 연결이 늦어지면 다시 확인하고, 저장 대기 중인 이름이 다른 대화에 적용되지 않도록 보호합니다.
 
 ### [v0.3.2](https://github.com/sponzey-dev/Burim/releases/tag/v0.3.2)
 

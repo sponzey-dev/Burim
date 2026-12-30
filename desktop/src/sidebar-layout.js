@@ -4,6 +4,14 @@ const minimumListHeight = 48;
 const keyboardStep = 16;
 const settingsKey = "burim.sidebar.layout.v1";
 
+export function updateWorkspaceCount(heading, workspaces) {
+  const count = workspaces.size;
+  const badge = heading.lastElementChild;
+  if (badge.textContent === String(count)) return;
+  badge.textContent = String(count);
+  bindMessage(heading, "ui.open_project_count", { count }, "aria-label");
+}
+
 export function mergedWeights(weights) {
   if (!Number.isFinite(weights?.agents) || weights.agents < 0) return weights;
   const { agents, workspaces, explorer } = weights;
@@ -266,7 +274,7 @@ export function setupSidebarLayout(container, weights, save = () => {}) {
 
 // Snapshot only across a synchronous repaint. A later frame could undo a
 // newer wheel gesture. Agent rows are reused by tab ID, even after a rename.
-export function rememberWorkspacePosition(list) {
+export function rememberWorkspacePosition(list, foldingAll = false) {
   const before = list.scrollTop;
   if (before <= 0) return;
   const start = list.getBoundingClientRect().top + list.clientTop;
@@ -275,6 +283,11 @@ export function rememberWorkspacePosition(list) {
   for (const row of list.querySelectorAll(".workspace-title, .agent-row, .external-activity")) {
     const box = row.getBoundingClientRect();
     if (!box.height || box.bottom <= start) continue;
+    if (foldingAll && !anchors.length) {
+      // The topmost agent may disappear along with every other visible row.
+      const title = row.closest("li")?.querySelector(".workspace-title");
+      if (title && title !== row) anchors.push({row: title, offset: 0});
+    }
     anchors.push({row, offset:box.top - start});
     if (box.bottom >= end) break;
   }

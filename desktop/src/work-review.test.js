@@ -191,3 +191,16 @@ test("pending, failed and partial snapshots are distinct from zero changes",asyn
     {diff:{},plus:12,minus:4},{diff:{},plus:6,minus:0},{diff:null}
   ]}}),{state:"partial",count:3,plus:18,minus:4});
 });
+
+test("file participation is scoped to a conversation, never the interval title", async () => {
+  const { participation } = await import("./work-review.js");
+  const first={agent:"Codex", name:"api", number:1};
+  const second={agent:"Codex", name:"api", number:2};
+  assert.equal(participation({}).key,"review.unknown");
+  assert.equal(participation({participants:[first]}).label,"Codex");
+  const both=participation({participants:[first,second]});
+  assert.equal(both.key,"review.shared");
+  assert.equal(both.details.length,2);
+  assert.notEqual(...both.details);
+  assert.ok(both.details.every(text=>text.includes("api") && text.includes("Codex")));
+});

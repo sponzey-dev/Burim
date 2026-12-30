@@ -106,11 +106,15 @@ function restoreBoard(board, saved, restored, selected) {
   return fallback;
 }
 
-function codexDraft(item) {
+function nameDraft(item) {
   const agent = item.agent;
-  const value = agent?.name === "Codex"
-    ? agent.pendingName ?? agent.confirmName?.value ?? agent.failedName?.value
-    : item.codexDraft;
+  const draft = agent?.writingName ?? agent?.confirmName ?? agent?.failedName ?? agent?.pausedName ??
+    (agent?.pendingName ? { id: agent.pendingTarget, value: agent.pendingName } : agent?.heldName);
+  if (draft?.value && (draft.id || agent.name === "Claude Code")) {
+    return { nameDraft: { agent: agent.name, id: draft.id ?? null, value: draft.value } };
+  }
+  if (item.nameDraft) return { nameDraft: item.nameDraft };
+  const value = agent?.name === "Codex" ? draft?.value : item.codexDraft;
   return value ? { codexDraft: value } : {};
 }
 
@@ -134,7 +138,7 @@ export function captureWorkspaces(workspaces, selected, kept = new Set(), recove
               kind: "terminal", number: item.number,
               ...(item.terminalId && { terminal: item.terminalId() }),
               ...(item.customName && { name: item.customName }),
-              ...codexDraft(item),
+              ...nameDraft(item),
             }
           : { kind: "editor", path: item.path, ...(item.kind === "editor" && kept.has(item) && { draft: item.draft() }) }),
       };
@@ -195,7 +199,7 @@ export function reloadSession(live, layout, retained) {
         const current = remaining.get(tab.terminal);
         if (!current) continue;
         remaining.delete(tab.terminal);
-        tabs.push({kind:"terminal", ...current, name:tab.name, codexDraft:tab.codexDraft});
+        tabs.push({kind:"terminal", ...current, name:tab.name, codexDraft:tab.codexDraft, nameDraft:tab.nameDraft});
       } else if (tab.kind === "editor") {
         tabs.push({kind:"editor", path:tab.path});
       } else continue;

@@ -1,3 +1,5 @@
+#[path = "work_review/evidence.rs"]
+mod evidence;
 use super::*;
 use crate::i18n::{Message, Text};
 use std::{
@@ -17,6 +19,8 @@ enum Version {
 }
 #[derive(Default)]
 pub(crate) struct Snapshot {
+    start: i64,
+    cursors: evidence::Cursors,
     files: BTreeMap<String, Version>,
     partial: bool,
     incomplete: bool,
@@ -163,6 +167,7 @@ pub(crate) struct ResultSet {
 }
 #[derive(Serialize)]
 struct Change {
+    participants: Vec<evidence::Participant>,
     path: String,
     status: &'static str,
     plus: usize,
@@ -218,6 +223,7 @@ fn changes(root: &Path, before: &Snapshot, after: &Snapshot) -> ResultSet {
             "modified"
         };
         let mut entry = Change {
+            participants: Vec::new(),
             path: path.clone(),
             status,
             plus: 0,
@@ -275,8 +281,15 @@ pub(crate) async fn work_interval(
     if window.label() != "main" {
         return Err(invalid().into());
     }
-    let (root, previous) = {
+    let boundary = chrono::Utc::now().timestamp_millis();
+    let (root, previous, live, projects, generation) = {
         let mut spaces = desktop.workspaces.lock().map_err(crate::message)?;
+        let generation = spaces.review_generation;
+        let projects = spaces
+            .folders
+            .values()
+            .map(|w| w.path.clone())
+            .collect::<Vec<_>>();
         let w = spaces.folder_mut(id)?;
         let previous = match action.as_str() {
             "start" if w.intervals.len() < 8 && !w.intervals.contains_key(&key) => None,
@@ -284,13 +297,24 @@ pub(crate) async fn work_interval(
             "finish" => Some(w.intervals.remove(&key).ok_or_else(invalid)?),
             _ => return Err(invalid().into()),
         };
-        (w.path.clone(), previous)
+        (
+            w.path.clone(),
+            previous,
+            evidence::live(&desktop, w),
+            projects,
+            generation,
+        )
     };
-    let (state, result) = tauri::async_runtime::spawn_blocking(move || {
-        let current = snapshot(&root);
+    let (state, mut result, observed) = tauri::async_runtime::spawn_blocking(move || {
         if let Some(old) = previous {
-            (None, changes(&root, &old, &current))
+            let mut result = changes(&root, &old, &snapshot(&root));
+            evidence::collect(&mut result, &root, &projects, &old, &live, boundary);
+            (None, result, live)
         } else {
+            let cursors = evidence::mark(&root, &projects, live);
+            let mut current = snapshot(&root);
+            current.start = boundary;
+            current.cursors = cursors;
             let partial = current.partial || current.incomplete;
             (
                 Some(current),
@@ -298,18 +322,31 @@ pub(crate) async fn work_interval(
                     partial,
                     files: vec![],
                 },
+                Default::default(),
             )
         }
     })
     .await
     .map_err(crate::message)?;
+    let mut spaces = desktop.workspaces.lock().map_err(crate::message)?;
+    if generation != spaces.review_generation {
+        return Err(invalid().into());
+    }
+    let w = spaces.folder_mut(id)?;
     if let Some(state) = state {
-        let mut spaces = desktop.workspaces.lock().map_err(crate::message)?;
-        let w = spaces.folder_mut(id)?;
-        if w.intervals.len() >= 8 {
+        if w.intervals.len() >= 8 || w.intervals.contains_key(&key) {
             return Err(invalid().into());
         }
         w.intervals.insert(key, std::sync::Arc::new(state));
+    } else if result.files.iter().any(|f| !f.participants.is_empty()) {
+        let current = evidence::live(&desktop, w);
+        for file in &mut result.files {
+            file.participants.retain(|p| {
+                current
+                    .get(&p.terminal)
+                    .is_some_and(|s| observed.get(&p.terminal) == Some(s))
+            });
+        }
     }
     Ok(result)
 }
@@ -433,5 +470,86 @@ mod tests {
             write("binary", "a\0b");
             assert!(changes(&root, &end, &snapshot(&root)).partial);
         }
+    }
+}
+
+#[cfg(test)]
+mod participation_tests {
+    use super::*;
+    use crate::agent_launch::Agent;
+    use serde_json::json;
+
+    #[test]
+    fn overlapping_writes_only_credit_successful_in_scope_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let files = ["one", "shared", "external"];
+        let mut result = changes(&root, &snapshot(&root), &{
+            for name in files {
+                fs::write(root.join(name), "change").unwrap();
+            }
+            snapshot(&root)
+        });
+        let change = |name: &str, thread: &str, status: &str, ms: i64| {
+            json!({
+            "type":"event_msg","payload":{"type":"item_completed","thread_id":thread,"turn_id":"turn",
+                "completed_at_ms":ms,"item":{"type":"FileChange","status":status,"id":"call",
+                "changes":{(root.join(name).to_str().unwrap()):{"type":"add"}}}}
+        }).to_string()
+        };
+        let rows = [
+            change("one", "x", "completed", 11),
+            change("shared", "x", "completed", 13),
+            change("shared", "x", "completed", 13),
+            change("external", "x", "failed", 13),
+            change("external", "y", "completed", 13),
+            change("external", "x", "completed", 9),
+            change("external", "x", "completed", 16),
+            change("../external", "x", "completed", 14),
+        ]
+        .join("\n")
+            + "\n";
+        let paths = evidence::writes(rows.as_bytes(), Agent::Codex, "x", &root, 10, 15);
+        assert_eq!(paths.len(), 2);
+        assert_eq!(
+            evidence::writes(rows.as_bytes(), Agent::Codex, "x", &root, 12, 15).len(),
+            1
+        );
+        let claude = |file: &str, side: bool| {
+            json!({
+            "type":"user","sessionId":"y","isSidechain":side,"cwd":root,"timestamp":"1970-01-01T00:00:00.014Z",
+            "toolResultWriteKind":"create","promptId":"prompt","sourceToolAssistantUUID":"tool",
+            "toolUseResult":{"type":"create","userModified":false,"filePath":root.join(file)}
+        }).to_string()
+        };
+        let records = format!(
+            "{}\n{}\n{}\n",
+            claude("shared", false),
+            claude("external", true),
+            claude("external", false).replace("create", "failed")
+        );
+        let others = evidence::writes(records.as_bytes(), Agent::Claude, "y", &root, 10, 15);
+        assert_eq!(others.len(), 1);
+        for (number, agent, paths) in [(1, Agent::Codex, paths), (2, Agent::Claude, others)] {
+            evidence::attach(
+                &mut result,
+                &root,
+                &paths,
+                evidence::Participant {
+                    terminal: number,
+                    number,
+                    agent: agent.label(),
+                    name: Some("same".into()),
+                },
+            );
+        }
+        assert_eq!(
+            result
+                .files
+                .iter()
+                .map(|c| (c.path.as_str(), c.participants.len()))
+                .collect::<Vec<_>>(),
+            [("external", 0), ("one", 1), ("shared", 2)]
+        );
     }
 }

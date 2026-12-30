@@ -1,6 +1,9 @@
+import { bindLanguage } from "./editor-language.js";
+import { offset } from "./language-server.js";
+import { isHtml, renderHtml } from "./html-preview.js";
 import { breadcrumbs } from "./breadcrumbs.js";
 import { addDocumentRefresh } from "./controls.js";
-import { hasPreview, renderDocument } from "./document-preview.js";
+import { hasPreview, hasTextPreview, renderDocument } from "./document-preview.js";
 import { invoke } from "@tauri-apps/api/core";
 import { saveWorkspaceFile } from "./file-dialogs.js";
 import { bindMessage, bindText, renderMessage, translateTree } from "./i18n.js";
@@ -13,19 +16,22 @@ import { lineRange } from "./git-review.js";
 import { searchResultRange } from "./workspace-search.js";
 import { checkpoints } from "./recovery.js";
 
-export function createEditor(workspace, opened, changed, draft, openFile, isVisible) {
+export function createEditor(workspace, opened, changed, draft, openFile, isVisible, mode) {
   const panel = document.createElement("section");
   panel.className = "editor-panel";
   panel.innerHTML = `
     <div class="editor-toolbar">
       <span class="editor-path"></span>
       <span class="editor-state" role="status"></span>
+      <button class="language-state" type="button" aria-expanded="false" hidden></button>
       <span class="recovery-error" role="alert" data-i18n="recovery.write_failed" hidden></span>
       <button class="editor-mode" type="button" hidden data-i18n="editor.preview">Preview</button>
+      <button class="editor-browser" type="button" hidden data-i18n="editor.html_browser"></button>
       <button class="editor-line-open" type="button" data-i18n="editor.go_line" aria-keyshortcuts="Control+G">Go to line</button>
       <button class="editor-find-open" type="button" data-i18n="editor.find" aria-keyshortcuts="Meta+F">Find</button>
       <button class="editor-save" type="button" data-i18n="ui.save">Save</button>
     </div>
+    <div class="language-help" hidden><span></span><button type="button" data-i18n="language.retry"></button></div>
     <p class="git-line-notice" role="status" hidden></p>
     <div class="editor-source">
       <div class="editor-jump" hidden>
@@ -58,6 +64,22 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
   const saveButton = panel.querySelector(".editor-save");
   const modeButton = panel.querySelector(".editor-mode");
   const findButton = panel.querySelector(".editor-find-open");
+  const browser = panel.querySelector(".editor-browser");
+  let openingBrowser = false;
+  browser.onclick = async () => {
+    if (!isHtml(path) || busy || composing || openingBrowser) return;
+    if (dirty()) return report({ key: "editor.html_save_first" });
+    openingBrowser = browser.disabled = true;
+    lineNotice.hidden = true;
+    try {
+      await invoke("editor_open_html", { ...ref, base: opened.base });
+    } catch (error) {
+      report(error);
+    } finally {
+      openingBrowser = false;
+      browser.disabled = busy;
+    }
+  };
   const source = panel.querySelector(".editor-source");
   const preview = panel.querySelector(".markdown-preview");
   let { path } = opened;
@@ -145,22 +167,33 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
   const pendingImages = new Set();
   function refreshImages() {
     if (busy || composing || preview.hidden || !isVisible()) return;
-    for (const target of pendingImages) void images.get(target)?.();
+    for (const refresh of new Set(Array.from(pendingImages, target => images.get(target)))) void refresh?.();
     pendingImages.clear();
   }
-  modeButton.hidden = !isMarkdown(path) && !hasPreview(path);
+  modeButton.hidden = !hasTextPreview(path);
   function updatePreview() {
     if (renderedText === code.value) return refreshImages();
     images.clear();
     pendingImages.clear();
     preview.replaceChildren();
-    if (hasPreview(path)) {
-      headings.clear();
-      renderDocument(preview, path, code.value, bindMessage);
-      renderedText = code.value;
-      return;
-    }
+    preview.classList.toggle("html-preview", isHtml(path));
     try {
+      if (isHtml(path)) {
+        headings.clear();
+        renderHtml(preview, path, code.value, {
+          assets: images, bind: bindMessage,
+          load: target => invoke(/\.css$/i.test(target) ? "editor_preview_css" : "editor_preview_image",
+            { id: workspace.id, path: target }),
+        });
+        renderedText = code.value;
+        return;
+      }
+      if (hasPreview(path)) {
+        headings.clear();
+        renderDocument(preview, path, code.value, bindMessage);
+        renderedText = code.value;
+        return;
+      }
       headings = renderMarkdown(preview, code.value, {
         path, images,
         loadImage: target => invoke("editor_preview_image", { id: workspace.id, path: target }),
@@ -180,6 +213,7 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
     } catch {
       headings.clear();
       preview.replaceChildren();
+      preview.classList.remove("html-preview");
       const error = document.createElement("p");
       bindMessage(error, "editor.preview_failed");
       preview.append(error);
@@ -202,7 +236,7 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
   function showSource(restoreFocus = true) {
     preview.hidden = true;
     source.hidden = lineButton.hidden = findButton.hidden = false;
-    bindMessage(modeButton, "editor.preview");
+    bindMessage(modeButton, isHtml(path) ? "editor.html_page" : "editor.preview");
     find.sync();
     if (restoreFocus) focus();
   }
@@ -257,6 +291,10 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
     bindMessage(state, diskStatus ? "editor.disk_" + diskStatus
       : dirty() ? "editor.modified" : "editor.saved");
   }
+  const language = bindLanguage({
+    workspace, opened, code, panel, openFile, report,
+    active: () => workspace.active?.panel === panel && !busy && !composing && !source.hidden && isVisible(),
+  });
   const disk = observeDocument({
     read: () => invoke("editor_disk", { ...ref, base: opened.base }),
     dirty,
@@ -272,6 +310,7 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
       opened.text = text;
       const previewTop = preview.scrollTop;
       code.load(text);
+      language.change();
       if (!jump.hidden) lineHint();
       saved = code.view.state.doc;
       find.sync();
@@ -282,6 +321,8 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
   function render() {
     lineNotice.hidden = true;
     code.readOnly = busy;
+    browser.hidden = !isHtml(path);
+    browser.disabled = busy || openingBrowser;
     find.updateReplaceActions();
     saveButton.disabled = busy || !dirty();
     renderState();
@@ -313,6 +354,8 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
         find.sync();
       }
       saved = code.view.state.doc;
+      language.change();
+      language.save();
       await checkpoint.clear();
       try { await retireKept(); } catch (error) { failure = error; }
       return true;
@@ -342,6 +385,7 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
       opened.base = copy.base;
       retained = true;
       code.load(copy.text, copy);
+      language.change();
       find.sync();
       if (!preview.hidden) showSource();
       return true;
@@ -358,11 +402,13 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
   });
   code.view.contentDOM.addEventListener("compositionend", () => {
     composing = false;
+    language.change(true);
     checkpoint.change();
     disk.resume();
     refreshImages();
   });
   function onInput() {
+    if (!composing) language.change(true);
     checkpoint.change();
     render();
     find.sync();
@@ -370,9 +416,11 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
     if (diskStatus === "changed" && !dirty()) disk.check();
   }
   render();
-  if (isMarkdown(path)) showPreview();
+  if (mode === "preview" || (!mode && (isMarkdown(path) || isHtml(path)))) showPreview();
+  else if (mode === "source") showSource(false);
   const item = {
-    kind: "editor", panel, get path() { return path; }, fullPath, dirty, focus, save, showPreview,
+    kind: "editor", panel, get path() { return path; }, fullPath, dirty, focus, save, showPreview, showSource,
+    get target() { return opened.target; },
     busy: () => busy || composing,
     lockPath(value) {
       busy = value;
@@ -389,10 +437,20 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
       renderPath();
       renderedText = undefined;
       code.setPath(path);
-      modeButton.hidden = !isMarkdown(path) && !hasPreview(path);
+      language.moved();
+      modeButton.hidden = !hasTextPreview(path);
+      browser.hidden = !isHtml(path);
       if (!preview.hidden && modeButton.hidden) showSource(false);
+      else if (!preview.hidden) updatePreview();
+      else bindMessage(modeButton, isHtml(path) ? "editor.html_page" : "editor.preview");
     },
     openFind, revealSearchResult, revealGitLine,
+    canDefine: point => !busy && !composing && offset(code.value, point) != null,
+    definitionAt(point) {
+      if (busy || composing) return false;
+      const start = offset(code.value, point);
+      return start != null && revealRange({ start, end: start });
+    },
     offset: () => code.view.state.selection.main.head,
     visit(offset) {
       const start = Math.min(offset, code.view.state.doc.length);
@@ -416,7 +474,7 @@ export function createEditor(workspace, opened, changed, draft, openFile, isVisi
       refreshImages();
     },
     flushRecovery: checkpoint.flush, recover, retireKept,
-    dispose() { images.clear(); pendingImages.clear(); checkpoint.dispose(); disk.dispose(); code.destroy(); },
+    dispose() { language.close(); images.clear(); pendingImages.clear(); checkpoint.dispose(); disk.dispose(); code.destroy(); },
     async close() {
       busy = true;
       render();

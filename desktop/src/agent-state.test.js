@@ -313,3 +313,15 @@ test("wait time follows one request through uncertain scans, confirmation and re
   assert.equal(end.waitSince,undefined);
   assert.equal(advanceAgentState(end,question,false,16).waitSince,16);
 });
+
+test("temporary folding hides local and external agents but filters still reveal matching rows", () => {
+  for (const folded of [false, true]) {
+    const view = (all, filter, waiting = 1) => agentGroupView(2, 1, waiting, folded, filter, all);
+    assert.deepEqual(view(true, false), {present:true, visible:false, toggle:false});
+    assert.deepEqual(view(true, true), {present:true, visible:true, toggle:false});
+    assert.equal(view(true, true, 0).visible, false);
+    assert.equal(view(true, false).visible, false);
+    assert.deepEqual(view(false, false), {present:true, visible:!folded, toggle:true});
+  }
+  assert.deepEqual(agentGroupView(0, 1, 0, false, false, true), {present:true, visible:false, toggle:false});
+});

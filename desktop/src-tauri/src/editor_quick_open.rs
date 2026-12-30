@@ -1,4 +1,4 @@
-use crate::{Desktop, editor::document, i18n::Text, message};
+use crate::{Desktop, editor::document, i18n::Text, message, terminal_file, tree::Target};
 use serde::Serialize;
 use std::{
     fs, io,
@@ -39,12 +39,6 @@ fn collect_paths(root: &Path) -> io::Result<FilePaths> {
     Ok(result)
 }
 
-fn candidate_exists(root: &Path, path: &Path) -> bool {
-    document::resolve(root, path).is_ok_and(|target| {
-        target == root.join(path) && fs::symlink_metadata(target).is_ok_and(|file| file.is_file())
-    })
-}
-
 #[tauri::command]
 pub(super) async fn editor_quick_open_paths(
     state: State<'_, Desktop>,
@@ -63,11 +57,15 @@ pub(super) async fn editor_quick_open_paths(
 }
 
 #[tauri::command]
-pub(super) async fn editor_quick_open_exists(
+pub(super) async fn inspect_workspace_file(
+    window: tauri::Window,
     state: State<'_, Desktop>,
     id: u32,
     path: PathBuf,
-) -> Result<bool, Text> {
+) -> Result<(Target, terminal_file::Destination), Text> {
+    if window.label() != "main" {
+        return Err(crate::i18n::Message::new("tree.changed").into());
+    }
     let root = state
         .workspaces
         .lock()
@@ -75,9 +73,9 @@ pub(super) async fn editor_quick_open_exists(
         .folder_mut(id)?
         .path
         .clone();
-    tauri::async_runtime::spawn_blocking(move || candidate_exists(&root, &path))
+    tauri::async_runtime::spawn_blocking(move || terminal_file::inspect_file(&root, id, path))
         .await
-        .map_err(message)
+        .map_err(message)?
 }
 
 #[cfg(test)]
@@ -99,6 +97,9 @@ mod tests {
         symlink(&b, a.join("outside")).unwrap();
         symlink(b.join("private.txt"), a.join("outside.txt")).unwrap();
 
+        let candidate_exists =
+            |root: &Path, path: &Path| terminal_file::inspect_file(root, 1, path.into()).is_ok();
+        assert!(!candidate_exists(&a, Path::new("src")));
         let korean_path = document::files(&a, Path::new("src/nested")).unwrap();
         let mut files = collect_paths(&a).unwrap().paths;
         files.sort();

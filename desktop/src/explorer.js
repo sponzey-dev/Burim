@@ -1,3 +1,4 @@
+import { hasTextPreview } from "./document-preview.js";
 import { navigateTree } from "./navigation.js";
 import { invoke } from "@tauri-apps/api/core";
 import { bindMessage, bindText, renderMessage, t } from "./i18n.js";
@@ -6,7 +7,7 @@ import { addActionGroup, createActionMenu, describeButton, fileTool } from "./co
 export function fileIcon(name) {
   const dot = name.lastIndexOf(".");
   const extension = dot === -1 ? "" : name.slice(dot + 1).toLowerCase();
-  if (/^(c|cpp|css|go|html|java|js|jsx|py|rb|rs|sh|swift|ts|tsx)$/.test(extension)) return "file-code";
+  if (/^(c|cpp|css|go|html?|java|js|jsx|py|rb|rs|sh|swift|ts|tsx)$/.test(extension)) return "file-code";
   if (/^(md|mdx|rst|txt)$/.test(extension)) return "file-text";
   if (/^(csv|env|gitignore|ini|json|lock|toml|xml|yaml|yml)$/.test(extension)) return "file-data";
   if (/^(gif|ico|jpe?g|png|svg|webp)$/.test(extension)) return "file-image";
@@ -443,6 +444,12 @@ export function createExplorer(root, id, open, recent, compare, actions) {
     }
     const command = (key, run) => entry(key, () => commands.execute(run));
     const createEntry = (key, isDir) => entry(key, () => commands.create(isDir));
+    if (!directory && hasTextPreview(path)) {
+      const openAs = mode => () => actions.openSelected(path,
+        () => selected === path && rows.get(path) === button, mode);
+      addActionGroup(menu.popover, null, command("tree.view", openAs("preview")),
+        command("tree.edit_text", openAs("source")));
+    }
     addActionGroup(menu.popover, null, createEntry("tree.file", false), createEntry("tree.folder", true));
     const location = action => target => invoke("tree_location", { target, action });
     addActionGroup(menu.popover, null, command("editor.reveal_file", location("reveal")),
@@ -541,7 +548,10 @@ export function createExplorer(root, id, open, recent, compare, actions) {
       line.append(button);
       decorateFile(button);
       actions.bindFile?.(button, entry.path);
-      button.onclick = () => { mark(entry.path); open(entry.path); };
+      button.onclick = () => {
+        mark(entry.path);
+        actions.openSelected(entry.path, () => selected === entry.path && rows.get(entry.path) === button);
+      };
       return { button, line };
     }
     const group = document.createElement("div");

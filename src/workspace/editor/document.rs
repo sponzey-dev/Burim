@@ -106,10 +106,18 @@ impl Document {
     }
 
     pub fn save(&mut self, reviewed: Option<&str>) -> io::Result<SaveResult> {
+        self.save_checked(reviewed, || true)
+    }
+
+    pub fn save_checked(
+        &mut self,
+        reviewed: Option<&str>,
+        same_file: impl Fn() -> bool,
+    ) -> io::Result<SaveResult> {
         validate_text(&self.text)?;
         let expected = reviewed.unwrap_or(&self.original);
         let current = self.current()?;
-        if current != expected {
+        if current != expected || !same_file() {
             return Ok(SaveResult::Conflict(current));
         }
         if current != self.text {
@@ -127,7 +135,7 @@ impl Document {
             staged.as_file().set_permissions(permissions)?;
             staged.as_file().sync_all()?;
             let current = self.current()?;
-            if current != expected {
+            if current != expected || !same_file() {
                 return Ok(SaveResult::Conflict(current));
             }
             staged.persist(&self.path).map_err(|error| error.error)?;
