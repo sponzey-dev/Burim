@@ -111,6 +111,7 @@ struct SaveObservation {
     manual: bool,
     recovered: bool,
     can_assign: bool,
+    manual_only: bool,
     awaiting_record: bool,
     #[serde(skip)]
     assignment_owner: Option<codex_resume::Owner>,
@@ -129,6 +130,7 @@ impl Default for SaveObservation {
             manual: false,
             recovered: false,
             can_assign: false,
+            manual_only: false,
             awaiting_record: false,
             assignment_owner: None,
             state: "unknown",
@@ -915,7 +917,9 @@ impl Shell {
                 let Some(resume) = self.resume.reported(self.pty.as_ref()) else {
                     if let Some((_, checking)) = previous {
                         save.state = if checking { "checking" } else { "last" };
-                        return (None, save);
+                        if checking {
+                            return (None, save);
+                        }
                     }
                     // An authenticated ID can bind a draft without claiming
                     // that the original or the history write is confirmed.
@@ -923,12 +927,17 @@ impl Shell {
                         save.id = candidate.id.clone();
                         return (None, save);
                     }
-                    if let Some(invocation) = self.resume.unreported(pid, self.pty.as_ref(), root) {
+                    if let Some((invocation, manual_only)) =
+                        self.resume
+                            .linkable_invocation(pid, self.pty.as_ref(), root)
+                    {
+                        save.manual_only = manual_only;
                         let group_owner = self
                             .pty
                             .process_group_leader()
                             .and_then(|g| codex_resume::Owner::foreground(g, self.pty.as_ref()));
-                        save.empty = invocation.id.is_none()
+                        save.empty = previous.is_none()
+                            && invocation.id.is_none()
                             && group_owner.is_some()
                             && group_owner != self.submitted;
                         if save.empty {
@@ -1274,6 +1283,7 @@ async fn find_missing_conversations(
     desktop: State<'_, Desktop>,
     id: u32,
     codex_only: Option<bool>,
+    for_assignment: Option<bool>,
 ) -> Result<conversation_recovery::Results, Text> {
     let (root, paths) = {
         let mut workspaces = desktop.workspaces.lock().map_err(message)?;
@@ -1287,7 +1297,11 @@ async fn find_missing_conversations(
         )
     };
     tauri::async_runtime::spawn_blocking(move || {
-        conversation_recovery::find(&root, &paths, codex_only.unwrap_or(false))
+        if for_assignment == Some(true) {
+            conversation_recovery::assignment_candidates(&root, &paths)
+        } else {
+            conversation_recovery::find(&root, &paths, codex_only.unwrap_or(false))
+        }
     })
     .await
     .map_err(message)
@@ -1807,6 +1821,7 @@ fn start_terminal(
     let folder = workspaces.folder_mut(id)?;
     let path = project_path::project_directory(&folder.path)?;
     let runtime = desktop.agent_launch.lock().map_err(message)?;
+    let mut restored = None;
     let mut source_missing = false;
     let mut pending_codex = previous
         .and_then(|id| folder.shells.get(&id))
@@ -1891,7 +1906,11 @@ fn start_terminal(
             pending_codex = Some(codex);
             (shell_command(&path), None)
         } else {
-            (codex.command(&path)?, Some(Agent::Codex))
+            let command = codex.command(&path)?;
+            if codex.id.is_some() {
+                restored = Some(codex);
+            }
+            (command, Some(Agent::Codex))
         }
     } else {
         let cwd = match location {
@@ -1919,6 +1938,7 @@ fn start_terminal(
         running_agent,
         number,
     )?;
+    shell.resume.restored = restored;
     shell.source_missing = source_missing;
     let retry = pending_codex.is_some();
     shell.pending_codex = pending_codex;
@@ -1996,7 +2016,7 @@ struct CodexSelection {
     #[serde(default)]
     assign: bool,
     #[serde(skip)]
-    recovered: bool,
+    recovery: Option<codex_resume::Recovery>,
     cwd: PathBuf,
     conversation_id: String,
     source: Option<codex_history::Source>,
@@ -2058,14 +2078,18 @@ fn recover_from_process(
     pid: i32,
     started: String,
 ) -> Result<bool, Text> {
-    let owner = {
+    let (owner, restored) = {
         let mut workspaces = desktop.workspaces.lock().map_err(message)?;
         let shell = workspaces.shell_mut(id, terminal)?;
         let Some(owner) = shell
             .agent
             .as_ref()
             .filter(|a| {
-                a.pid == pid && a.started == started && shell.resume.generation() == revision
+                a.pid == pid
+                    && a.started == started
+                    && !a.save.manual_only
+                    && a.save.revision == revision
+                    && shell.resume.generation() == revision
             })
             .and_then(|a| a.save.assignment_owner.clone())
         else {
@@ -2074,13 +2098,19 @@ fn recover_from_process(
         if codex_resume::Owner::foreground(pid, shell.pty.as_ref()).as_ref() != Some(&owner) {
             return Ok(false);
         }
-        owner
+        let restored = shell
+            .resume
+            .restored
+            .as_ref()
+            .filter(|_| revision == 0 && shell.submitted.is_none())
+            .and_then(|r| r.id.clone());
+        (owner, restored)
     };
     // Never wait for the local metadata stores while holding the workspace lock.
     let Some(cwd) = watch::working_directory(pid).and_then(|p| p.canonicalize().ok()) else {
         return Ok(false);
     };
-    let Some(conversation_id) = owner.resumed_thread(&cwd) else {
+    let Some((conversation_id, proof)) = owner.resumed_thread(&cwd, restored.as_deref()) else {
         return Ok(false);
     };
     let selection = CodexSelection {
@@ -2091,7 +2121,7 @@ fn recover_from_process(
         source: None,
         file_key: None,
         assign: true,
-        recovered: true,
+        recovery: Some(proof),
     };
     Ok(check_codex(desktop, id, terminal, revision, Some(selection))? == Some(terminal))
 }
@@ -2124,7 +2154,8 @@ fn check_observed_codex(
             && observer.is_none_or(|o| o.matches(shell, Agent::Codex))
             && selection.as_ref().is_none_or(|s| {
                 shell.agent.as_ref().is_some_and(|a| {
-                    a.pid == s.pid
+                    a.name == "Codex"
+                        && a.pid == s.pid
                         && a.started == s.started
                         && codex_resume::Owner::foreground(s.pid, shell.pty.as_ref()).is_some()
                 })
@@ -2170,6 +2201,9 @@ fn check_observed_codex(
     let Some(source) = conversation_recovery::codex_source(&cwd, &key) else {
         return Ok(None);
     };
+    if selection.as_ref().is_some_and(|s| s.assign && s.recovery.is_none() && s.source.is_none()) {
+        return Err(changed().into());
+    }
     let source_key = source.stamp().map_err(message)?;
     if let Some(s) = &selection
         && let Some(path) = &s.source
@@ -2213,9 +2247,9 @@ fn check_observed_codex(
         result
     };
     // A bare launch relies on the absence of competing tabs. An explicit
-    // resume has already been matched to this foreground process's own read.
+    // resume must match the foreground process and the exact thread ID.
     let inferred = selection.as_ref().is_some_and(|s| {
-        s.recovered && !watch::codex_resume_args(s.pid).is_some_and(|(arg, _)| arg == key)
+        s.recovery.is_some() && !watch::codex_resume_args(s.pid).is_some_and(|(arg, _)| arg == key)
     });
     for (&other, shell) in &folder.shells {
         if other != terminal && inferred && shell.agent.as_ref().is_some_and(|a| a.name == "Codex")
@@ -2252,7 +2286,9 @@ fn check_observed_codex(
     if let Some(s) = selection.as_ref().filter(|s| s.assign) {
         // Only the backend can attest to this foreground process reading
         // a DB-only thread. A picker selection by itself cannot do that.
-        if !s.recovered && matches!(source, codex_history::Source::Database { .. }) {
+        if s.recovery != Some(codex_resume::Recovery::History)
+            && matches!(source, codex_history::Source::Database { .. })
+        {
             return Err(unknown().into());
         }
         let (owner, resume) = shell
@@ -2262,6 +2298,11 @@ fn check_observed_codex(
         if shell
             .agent
             .as_ref()
+            .filter(|a| {
+                a.save.revision == revision
+                    && a.save.can_assign
+                    && !(s.recovery.is_some() && a.save.manual_only)
+            })
             .and_then(|a| a.save.assignment_owner.as_ref())
             != Some(&owner)
             || matches!(&source, codex_history::Source::File(path)
@@ -2269,16 +2310,33 @@ fn check_observed_codex(
         {
             return Err(changed().into());
         }
+        let restored = s.recovery == Some(codex_resume::Recovery::Restored);
+        if restored {
+            if shell.submitted.is_some()
+                || !shell
+                    .resume
+                    .restored
+                    .as_ref()
+                    .is_some_and(|r| r.matches_restore(&resume))
+                || watch::codex_resume_args(s.pid).is_none_or(|(arg, _)| arg != key)
+            {
+                return Ok(None);
+            }
+            agent_launch::Conversation::selected(&root, &cwd, Agent::Codex, &key)?;
+        }
         // Keep the validated live identity on write failure so the same
         // foreground owner can retry without another manual selection.
         if !shell
             .resume
-            .assign(owner, resume.clone(), revision, s.recovered)
+            .assign(owner, resume.clone(), revision, s.recovery.is_some())
         {
             return Err(changed().into());
         }
         shell.pending_codex = None;
-        persist(shell, resume)?;
+        // Reattaching an existing saved tab must not reorder project history.
+        if !restored {
+            persist(shell, resume)?;
+        }
         return Ok(Some(terminal));
     }
     let resume = shell
@@ -2414,7 +2472,7 @@ fn manual_codex_link_requires_the_same_tab_profile_and_local_source() {
             source: Some(codex_history::Source::File(source.clone())),
             file_key: Some(stamp),
             assign,
-            recovered: false,
+            recovery: None,
         })
     };
     let stamp = conversation_recovery::file_key(&source).unwrap();
@@ -2701,6 +2759,43 @@ fn manual_codex_link_requires_the_same_tab_profile_and_local_source() {
     );
     assert!(retry(), "a simultaneous resume of Y should not block X");
     assert!(!retry(), "a stale recovery must not be applied twice");
+    // A shared daemon may leave no per-TUI history log on a workspace restore.
+    let restarted = launch(1, key);
+    let restore_tab =
+        || recover_from_process(&desktop, id, 1, 0, restarted, "restart".into()).unwrap();
+    {
+        let mut w = desktop.workspaces.lock().unwrap();
+        let shell = w.shell_mut(id, 1).unwrap();
+        shell.resume.restored = Some(resumed);
+        shell.submitted = codex_resume::Owner::foreground(restarted, shell.pty.as_ref());
+    }
+    assert!(
+        !restore_tab(),
+        "a submitted command invalidates launch evidence"
+    );
+    desktop
+        .workspaces
+        .lock()
+        .unwrap()
+        .shell_mut(id, 1)
+        .unwrap()
+        .submitted = None;
+    db(
+        "logs_2.sqlite",
+        event(restarted, chrono::Utc::now().timestamp(), other),
+    );
+    assert!(
+        !restore_tab(),
+        "a conflicting read overrides launch evidence"
+    );
+    db(
+        "logs_2.sqlite",
+        format!("DELETE FROM logs WHERE process_uuid GLOB 'pid:{restarted}:*'"),
+    );
+    let before = std::fs::read(&history).unwrap();
+    assert!(restore_tab(), "exact saved restore without pagination logs");
+    assert_eq!(std::fs::read(&history).unwrap(), before);
+    assert!(!restore_tab(), "only one attachment per restored terminal");
     *desktop.agent_launch.lock().unwrap() = Some(runtime);
     let lock = history.with_extension("lock");
     std::fs::remove_file(&lock).unwrap();
@@ -2786,6 +2881,70 @@ fn manual_codex_link_requires_the_same_tab_profile_and_local_source() {
     assert!(capture()[1]["codex"].is_null());
     assert_eq!(check_codex(&desktop, id, 2, next, None).unwrap(), Some(2));
     assert_eq!(capture()[1]["codex"]["id"], other);
+    // Clear without a subsequent registration. A stale picker and even a
+    // matching history read may not silently restore the revoked link.
+    let choose_other = || {
+        Some(CodexSelection {
+            pid: second,
+            started: "restart".into(),
+            cwd: root.clone(),
+            conversation_id: other.into(),
+            source: Some(codex_history::Source::File(other_source.clone())),
+            file_key: Some(conversation_recovery::file_key(&other_source).unwrap()),
+            assign: true,
+            recovery: None,
+        })
+    };
+    signal(None);
+    assert!(check_codex(&desktop, id, 2, next, choose_other()).is_err());
+    std::thread::sleep(std::time::Duration::from_millis(2010));
+    let refresh_choice = || {
+        let mut w = desktop.workspaces.lock().unwrap();
+        let shell = w.shell_mut(id, 2).unwrap();
+        let runtime = desktop.agent_launch.lock().unwrap();
+        let (target, save) =
+            shell.save_observation(2, second, Agent::Codex, runtime.as_ref(), &root);
+        assert!(target.is_none() && save.id.is_none());
+        shell.agent.as_mut().unwrap().save = save.clone();
+        save
+    };
+    let choice = refresh_choice();
+    assert_eq!(choice.state, "last");
+    assert!(
+        choice.can_assign,
+        "cannot choose a fresh source after clear"
+    );
+    let revision = choice.revision;
+    assert!(choice.manual_only);
+    // A saved row without the original file identity cannot authorize a
+    // fresh assignment. Replacing a rollout must invalidate the open row.
+    let mut unstamped = choose_other().unwrap();
+    unstamped.source = None;
+    unstamped.file_key = None;
+    assert!(check_codex(&desktop, id, 2, revision, Some(unstamped)).is_err());
+    let stale = choose_other();
+    let moved = home.join("original.jsonl");
+    std::fs::rename(&other_source, &moved).unwrap();
+    std::fs::copy(&moved, &other_source).unwrap();
+    assert!(check_codex(&desktop, id, 2, revision, stale).is_err());
+    assert!(!recover_from_process(&desktop, id, 2, revision, second, "restart".into()).unwrap());
+    assert!(capture()[1]["codex"].is_null());
+    // Lose the previous display as well: a different registration never
+    // reached confirmation before the next clear.
+    signal(Some((&exe, key)));
+    signal(None);
+    assert!(check_codex(&desktop, id, 2, revision, choose_other()).is_err());
+    let choice = refresh_choice();
+    assert!(choice.can_assign && choice.manual_only && choice.previous_revision.is_none());
+    let revision = choice.revision;
+    assert!(!recover_from_process(&desktop, id, 2, revision, second, "restart".into()).unwrap());
+    assert_eq!(
+        check_codex(&desktop, id, 2, revision, choose_other()).unwrap(),
+        Some(2)
+    );
+    assert!(status().manual);
+    assert_eq!(capture()[1]["codex"]["id"], other);
+    assert!(check_codex(&desktop, id, 2, revision, choose_other()).is_err());
     assert_eq!(
         Conversation::recent(&root, &Default::default())
             .entries

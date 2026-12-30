@@ -267,6 +267,16 @@ pub(super) fn matches_source(path: &Path, agent: Agent, cwd: &Path, id: &str) ->
 }
 
 pub(super) fn find(root: &Path, projects: &[PathBuf], codex_only: bool) -> Results {
+    scan(root, projects, codex_only, false)
+}
+
+// Even a previously saved row needs the current rollout identity when the
+// user wants to attach it to an unreported foreground process.
+pub(super) fn assignment_candidates(root: &Path, projects: &[PathBuf]) -> Results {
+    scan(root, projects, true, true)
+}
+
+fn scan(root: &Path, projects: &[PathBuf], codex_only: bool, assignment: bool) -> Results {
     let titles = codex_title::titles();
     let saved = Conversation::recent(root, &titles);
     let mut seen: std::collections::HashSet<_> =
@@ -396,6 +406,9 @@ pub(super) fn find(root: &Path, projects: &[PathBuf], codex_only: bool) -> Resul
     result.entries.retain_mut(|e| {
         if e.agent == Agent::Codex && duplicates.contains(&e.id) {
             return false;
+        }
+        if assignment {
+            return matches!(e.source, Source::File(_));
         }
         if seen.insert((e.agent, e.id.clone())) {
             return true;

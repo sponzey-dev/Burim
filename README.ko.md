@@ -6,7 +6,7 @@ Sponzey Burim은 여러 프로젝트에서 AI 코딩 에이전트를 쓰는 개�
 
 ## macOS에 설치
 
-**Apple Silicon(M 시리즈), macOS 15 이상.** [v0.4.0 릴리스](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.0)에서 `Burim_0.4.0_macos_arm64.dmg`와 `SHA256SUMS`를 받으세요.
+**Apple Silicon(M 시리즈), macOS 15 이상.** [v0.4.1 릴리스](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.1)에서 `Burim_0.4.1_macos_arm64.dmg`와 `SHA256SUMS`를 받으세요.
 
 이 배포본은 ad hoc 서명을 사용합니다. Apple 공증과 Developer ID를 통한 신원 확인이 없어 macOS가 첫 실행을 차단할 수 있습니다. 조직에서 관리하는 Mac은 앱 예외를 제한할 수 있습니다.
 
@@ -170,6 +170,12 @@ Burim은 Codex가 압축한 `.jsonl.zst` 대화와 기존 `.jsonl` 대화를 모
 **프로필과 플러그인.** 개인용·업무용 프로필은 저장소, 최근 폴더, 플러그인 설정을 따로 관리합니다. **플러그인**에서 [프로젝트 표식 예제](plugins/project-tags/README.md) 같은 신뢰하는 로컬 패키지를 등록할 수 있습니다.
 
 ## 릴리스 변경 내역
+
+### [v0.4.1](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.1)
+
+- Codex에서 Full Access로 전환한 뒤 대화 연결이 끊기면 **대화 찾기**에서 같은 탭에 다시 연결할 수 있습니다. 선택할 때 원본 파일을 다시 확인합니다.
+- 연결 전에 입력한 이름을 보관하고, 어떤 대화에 적용할지 불분명하면 기존 이름을 바꾸기 전에 한 번 확인합니다. 이름 저장에 실패해도 연결은 유지되며 이름만 다시 저장할 수 있습니다.
+- 앱을 다시 열 때 Codex 공유 데몬이 해당 터미널의 대화 조회 기록을 남기지 않아도, 저장한 대화와 현재 실행이 일치하면 연결을 복원합니다.
 
 ### [v0.4.0](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.0)
 

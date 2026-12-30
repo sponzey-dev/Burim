@@ -6,7 +6,7 @@ Sponzey Burim is a macOS workspace for developers who use AI coding agents acros
 
 ## Install on macOS
 
-**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.4.0_macos_arm64.dmg` and `SHA256SUMS` from the [v0.4.0 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.0).
+**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.4.1_macos_arm64.dmg` and `SHA256SUMS` from the [v0.4.1 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.1).
 
 This release uses an ad hoc signature and has no Apple notarization or verified Developer ID. macOS may block the first launch. Managed Macs can prohibit an exception.
 
@@ -170,6 +170,12 @@ Burim checks both `.jsonl` and compressed `.jsonl.zst` Codex conversations. Afte
 **Profiles and plugins.** Personal and Work keep separate repositories, recent folders, and plugin settings. Use **Plugins** to register a trusted local package such as the [project tags example](plugins/project-tags/README.md).
 
 ## Release history
+
+### [v0.4.1](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.1)
+
+- If switching Codex to Full Access breaks the link to your conversation, use **Find chat** to reconnect it in the same tab. Burim checks the original conversation file again when you select it.
+- Burim keeps a pending name with the conversation and asks before replacing an existing name when the target is unclear. If saving the name fails, you can retry without reconnecting.
+- On restart, Burim can restore a verified Codex conversation even when the shared daemon leaves no history lookup log for that terminal.
 
 ### [v0.4.0](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.0)
 

@@ -106,6 +106,20 @@ function observed(state, props = {}) {
   return { terminalId: 5, pid: 42, started: "a", name: "Codex", save: { state, id: "x", ...props } };
 }
 
+test("a fresh choice after clear can link the tab without running automatic recovery", () => {
+  const agent = observed("last", { revision: 4, id: null, canAssign: true, manualOnly: true });
+  assert.equal(saveView(agent, true).action, "find");
+  agent.save.state = "unknown";
+  agent.pendingName = "new name";
+  assert.equal(recoverCodex(agent, () => assert.fail("no inference after clear"), true), undefined);
+  const saved = observed("saved", { revision: 5, manual: true });
+  saved.conversation = { id: "x", name: "original" };
+  mergeSave(agent, saved);
+  assert.equal(saveView(agent, true).action, null);
+  assert.equal(draftAction(agent), "confirm");
+  assert.equal(agent.pendingName, "new name");
+});
+
 test("row actions follow the exact observation, independent of work and title", () => {
   const x = observed("failed", { retry: "x-key" });
   assert.equal(saveView(x, true).action, "retry");

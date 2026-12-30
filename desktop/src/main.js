@@ -426,7 +426,7 @@ async function readActivity() {
           if (agent?.save?.id && agent.save.state === "unknown" && !agent.save.awaitingRecord && !item.agent.linkProbe) {
             void waitForRecord(workspace, item);
           }
-          if (agent?.save?.canAssign && item.agent.probe?.revision !== agent.save.revision) {
+          if (agent?.save?.canAssign && !agent.save.manualOnly && item.agent.probe?.revision !== agent.save.revision) {
             void probeAfterResume(workspace, item).catch(() => {});
           }
           if (item.recovery && (item.agent?.conversation?.id === item.recovery ||
@@ -448,6 +448,7 @@ async function readActivity() {
   } finally {
     refreshingExternal = undefined;
     renderAgents(false, restorePosition);
+    recentConversationRequest?.refreshTarget?.();
   }
 }
 
@@ -1077,6 +1078,11 @@ async function openRecentConversations(workspace, findMissing = false, target = 
   closeActionMenu();
   if (!canOpenFolder() || workspaces.get(workspace.id) !== workspace) return;
   const origin = target?.agent;
+  if (target) {
+    await refreshExternalActivity(true);
+    if (!canOpenFolder() || !liveAgent(workspace, target) || target.agent !== origin ||
+        origin.save.state === "saved") return;
+  }
   const revision = origin?.save?.revision;
   const draft = origin?.pendingName;
   const assign = Boolean(origin?.save?.canAssign);
@@ -1092,6 +1098,9 @@ async function openRecentConversations(workspace, findMissing = false, target = 
   const error = element("recent-conversations-error");
   const list = element("recent-conversations-list");
   const request = recentConversationRequest = {};
+  dialog.onclose = () => {
+    if (!dialog.open && recentConversationRequest === request) recentConversationRequest = undefined;
+  };
   const active = () => dialog.open && recentConversationRequest === request;
   const showError = detail => {
     error.hidden = !detail;
@@ -1162,7 +1171,9 @@ async function openRecentConversations(workspace, findMissing = false, target = 
     if (fields.disabled) event.preventDefault();
   };
   save.hidden = Boolean(target) || resumeLast;
-  bindText(path, target ? () => [workspace.path, t(assign ? "agent_menu.assign_hint" : "agent_menu.recheck_hint"),
+  const blocked = target && !assign && !origin.save.id;
+  bindText(path, target ? () => [workspace.path, t(blocked ? "agent_menu.link_unavailable" :
+    assign ? "agent_menu.assign_hint" : "agent_menu.recheck_hint"),
     draft && t("agent_menu.recheck_draft", { name: draft })].filter(Boolean).join(" · ") : workspace.path);
   list.replaceChildren();
   search.value = "";
@@ -1200,7 +1211,9 @@ async function openRecentConversations(workspace, findMissing = false, target = 
         }
         return;
       }
-      const { entries, partial } = await invoke(missing ? "find_missing_conversations" : "recent_project_conversations", { id: workspace.id });
+      const { entries, partial } = missing
+        ? await invoke("find_missing_conversations", { id: workspace.id, forAssignment: assign })
+        : await invoke("recent_project_conversations", { id: workspace.id });
       if (!active() || workspaces.get(workspace.id) !== workspace) return;
       partialRead = partial;
       if (partialRead) showError({ key: "agent_menu.history_partial" });
@@ -1273,6 +1286,7 @@ async function openRecentConversations(workspace, findMissing = false, target = 
       const button = document.createElement("button");
       button.type = "button";
       bindText(button, description);
+      if (blocked) button.disabled = true;
       if (!target) bindText(button, () => t("agent_menu.history_open_for", { conversation: description() }), "aria-label");
       button.onclick = async () => {
         if (fields.disabled || !active()) return;
@@ -1281,7 +1295,8 @@ async function openRecentConversations(workspace, findMissing = false, target = 
         showError();
         try {
           if (target) {
-            if (!liveAgent(workspace, target) || target.agent !== origin || origin.save?.revision !== revision) {
+            if (!liveAgent(workspace, target) || target.agent !== origin || origin.save?.revision !== revision ||
+                Boolean(origin.save?.canAssign) !== assign) {
               throw { key: "agent_menu.conversation_changed" };
             }
             const terminal = await invoke("recheck_codex", {
@@ -1371,8 +1386,21 @@ async function openRecentConversations(workspace, findMissing = false, target = 
     search.hidden = rows.length === 0;
   };
   find.onclick = () => { if (!find.disabled && active()) void load(true); };
-  await load(false);
-  if (findMissing && active()) await load(true);
+  if (target) {
+    // Discard the entire old picker, including its click handlers, on a new report.
+    request.refreshTarget = () => {
+      if (!active() || selecting) return;
+      if (target.agent !== origin || !liveAgent(workspace, target) || origin.save.state === "saved") {
+        dialog.close();
+      } else if (revision !== origin.save.revision || assign !== Boolean(origin.save.canAssign)) {
+        dialog.close();
+        void openRecentConversations(workspace, true, target);
+      }
+    };
+  }
+  // Direct assignment needs a fresh file identity for saved rows too.
+  await load(assign);
+  if (!assign && findMissing && active()) await load(true);
 }
 
 async function openGitLine(workspace, line, current) {

@@ -4,6 +4,12 @@
 
 ## English
 
+### [v0.4.1](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.1)
+
+- If switching Codex to Full Access breaks the link to your conversation, use **Find chat** to reconnect it in the same tab. Burim checks the original conversation file again when you select it.
+- Burim keeps a pending name with the conversation and asks before replacing an existing name when the target is unclear. If saving the name fails, you can retry without reconnecting.
+- On restart, Burim can restore a verified Codex conversation even when the shared daemon leaves no history lookup log for that terminal.
+
 ### [v0.4.0](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.0)
 
 - Save named layouts for each workspace and switch between them from the project menu. Burim rearranges open tabs and keeps your running shells and unsaved edits. The sidebar shows the number of open projects and lets you collapse all agent rows at once.
@@ -158,6 +164,12 @@
 - The first Apple Silicon release brought folder tabs, an integrated terminal, text editing, Codex questions and approvals, skill management, and local plugins into one window.
 
 ## 한국어
+
+### [v0.4.1](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.1)
+
+- Codex에서 Full Access로 전환한 뒤 대화 연결이 끊기면 **대화 찾기**에서 같은 탭에 다시 연결할 수 있습니다. 선택할 때 원본 파일을 다시 확인합니다.
+- 연결 전에 입력한 이름을 보관하고, 어떤 대화에 적용할지 불분명하면 기존 이름을 바꾸기 전에 한 번 확인합니다. 이름 저장에 실패해도 연결은 유지되며 이름만 다시 저장할 수 있습니다.
+- 앱을 다시 열 때 Codex 공유 데몬이 해당 터미널의 대화 조회 기록을 남기지 않아도, 저장한 대화와 현재 실행이 일치하면 연결을 복원합니다.
 
 ### [v0.4.0](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.0)
 

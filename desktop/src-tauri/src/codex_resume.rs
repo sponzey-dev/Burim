@@ -196,6 +196,16 @@ impl Resume {
             .is_none_or(|home| crate::codex_title::codex_home().as_ref().ok() == Some(home))
     }
 
+    pub(super) fn matches_restore(&self, live: &Self) -> bool {
+        self.id.is_some()
+            && self.id == live.id
+            && self.cwd == live.cwd
+            && self.home == live.home
+            && self.executable == live.executable
+            && self.installation == live.installation
+            && self.no_daemon == live.no_daemon
+    }
+
     fn validate_scope(&self, workspace: &Path) -> Result<(), Text> {
         if !self.same_profile() {
             return Err(Message::new("agent_menu.conversation_missing").into());
@@ -375,10 +385,16 @@ impl ReportStream {
 #[derive(Default)]
 pub(super) struct Reports {
     token: String,
+    // Only the initial command issued to restore this PTY, never a fallback
+    // for a later clear, registration, or user-submitted command.
+    pub(super) restored: Option<Resume>,
     owner: Option<Owner>,
     last_time: i64,
     generation: u64,
     confirmed: bool,
+    // Only an authenticated clear permits a new, explicit picker choice.
+    // An unsupported registration also leaves resume empty, but must not.
+    cleared: bool,
     manual: bool,
     recovered: bool,
     resume: Option<Resume>,
@@ -463,10 +479,20 @@ impl Resume {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Recovery {
+    History,
+    Restored,
+}
+
 impl Owner {
     // A shared daemon can serve many terminals. Only this foreground TUI's
     // own history reads count, and only for the lifetime of this exact PID.
-    pub(super) fn resumed_thread(&self, cwd: &Path) -> Option<String> {
+    pub(super) fn resumed_thread(
+        &self,
+        cwd: &Path,
+        restored: Option<&str>,
+    ) -> Option<(String, Recovery)> {
         let home = watch::codex_profile(self.pid)?;
         if home != crate::codex_title::codex_home().ok()? {
             return None;
@@ -478,14 +504,25 @@ impl Owner {
             &home,
             "logs_2.sqlite",
             format!(
-                "SELECT DISTINCT thread_id,process_uuid FROM logs
+                "SELECT count(*),min(thread_id),min(process_uuid) FROM (
+             SELECT DISTINCT thread_id,process_uuid FROM logs
              WHERE ts >= {sec} AND (ts > {sec} OR ts_nanos >= {nanos})
              AND process_uuid GLOB 'pid:{pid}:*'
-             AND target='codex_tui::app::history_pagination' AND thread_id IS NOT NULL LIMIT 2"
+             AND target='codex_tui::app::history_pagination' AND thread_id IS NOT NULL LIMIT 2)"
             ),
         )?;
-        let (id, process) = row.split_once('|')?;
-        if !session_id(id) || !session_id(process.strip_prefix(&format!("pid:{pid}:"))?) {
+        // An empty result is distinct from an unreadable log or conflicting
+        // reads. Only a Burim restore can supply the ID in that case.
+        let (id, proof) = if row == "0||" {
+            (restored?, Recovery::Restored)
+        } else {
+            let (id, process) = row.strip_prefix("1|")?.split_once('|')?;
+            if !session_id(process.strip_prefix(&format!("pid:{pid}:"))?) {
+                return None;
+            }
+            (id, Recovery::History)
+        };
+        if !session_id(id) {
             return None;
         }
         // A read from this process and an explicit resume must agree. Other
@@ -502,12 +539,15 @@ impl Owner {
                     "SELECT id FROM threads WHERE id='{id}' AND archived=0 AND cwd='{dir}' LIMIT 2"
                 ),
             )?;
-            return (active == id).then_some(active);
+            return (active == id).then_some((active, proof));
+        }
+        if proof == Recovery::Restored {
+            return None;
         }
         // A bare invocation can have opened a picker. Require one active
         // thread updated since launch before inferring its identity.
         let (live, updated) = only_thread(&home, cwd)?;
-        (live == id && updated >= sec * 1000 + micros / 1000).then(|| id.to_owned())
+        (live == id && updated >= sec * 1000 + micros / 1000).then(|| (id.to_owned(), proof))
     }
 
     pub(super) fn started_at(&self) -> u64 {
@@ -681,6 +721,7 @@ impl Reports {
             self.previous.take()
         };
         self.advance(owner, time, None, workspace);
+        self.cleared = true;
         self.previous = previous;
     }
 
@@ -731,6 +772,8 @@ impl Reports {
                         && old.installation == new.installation
                 });
         self.last_time = time;
+        self.restored = None;
+        self.cleared = false;
         self.manual = false;
         self.recovered = false;
         if repeated {
@@ -771,8 +814,7 @@ impl Reports {
         self.recovered
     }
 
-    // A bare CLI or an exact resume invocation can lack an ID report.
-    // Never override an authenticated ID, an explicit clear, or a different profile.
+    // Re-read the foreground invocation even when the picker was already open.
     pub(super) fn manual_candidate(
         &self,
         pid: i32,
@@ -782,10 +824,10 @@ impl Reports {
         id: &str,
     ) -> Option<(Owner, Resume)> {
         let owner = Owner::foreground(pid, pty)?;
-        if self.owner.as_ref() == Some(&owner) || !session_id(id) {
+        if !session_id(id) {
             return None;
         }
-        let mut resume = self.unreported(pid, pty, root)?;
+        let (mut resume, _) = self.linkable_invocation(pid, pty, root)?;
         if resume.id.as_deref().is_some_and(|arg| arg != id) {
             return None;
         }
@@ -804,11 +846,16 @@ impl Reports {
         revision: u64,
         recovered: bool,
     ) -> bool {
-        if self.generation != revision || self.owner.as_ref() == Some(&owner) {
+        let same = self.owner.as_ref() == Some(&owner);
+        if self.generation != revision || (same && (!self.cleared || recovered)) {
             return false;
         }
         self.generation += 1;
-        self.last_time = 0;
+        if !same {
+            self.last_time = 0;
+        }
+        self.restored = None;
+        self.cleared = false;
         self.previous = None;
         self.owner = Some(owner);
         self.resume = Some(resume);
@@ -865,19 +912,21 @@ impl Reports {
             .filter(|r| r.id.is_none())
     }
 
-    // Reuse the observer's PID. Scanning every process again for every
-    // blank tab is unnecessary, and a cleared report must stay cleared.
-    pub(super) fn unreported(
+    // A cleared invocation is eligible for a fresh user choice only. It
+    // never becomes a restore command or a target of automatic recovery.
+    pub(super) fn linkable_invocation(
         &self,
         pid: i32,
         pty: &dyn MasterPty,
         workspace: &Path,
-    ) -> Option<Resume> {
+    ) -> Option<(Resume, bool)> {
         let owner = Owner::foreground(pid, pty)?;
-        if self.owner.as_ref() == Some(&owner) {
+        let same = self.owner.as_ref() == Some(&owner);
+        if same && !self.cleared {
             return None;
         }
-        self.invocation(pid, executable_path(pid)?, pty, workspace)
+        let resume = self.invocation(pid, executable_path(pid)?, pty, workspace)?;
+        (Owner::foreground(pid, pty)? == owner).then_some((resume, same))
     }
 
     fn invocation(

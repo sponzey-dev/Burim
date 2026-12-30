@@ -123,7 +123,9 @@ export function saveView(agent, observed) {
     : agent.pendingName || agent.savingName ? "name_pending"
     : agent.pausedName ? "name_paused"
     : agent.heldName && checkingLink(agent) ? "name_held" : null;
-  return { state, name, action: retry ? "retry" : ["failed", "unknown", "record", "choose"].includes(state) ? "find" : null };
+  const find = ["failed", "unknown", "record", "choose"].includes(state) ||
+    (state === "last" && save.canAssign);
+  return { state, name, action: retry ? "retry" : find ? "find" : null };
 }
 
 export function risks(agent, observed) {
@@ -149,7 +151,7 @@ export function needsConfirmation(before, after) {
 // Saving a name is also an explicit retry if the history read finished late.
 export function recoverCodex(agent, probe, retry = false) {
   const save = agent?.save;
-  if (agent?.name !== "Codex" || !save?.canAssign || save.id || save.state !== "unknown") return;
+  if (agent?.name !== "Codex" || !save?.canAssign || save.manualOnly || save.id || save.state !== "unknown") return;
   if (agent.probe?.revision === save.revision && (!retry || agent.probe.running)) return agent.probe.result;
   const attempt = { revision: save.revision, running: true };
   agent.probe = attempt;
