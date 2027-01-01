@@ -18,7 +18,7 @@ void burim_main_window_appearance(void *nativeWindow) {
 @property(nonatomic) BOOL saveFailed;
 @property(nonatomic,weak) NSWindow *host;
 @property(nonatomic,strong) id escapeMonitor;
-@property(nonatomic) void (*refreshUsage)(void);
+@property(nonatomic) void (*refreshUsage)(bool);
 @end
 
 @implementation BurimUsage
@@ -36,7 +36,7 @@ void burim_main_window_appearance(void *nativeWindow) {
         [self.popup performClose:sender];
         return;
     }
-    self.refreshUsage();
+    self.refreshUsage(false);
     [self.popup showRelativeToRect:self.button.bounds ofView:self.button preferredEdge:NSRectEdgeMinY];
     if (!self.popup.shown || self.escapeMonitor) return;
     // The editor or terminal can still be first responder while this
@@ -106,7 +106,17 @@ void burim_main_window_appearance(void *nativeWindow) {
     scroll.documentView = content;
     [panel addSubview:scroll];
     self.popup.contentViewController.view = panel;
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(windowResized:) name:NSWindowDidResizeNotification object:window];
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserver:self selector:@selector(windowResized:) name:NSWindowDidResizeNotification object:window];
+    [center addObserver:self selector:@selector(returned:) name:NSApplicationDidBecomeActiveNotification object:NSApp];
+    [center addObserver:self selector:@selector(returned:) name:NSWindowDidDeminiaturizeNotification object:window];
+}
+- (void)returned:(NSNotification *)notification {
+    // Key-window changes alone also happen when dismissing internal panels.
+    if (notification.object == self.host ||
+        (!self.host.miniaturized && (self.host.keyWindow || self.host.mainWindow))) {
+        self.refreshUsage(true);
+    }
 }
 - (void)windowResized:(NSNotification *)notification { [self resize]; }
 - (void)changeMode:(NSPopUpButton *)sender {
@@ -149,7 +159,7 @@ void burim_main_window_appearance(void *nativeWindow) {
 }
 @end
 
-void burim_usage(void *nativeWindow, const char *json, void (*refresh)(void)) {
+void burim_usage(void *nativeWindow, const char *json, void (*refresh)(bool)) {
     NSWindow *window = (__bridge NSWindow *)nativeWindow;
     NSDictionary *values = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:strlen(json)] options:0 error:nil];
     if (![values isKindOfClass:NSDictionary.class] || [values[@"choices"] count] != 2 ||

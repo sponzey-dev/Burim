@@ -6,7 +6,7 @@ Sponzey Burim is a macOS workspace for developers who use AI coding agents acros
 
 ## Install on macOS
 
-**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.4.1_macos_arm64.dmg` and `SHA256SUMS` from the [v0.4.1 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.1).
+**Apple Silicon (M-series), macOS 15 or later.** Download `Burim_0.4.2_macos_arm64.dmg` and `SHA256SUMS` from the [v0.4.2 release](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.2).
 
 This release uses an ad hoc signature and has no Apple notarization or verified Developer ID. macOS may block the first launch. Managed Macs can prohibit an exception.
 
@@ -28,7 +28,7 @@ This release uses an ad hoc signature and has no Apple notarization or verified 
 
 **Needs attention.** In workspace search, choose **Needs attention** to see requests for input followed by unread completions, including those in collapsed workspaces. This view lists the oldest requests first and shows how long each has waited since Burim detected it. Search by workspace name, path, conversation name, or agent. Click a row or use the arrow keys and Enter to open that terminal.
 
-**Agent limits.** The right side of the title bar shows how much of each service limit remains by default. Click the summary or the gauge icon in narrow windows. Under **Show**, choose **Remaining** or **Used**. Burim remembers your choice across projects and restarts. The popover lists each period, reset time, and last check. A dash means the value is unavailable. Burim preserves an existing Claude Code status line. In supported sessions without one, limits may appear after the first response.
+**Agent limits.** The right side of the title bar shows how much of each service limit remains by default. Click the summary or the gauge icon in narrow windows. Under **Show**, choose **Remaining** or **Used**. Burim remembers your choice across projects and restarts. The popover lists each period, reset time, and last check. A dash means the value is unavailable. While Codex runs in Burim, limits refresh every five minutes and when you return to Burim at least a minute after the last check. After a temporary connection failure, Burim retries once after 30 seconds, then resumes five-minute checks. The popover labels previous values with the time of the last successful check. Burim preserves an existing Claude Code status line. In supported sessions without one, limits may appear after the first response.
 
 **Check agent status.** Click the arrow beside a workspace to collapse its agents. The clock shows how many are working, the speech bubble shows how many need input, and the checkmark shows unread completions. Click a count to open a single match or choose from several. Viewing a completed tab clears only its own marker. Opening a request never sends a reply or an approval.
 
@@ -170,6 +170,12 @@ Burim checks both `.jsonl` and compressed `.jsonl.zst` Codex conversations. Afte
 **Profiles and plugins.** Personal and Work keep separate repositories, recent folders, and plugin settings. Use **Plugins** to register a trusted local package such as the [project tags example](plugins/project-tags/README.md).
 
 ## Release history
+
+### [v0.4.2](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.2)
+
+- While Codex runs in Burim, the title bar refreshes its limits every five minutes, even in the background. Return to Burim at least a minute after the last successful check and it refreshes again.
+- If a connection drops or times out, Burim retries once after 30 seconds. If that fails, checks resume every five minutes. The title bar shows a dash and the popover identifies the last known values and when they were checked.
+- Tabs using the same Codex profile share one check. Closing a tab keeps the result available to the others, and switching profiles clears the previous values.
 
 ### [v0.4.1](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.1)
 

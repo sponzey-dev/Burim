@@ -20,10 +20,10 @@ use std::{
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tauri::{AppHandle, Manager};
 
@@ -41,6 +41,12 @@ struct Window {
 }
 
 impl Report {
+    fn has_current_limit(&self, now: i64) -> bool {
+        self.windows
+            .iter()
+            .any(|w| w.used.is_some() && w.minutes.is_some() && w.reset.is_none_or(|t| t > now))
+    }
+
     fn add(&mut self, limit: &str, minutes: Option<u64>, percent: &Value, reset: &Value) {
         let used = percent.as_f64().filter(|n| (0.0..=100.0).contains(n));
         let reset = reset
@@ -214,86 +220,209 @@ impl Service {
     }
 }
 
+// macOS CLOCK_MONOTONIC includes sleep. Record activation at the event,
+// not on the next observation, which may cross the one-minute boundary.
+fn ticks() -> Duration {
+    unsafe extern "C" {
+        fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
+    }
+    Duration::from_nanos(unsafe { clock_gettime_nsec_np(libc::CLOCK_MONOTONIC) })
+}
+
 static REFRESH: AtomicBool = AtomicBool::new(false);
-extern "C" fn refresh() {
-    REFRESH.store(true, Ordering::Release);
+static RETURNED: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn refresh(returning: bool) {
+    if returning {
+        RETURNED.store(ticks().as_nanos() as u64, Ordering::Release);
+    } else {
+        REFRESH.store(true, Ordering::Release);
+    }
 }
 
 #[tauri::command]
 pub(super) fn refresh_agent_usage() {
-    refresh()
+    refresh(false)
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Outcome {
+    Fresh,
+    Transient,
+    Unavailable,
+}
+
+#[derive(Default)]
+struct Schedule {
+    started: Option<Duration>,
+    finished: Option<(Duration, Outcome)>,
+    requested: bool,
+}
+
+impl Schedule {
+    fn start(
+        &mut self,
+        now: Duration,
+        returned: Option<Duration>,
+        requested: bool,
+        expired: bool,
+    ) -> bool {
+        self.requested |= requested;
+        if self
+            .started
+            .is_some_and(|start| now.saturating_sub(start) < Duration::from_secs(5))
+        {
+            return false;
+        }
+        if let Some((end, outcome)) = self.finished {
+            let interval = if outcome == Outcome::Transient {
+                30
+            } else {
+                300
+            };
+            let on_return =
+                returned.is_some_and(|t| t.saturating_sub(end) >= Duration::from_secs(60));
+            if !self.requested
+                && now.saturating_sub(end) < Duration::from_secs(interval)
+                && !(outcome == Outcome::Fresh && (on_return || expired))
+            {
+                return false;
+            }
+        }
+        self.started = Some(now);
+        self.requested = false;
+        true
+    }
+
+    fn finish(&mut self, now: Duration, outcome: Outcome) {
+        // Only the first transient failure in a run earns a short retry.
+        let consecutive = self
+            .finished
+            .is_some_and(|(_, last)| last != Outcome::Fresh);
+        self.finished = Some((
+            now,
+            if consecutive && outcome == Outcome::Transient {
+                Outcome::Unavailable
+            } else {
+                outcome
+            },
+        ));
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct Target {
+    home: PathBuf,
+    candidate: Candidate,
+}
+
+impl Target {
+    fn resolve(owners: &[(i32, String)], roots: &[PathBuf]) -> Option<Self> {
+        let home = codex_title::codex_home().ok()?;
+        let candidate = Candidate::find(roots)?;
+        owners
+            .iter()
+            .all(|(pid, _)| {
+                watch::codex_profile(*pid).as_ref() == Some(&home)
+                    && executable_path(*pid).as_deref() == Some(candidate.executable())
+            })
+            .then_some(Self { home, candidate })
+    }
+}
+
+type Sample = Result<Report, io::ErrorKind>;
 
 #[derive(Default)]
 pub(super) struct Monitor {
     claude: BTreeMap<u32, ClaudeSession>,
     active: Vec<(i32, String)>,
+    target: Option<Target>,
     codex: Service,
-    pending: Option<(mpsc::Sender<()>, mpsc::Receiver<Option<Report>>)>,
-    last_fetch: Option<Instant>,
-    requested: bool,
+    pending: Option<(mpsc::Sender<()>, mpsc::Receiver<Sample>)>,
+    schedule: Schedule,
     last_display: Option<UsageDisplay>,
 }
 
 impl Monitor {
+    fn reset_codex(&mut self) {
+        self.pending = None; // Disconnect the cancellation channel, discard late replies.
+        self.target = None;
+        self.codex = Service::default();
+        self.schedule = Schedule::default();
+    }
+
+    fn finish_codex(&mut self, result: Sample, now: i64, at: Duration) {
+        use io::ErrorKind::*;
+        let outcome = match &result {
+            Ok(report) if report.has_current_limit(now) => Outcome::Fresh,
+            Err(TimedOut | UnexpectedEof | BrokenPipe | ConnectionReset | ConnectionAborted) => {
+                Outcome::Transient
+            }
+            _ => Outcome::Unavailable,
+        };
+        if outcome == Outcome::Fresh {
+            self.codex.accept(result.ok(), now);
+        } else {
+            if self.codex.checked.is_none() {
+                // Preserve partial information (e.g. reset time) without a success timestamp.
+                self.codex.report = result.unwrap_or_default();
+            }
+            self.codex.accept(None, now);
+        }
+        self.schedule.finish(at, outcome);
+    }
+
     fn observe_codex(&mut self, mut running: Vec<(i32, String)>, roots: Vec<PathBuf>, now: i64) {
-        self.requested |= REFRESH.swap(false, Ordering::AcqRel);
+        let requested = REFRESH.swap(false, Ordering::AcqRel);
+        let returned = match RETURNED.swap(0, Ordering::AcqRel) {
+            0 => None,
+            t => Some(Duration::from_nanos(t)),
+        };
         if running.is_empty() {
-            self.pending = None;
             self.active.clear();
-            self.last_fetch = None;
-            self.requested = false;
-            self.codex = Service::default();
+            self.reset_codex();
             return;
         }
         running.sort();
         let changed = self.active != running;
-        if changed {
-            let same = self.active.iter().any(|a| running.contains(a))
-                && self.codex.note != Some("usage.unavailable");
-            let home = codex_title::codex_home().ok();
-            let compatible = home.is_some()
-                && running
-                    .iter()
-                    .all(|(pid, _)| watch::codex_profile(*pid) == home);
-            if !same || !compatible {
-                self.pending = None;
-                self.codex = Service::default();
-                self.last_fetch = None
-            }
-            self.active = running;
-            if !compatible {
-                self.codex.accept(None, now);
-                self.last_fetch = Some(Instant::now());
-                return;
-            }
-        }
-        if let Some((_, rx)) = &self.pending {
+        let at = ticks();
+        // Consume triggers during a fetch: its result covers them all.
+        let reply = if let Some((_, rx)) = &self.pending {
             match rx.try_recv() {
-                Ok(result) => self.codex.accept(result, now),
-                Err(mpsc::TryRecvError::Disconnected) => self.codex.accept(None, now),
-                _ => return,
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(io::ErrorKind::Other)),
+                Err(mpsc::TryRecvError::Empty) if !changed => return,
+                Err(mpsc::TryRecvError::Empty) => None,
             }
+        } else {
+            None
+        };
+        let due = self.pending.is_none()
+            && self
+                .schedule
+                .start(at, returned, requested, self.codex.expired(now));
+        if !changed && !due && reply.is_none() {
+            return;
+        }
+        // Check the launch identity both before querying and before publishing.
+        let target = Target::resolve(&running, &roots);
+        let replaced = self.target != target || !self.active.iter().any(|a| running.contains(a));
+        self.active = running;
+        if replaced {
+            self.reset_codex();
+            self.target = target;
+            self.schedule.start(at, None, false, false);
+        } else if let Some(result) = reply {
             self.pending = None;
-        }
-        let expired = self.codex.expired(now) && self.codex.note.is_none();
-        if self
-            .last_fetch
-            .is_some_and(|t| !self.requested && !expired || t.elapsed() < Duration::from_secs(5))
-        {
+            self.finish_codex(result, now, at);
+            return;
+        } else if !due {
             return;
         }
-        self.requested = false;
-        self.last_fetch = Some(Instant::now());
-        let Some(home) = codex_title::codex_home().ok() else {
-            self.codex.accept(None, now);
+        let Some(Target { home, candidate }) = self.target.clone() else {
+            self.finish_codex(Err(io::ErrorKind::Unsupported), now, at);
             return;
         };
-        let Some(candidate) = Candidate::find(&roots) else {
-            self.codex.accept(None, now);
-            return;
-        };
-        let owners = self.active.clone();
         let (cancel, stop) = mpsc::channel();
         let (send, receive) = mpsc::channel();
         self.pending = Some((cancel, receive));
@@ -303,22 +432,18 @@ impl Monitor {
         let _ = std::thread::Builder::new()
             .name("codex-usage".into())
             .spawn(move || {
-                let allowed = owners.iter().all(|(pid, _)| {
-                    watch::codex_profile(*pid).as_ref() == Some(&home)
-                        && executable_path(*pid).as_deref() == Some(candidate.executable())
-                });
-                let result =
-                    if allowed && candidate.signed_by(Agent::Codex) && candidate.is_current() {
-                        codex_title::limits(candidate.executable(), &home, stop)
-                            .ok()
-                            .map(|data| codex(&data))
-                    } else {
-                        None
-                    };
+                let result = if candidate.signed_by(Agent::Codex) && candidate.is_current() {
+                    codex_title::limits(candidate.executable(), &home, stop)
+                        .map(|data| codex(&data))
+                        .map_err(|err| err.kind())
+                } else {
+                    Err(io::ErrorKind::Unsupported)
+                };
                 let _ = send.send(result);
             });
     }
 }
+
 fn claude(input: &Value) -> Report {
     let mut report = Report::default();
     for (key, minutes) in [("five_hour", 300), ("seven_day", 10080)] {
@@ -599,7 +724,7 @@ impl Monitor {
                 fn burim_usage(
                     window: *mut std::ffi::c_void,
                     data: *const std::ffi::c_char,
-                    refresh: extern "C" fn(),
+                    refresh: extern "C" fn(bool),
                 );
             }
             if let Ok(handle) = window.ns_window() {
@@ -618,7 +743,7 @@ fn closing_last_tab_discards_queued_result_and_cancels_worker() {
     let (cancel, stop) = mpsc::channel();
     let (send, receive) = mpsc::channel();
     monitor.pending = Some((cancel, receive));
-    send.send(Some(codex(
+    send.send(Ok(codex(
         &serde_json::json!({"rateLimits":{"primary":{"usedPercent":10}}}),
     )))
     .unwrap();
@@ -758,5 +883,191 @@ mod provider_tests {
         assert_eq!(status_line(&path), None);
         std::fs::write(&path, br#"{"statusLine":{"command":"do not run"}}"#).unwrap();
         assert_eq!(status_line(&path), Some(true));
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    fn sec(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    fn checked() -> Schedule {
+        let mut s = Schedule::default();
+        assert!(s.start(sec(0), None, false, false));
+        s.finish(sec(1), Outcome::Fresh);
+        s
+    }
+
+    #[test]
+    fn quiet_period_and_window_returns_use_completion_time() {
+        let mut s = checked();
+        // An activation at 59s may reach the monitor after the 60s boundary.
+        assert!(!s.start(sec(61), Some(sec(60)), false, false));
+        assert!(!s.start(sec(300), None, false, false));
+        assert!(s.start(sec(301), None, false, false));
+        let mut s = checked();
+        assert!(s.start(sec(61), Some(sec(61)), false, false));
+        s.finish(sec(65), Outcome::Fresh);
+        assert!(!s.start(sec(301), None, false, false));
+        assert!(s.start(sec(365), None, false, false));
+    }
+
+    #[test]
+    fn explicit_requests_reset_periods_and_coalesce_with_expiry() {
+        let mut s = checked();
+        assert!(s.start(sec(241), None, true, false));
+        s.finish(sec(241), Outcome::Fresh);
+        assert!(!s.start(sec(301), None, false, false));
+        assert!(s.start(sec(541), Some(sec(541)), true, true));
+        s.finish(sec(542), Outcome::Fresh);
+        assert!(!s.start(sec(547), None, false, false));
+        assert!(s.start(sec(548), None, false, true));
+        s.finish(sec(549), Outcome::Fresh);
+        assert!(!s.start(sec(552), None, true, false));
+        assert!(s.start(sec(553), None, false, false));
+        s.finish(sec(555), Outcome::Fresh);
+        assert!(s.start(sec(5000), Some(sec(5000)), false, false));
+        s.finish(sec(5001), Outcome::Fresh);
+        assert!(!s.start(sec(5010), None, false, false));
+    }
+
+    #[test]
+    fn transient_failure_retries_only_once_even_with_expiry_and_focus() {
+        let mut s = checked();
+        assert!(s.start(sec(301), None, false, false));
+        s.finish(sec(311), Outcome::Transient);
+        for t in [311, 340] {
+            assert!(!s.start(sec(t), Some(sec(t)), false, true));
+        }
+        assert!(s.start(sec(341), None, false, false));
+        s.finish(sec(344), Outcome::Transient);
+        for t in [374, 643] {
+            assert!(!s.start(sec(t), Some(sec(t)), false, true));
+        }
+        assert!(s.start(sec(644), None, false, false));
+        s.finish(sec(645), Outcome::Transient);
+        assert!(!s.start(sec(675), None, false, false));
+        assert!(s.start(sec(676), None, true, false));
+        s.finish(sec(677), Outcome::Fresh);
+        assert!(s.start(sec(700), None, true, false));
+        s.finish(sec(701), Outcome::Transient);
+        assert!(s.start(sec(731), None, false, false));
+    }
+
+    #[test]
+    fn explicit_success_supersedes_retry_and_missing_limits_do_not_retry() {
+        let mut s = checked();
+        assert!(s.start(sec(5), None, true, false));
+        s.finish(sec(6), Outcome::Transient);
+        assert!(s.start(sec(12), None, true, false));
+        s.finish(sec(13), Outcome::Fresh);
+        assert!(!s.start(sec(36), None, false, false));
+        assert!(s.start(sec(39), None, true, false));
+        s.finish(sec(40), Outcome::Unavailable);
+        assert!(!s.start(sec(70), None, false, false));
+        assert!(!s.start(sec(180), Some(sec(180)), false, false));
+        assert!(s.start(sec(340), None, false, false));
+    }
+
+    fn sample(used: u8) -> Report {
+        codex(&serde_json::json!({"rateLimits":{"primary":{
+            "usedPercent":used,"windowDurationMins":300,"resetsAt":200
+        }}}))
+    }
+
+    #[test]
+    fn only_transport_errors_get_a_short_retry() {
+        use io::ErrorKind::*;
+        for error in [
+            TimedOut,
+            UnexpectedEof,
+            BrokenPipe,
+            ConnectionReset,
+            ConnectionAborted,
+            Interrupted,
+            Unsupported,
+            InvalidData,
+            PermissionDenied,
+            Other,
+        ] {
+            let mut m = Monitor::default();
+            m.finish_codex(Err(error), 100, sec(10));
+            assert_eq!(m.codex.checked, None);
+            assert_eq!(
+                m.codex
+                    .display("Codex", Locale::En, 100, DisplayMode::Used)
+                    .0,
+                "Codex —"
+            );
+            assert!(!m.schedule.start(sec(39), None, false, false));
+            assert_eq!(
+                m.schedule.start(sec(40), None, false, false),
+                matches!(
+                    error,
+                    TimedOut | UnexpectedEof | BrokenPipe | ConnectionReset | ConnectionAborted
+                )
+            );
+        }
+        for report in [Report::default(), sample(101), sample(20)] {
+            let mut m = Monitor::default();
+            m.finish_codex(Ok(report), 200, sec(10));
+            assert_eq!(m.codex.checked, None);
+            assert!(!m.schedule.start(sec(40), None, false, false));
+        }
+    }
+
+    #[test]
+    fn failed_samples_preserve_last_check_but_never_show_expired_percentages() {
+        let mut m = Monitor::default();
+        m.finish_codex(Ok(sample(20)), 100, sec(1));
+        m.finish_codex(Err(io::ErrorKind::TimedOut), 150, sec(51));
+        m.finish_codex(Ok(Report::default()), 180, sec(81));
+        assert_eq!(m.codex.checked, Some(100));
+        for mode in [DisplayMode::Used, DisplayMode::Remaining] {
+            let (title, detail) = m.codex.display("Codex", Locale::En, 199, mode);
+            assert_eq!(title, "Codex —");
+            assert!(
+                detail.contains("last known") && detail.contains(&mode.percent(20., Locale::En))
+            );
+            assert!(
+                !m.codex
+                    .display("Codex", Locale::En, 200, mode)
+                    .1
+                    .contains('%')
+            );
+        }
+        m.finish_codex(Ok(sample(35)), 199, sec(100));
+        assert_eq!(m.codex.checked, Some(199));
+        assert_eq!(m.codex.note, None);
+        assert_eq!(
+            m.codex
+                .display("Codex", Locale::En, 199, DisplayMode::Used)
+                .0,
+            "Codex 5h 35% used"
+        );
+    }
+
+    #[test]
+    fn slow_query_absorbs_signals_and_replacement_drops_late_reply() {
+        let mut m = Monitor::default();
+        m.active = vec![(0, "previous".into())];
+        let (cancel, stop) = mpsc::channel();
+        let (send, receive) = mpsc::channel();
+        m.pending = Some((cancel, receive));
+        m.schedule = checked();
+        for _ in 0..3 {
+            refresh(false);
+            refresh(true);
+            m.observe_codex(m.active.clone(), vec![], 190);
+            assert!(m.pending.is_some() && !m.schedule.requested);
+            assert_eq!(stop.try_recv(), Err(mpsc::TryRecvError::Empty));
+        }
+        send.send(Ok(sample(35))).unwrap();
+        m.observe_codex(vec![(0, "new".into())], vec![], 191);
+        assert_eq!(stop.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert!(m.pending.is_none() && m.codex.checked.is_none());
+        assert!(m.codex.report.windows.is_empty());
     }
 }

@@ -4,6 +4,12 @@
 
 ## English
 
+### [v0.4.2](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.2)
+
+- While Codex runs in Burim, the title bar refreshes its limits every five minutes, even in the background. Return to Burim at least a minute after the last successful check and it refreshes again.
+- If a connection drops or times out, Burim retries once after 30 seconds. If that fails, checks resume every five minutes. The title bar shows a dash and the popover identifies the last known values and when they were checked.
+- Tabs using the same Codex profile share one check. Closing a tab keeps the result available to the others, and switching profiles clears the previous values.
+
 ### [v0.4.1](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.1)
 
 - If switching Codex to Full Access breaks the link to your conversation, use **Find chat** to reconnect it in the same tab. Burim checks the original conversation file again when you select it.
@@ -164,6 +170,12 @@
 - The first Apple Silicon release brought folder tabs, an integrated terminal, text editing, Codex questions and approvals, skill management, and local plugins into one window.
 
 ## 한국어
+
+### [v0.4.2](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.2)
+
+- 내장 Codex가 실행 중이면 다른 앱을 쓰는 동안에도 제목 막대의 한도를 5분마다 갱신합니다. 마지막 확인 후 1분 이상 지나 Burim으로 돌아오면 바로 다시 확인합니다.
+- 연결이 끊기거나 응답 시간이 초과되면 30초 뒤 한 번 재시도합니다. 다시 실패하면 5분 간격으로 돌아갑니다. 제목 막대에는 `—`를 표시하고, 팝업에는 이전 수치와 마지막 확인 시각을 표시합니다.
+- 같은 Codex 프로필을 쓰는 여러 탭은 한 번만 조회합니다. 한 탭을 닫아도 다른 탭의 수치는 유지되며, 프로필이 바뀌면 이전 수치를 지웁니다.
 
 ### [v0.4.1](https://github.com/sponzey-dev/Burim/releases/tag/v0.4.1)
 
